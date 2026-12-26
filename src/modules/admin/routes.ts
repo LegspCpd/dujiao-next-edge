@@ -41,6 +41,7 @@ import {
   adminListPayments,
   adminManualConfirmPayment,
   adminSetCheckoutDefault,
+  adminTestWechatPayPublicKey,
   adminUpdatePaymentChannel,
 } from './payments';
 import {
@@ -136,6 +137,7 @@ import {
   acknowledgeCompliance,
   adminCreateFulfillment,
   adminDownloadFulfillment,
+  adminResetTargetAdmin2FA,
   checkSystemVersion,
   createAdminApiToken,
   createAuthzAdmin,
@@ -220,6 +222,7 @@ export function registerAdminRoutes(router: Router): void {
   router.get(`${A}/payment-channels/:id`, adminGetPaymentChannel, admin);
   router.put(`${A}/payment-channels/:id`, adminUpdatePaymentChannel, admin);
   router.delete(`${A}/payment-channels/:id`, adminDeletePaymentChannel, admin);
+  router.post(`${A}/payment-channels/:id/wechatpay-public-key-test`, adminTestWechatPayPublicKey, admin);
   router.get(`${A}/payments`, adminListPayments, admin);
   router.get(`${A}/payments/export`, adminExportPayments, admin);
   router.get(`${A}/payments/:id`, adminGetPayment, admin);
@@ -351,6 +354,7 @@ export function registerAdminRoutes(router: Router): void {
   router.post(`${A}/authz/admins/:id/api-tokens`, createAdminApiToken, admin);
   router.delete(`${A}/authz/admins/:id/api-tokens/:token_id`, revokeAdminApiToken, admin);
   router.post(`${A}/authz/admins/:id/api-tokens/:token_id/rotate`, rotateAdminApiToken, admin);
+  router.post(`${A}/authz/admins/:id/2fa/reset`, adminResetTargetAdmin2FA, admin);
   router.get(`${A}/authz/audit-logs`, listAuthzAuditLogs, admin);
 
   // Compliance

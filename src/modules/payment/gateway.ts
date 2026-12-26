@@ -589,4 +589,236 @@ export async function verifyEpaySign(params: Record<string, string>, merchantKey
   return expected.toLowerCase() === sign.toLowerCase();
 }
 
+// ---------- wechatpay public key security test ----------
+
+function normalizePem(raw: string, kind: 'private' | 'public'): string {
+  const normalized = str(raw).replace(/\\n/g, '\n');
+  if (!normalized) return '';
+  if (kind === 'private') return normalized.includes('BEGIN') ? normalized : '';
+  if (!normalized.includes('BEGIN')) {
+    return `-----BEGIN PUBLIC KEY-----\n${normalized}\n-----END PUBLIC KEY-----`;
+  }
+  return normalized;
+}
+
+function pemBlock(pem: string): { type: string; der: Uint8Array } | null {
+  const m = pem.match(/-----BEGIN ([^-]+)-----([\s\S]*?)-----END [^-]+-----/);
+  if (!m) return null;
+  const b64 = m[2].replace(/\s+/g, '');
+  if (!b64) return null;
+  try {
+    return { type: m[1].trim(), der: base64Decode(b64) };
+  } catch {
+    return null;
+  }
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function derWrap(tag: number, content: Uint8Array): Uint8Array {
+  const len = content.length;
+  let lenBytes: number[];
+  if (len < 0x80) lenBytes = [len];
+  else if (len < 0x100) lenBytes = [0x81, len];
+  else if (len < 0x10000) lenBytes = [0x82, (len >> 8) & 0xff, len & 0xff];
+  else lenBytes = [0x83, (len >> 16) & 0xff, (len >> 8) & 0xff, len & 0xff];
+  const out = new Uint8Array(1 + lenBytes.length + len);
+  out[0] = tag;
+  out.set(lenBytes, 1);
+  out.set(content, 1 + lenBytes.length);
+  return out;
+}
+
+const RSA_ALG_ID_DER = new Uint8Array([0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
+
+function pkcs1PublicToSpki(pkcs1: Uint8Array): Uint8Array {
+  const bitString = new Uint8Array(pkcs1.length + 1);
+  bitString[0] = 0x00;
+  bitString.set(pkcs1, 1);
+  return derWrap(0x30, concatBytes(RSA_ALG_ID_DER, derWrap(0x03, bitString)));
+}
+
+function pkcs1PrivateToPkcs8(pkcs1: Uint8Array): Uint8Array {
+  const version = new Uint8Array([0x02, 0x01, 0x00]);
+  return derWrap(0x30, concatBytes(version, RSA_ALG_ID_DER, derWrap(0x04, pkcs1)));
+}
+
+async function importWechatPrivateKey(raw: string): Promise<CryptoKey> {
+  const normalized = normalizePem(raw, 'private');
+  if (!normalized) throw new Error('invalid private key');
+  const block = pemBlock(normalized);
+  if (!block) throw new Error('invalid private key');
+  let der: Uint8Array;
+  if (block.type === 'PRIVATE KEY') der = block.der;
+  else if (block.type === 'RSA PRIVATE KEY') der = pkcs1PrivateToPkcs8(block.der);
+  else throw new Error('invalid private key');
+  return crypto.subtle.importKey(
+    'pkcs8',
+    der as unknown as BufferSource,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+}
+
+async function importWechatPublicKey(raw: string): Promise<CryptoKey> {
+  const normalized = normalizePem(raw, 'public');
+  if (!normalized) throw new Error('invalid public key');
+  const block = pemBlock(normalized);
+  if (!block) throw new Error('invalid public key');
+  let der: Uint8Array;
+  if (block.type === 'PUBLIC KEY') der = block.der;
+  else if (block.type === 'RSA PUBLIC KEY') der = pkcs1PublicToSpki(block.der);
+  else throw new Error('invalid public key');
+  return crypto.subtle.importKey(
+    'spki',
+    der as unknown as BufferSource,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+}
+
+function isValidHttpUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export async function testWechatPayPublicKey(config: Record<string, any>): Promise<Record<string, unknown>> {
+  const appid = str(config.appid);
+  const mchid = str(config.mchid);
+  const serialNo = str(config.merchant_serial_no);
+  const privateKeyRaw = str(config.merchant_private_key);
+  const apiV3Key = str(config.api_v3_key);
+  const notifyUrl = str(config.notify_url);
+  const baseUrl = trimSlash(str(config.base_url) || 'https://api.mch.weixin.qq.com');
+  const verificationMode = str(config.verification_mode).toLowerCase() || 'platform_certificate';
+  const publicKeyId = str(config.wechatpay_public_key_id);
+  const publicKeyRaw = str(config.wechatpay_public_key);
+
+  const configInvalid = () => new ApiError(400, 'error.wechatpay_key_test_config_invalid');
+
+  if (!appid || !mchid || !serialNo || !privateKeyRaw || !apiV3Key || apiV3Key.length !== 32 || !notifyUrl) {
+    throw configInvalid();
+  }
+  if (!isValidHttpUrl(notifyUrl) || !isValidHttpUrl(baseUrl)) throw configInvalid();
+
+  let privateKey: CryptoKey;
+  try {
+    privateKey = await importWechatPrivateKey(privateKeyRaw);
+  } catch {
+    throw configInvalid();
+  }
+
+  if (!['platform_certificate', 'wechatpay_public_key', 'combined'].includes(verificationMode)) {
+    throw configInvalid();
+  }
+  let publicKey: CryptoKey | null = null;
+  if (verificationMode === 'wechatpay_public_key' || verificationMode === 'combined') {
+    if (!publicKeyId || !publicKeyRaw) throw configInvalid();
+    try {
+      publicKey = await importWechatPublicKey(publicKeyRaw);
+    } catch {
+      throw configInvalid();
+    }
+  }
+  if (verificationMode !== 'wechatpay_public_key' && verificationMode !== 'combined') {
+    throw configInvalid();
+  }
+  if (!publicKeyId.startsWith('PUB_KEY_ID_') || !publicKey) throw configInvalid();
+
+  const echoMessage = 'dujiao-next-' + bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const path = '/v3/security/echo';
+  const body = JSON.stringify({ echo_message: echoMessage });
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+  const message = `POST\n${path}\n${timestamp}\n${nonce}\n${body}\n`;
+  const signature = base64Encode(
+    new Uint8Array(
+      await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, utf8(message) as unknown as BufferSource),
+    ),
+  );
+  const auth = `WECHATPAY2-SHA256-RSA2048 mchid="${mchid}",nonce_str="${nonce}",signature="${signature}",timestamp="${timestamp}",serial_no="${serialNo}"`;
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: auth,
+        'Wechatpay-Serial': publicKeyId,
+      },
+      body,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    throw new ApiError(400, 'error.wechatpay_key_test_request_failed');
+  }
+
+  let respBody: string;
+  try {
+    respBody = await res.text();
+  } catch {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+  if (res.status < 200 || res.status >= 300 || !respBody) {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+
+  const respSerial = str(res.headers.get('Wechatpay-Serial'));
+  const respTimestamp = str(res.headers.get('Wechatpay-Timestamp'));
+  const respNonce = str(res.headers.get('Wechatpay-Nonce'));
+  const respSignature = str(res.headers.get('Wechatpay-Signature'));
+  if (!respSerial || !respTimestamp || !respNonce || !respSignature) {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+  const verifyMessage = `${respTimestamp}\n${respNonce}\n${respBody}\n`;
+  let signatureValid = false;
+  try {
+    signatureValid = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      publicKey,
+      base64Decode(respSignature) as unknown as BufferSource,
+      utf8(verifyMessage) as unknown as BufferSource,
+    );
+  } catch {
+    signatureValid = false;
+  }
+  if (!signatureValid) throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  if (respSerial !== publicKeyId) throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+
+  let raw: any;
+  try {
+    raw = JSON.parse(respBody);
+  } catch {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+  if (!raw || typeof raw !== 'object' || str(raw.echo_message) !== echoMessage) {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+
+  return {
+    verification_mode: 'wechatpay_public_key',
+    response_serial: respSerial,
+    request_signature_accepted: true,
+    response_signature_valid: true,
+    echo_message_matched: true,
+  };
+}
+
 export { formatMoney, fromUtf8 };

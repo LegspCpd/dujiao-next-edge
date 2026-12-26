@@ -3,6 +3,7 @@ import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJ
 import { formatMoney, parseMoney } from '../../core/money';
 import { getCheckoutConfig, getSetting, setSetting, SETTING_KEYS } from '../../core/settings';
 import { mapChannel } from '../payment/channels';
+import { testWechatPayPublicKey } from '../payment/gateway';
 import { applyPaymentSuccess, getPaymentById, mapPayment } from '../payment/service';
 
 function channelResp(row: Record<string, unknown>): Record<string, unknown> {
@@ -42,6 +43,19 @@ export async function adminGetPaymentChannel(c: Ctx): Promise<Response> {
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.payment_channel_not_found');
   return ok(c, channelResp(row));
+}
+
+export async function adminTestWechatPayPublicKey(c: Ctx): Promise<Response> {
+  const id = Number(c.params.id ?? 0) || 0;
+  if (!id) throw new ApiError(400, 'error.payment_channel_invalid');
+  const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!row) throw new ApiError(404, 'error.payment_channel_not_found');
+  const ch = mapChannel(row);
+  if (ch.provider_type.trim().toLowerCase() !== 'official' || ch.channel_type.trim().toLowerCase() !== 'wechat') {
+    throw new ApiError(400, 'error.wechatpay_key_test_unsupported');
+  }
+  const result = await testWechatPayPublicKey(ch.config_json);
+  return ok(c, result);
 }
 
 function parseChannelBody(body: any, isCreate: boolean): Record<string, unknown> {

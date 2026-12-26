@@ -782,3 +782,48 @@ export async function adminDownloadFulfillment(c: Ctx): Promise<Response> {
     },
   });
 }
+
+// ---------- Admin 2FA reset ----------
+
+export async function adminResetTargetAdmin2FA(c: Ctx): Promise<Response> {
+  if (!c.admin?.isSuper) throw forbidden('error.forbidden');
+  const targetId = Number(c.params.id ?? 0) || 0;
+  if (!targetId) throw badRequest('error.bad_request');
+  if (c.admin.adminId === targetId) throw new ApiError(400, 'error.totp_cannot_reset_self');
+  const target = await c.db.get<Record<string, unknown>>(
+    'SELECT id, username FROM admins WHERE id = ? AND deleted_at IS NULL',
+    [targetId],
+  );
+  if (!target) throw new ApiError(404, 'error.user_not_found');
+  const now = new Date().toISOString();
+  await c.db.run(
+    `UPDATE admins
+     SET totp_secret = '', totp_enabled_at = NULL, totp_pending_secret = '', totp_pending_expires_at = NULL,
+         recovery_codes = '', token_version = token_version + 1, token_invalid_before = ?
+     WHERE id = ? AND deleted_at IS NULL`,
+    [now, targetId],
+  );
+  try {
+    const logId = await c.db.nextId('admin_login_logs');
+    await c.db.run(
+      `INSERT INTO admin_login_logs (id, admin_id, username, event_type, status, fail_reason, client_ip, user_agent, request_id, operator_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        logId,
+        targetId,
+        rowString(target.username),
+        '2fa_reset_by_admin',
+        'success',
+        '',
+        c.ip || '',
+        c.userAgent || '',
+        c.requestId,
+        c.admin.adminId,
+        now,
+      ],
+    );
+  } catch (err) {
+    console.error('[authz] record 2fa reset log failed', err);
+  }
+  return ok(c, null);
+}
