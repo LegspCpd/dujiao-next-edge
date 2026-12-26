@@ -3,6 +3,8 @@ import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderPaid } from '../affiliate/service';
+import { checkAndUpgrade } from '../memberlevel/service';
+import { sendOrderStatusEmailForOrder } from '../order/email';
 import {
   buildManualFulfillmentNotificationPayload,
   buildOrderNotificationPayload,
@@ -91,6 +93,57 @@ export function mapPayment(row: Record<string, unknown>): PaymentRow {
     superseded_at: rowTime(row.superseded_at),
     superseded_by_payment_id: rowIntOrNull(row.superseded_by_payment_id),
     callback_at: rowTime(row.callback_at),
+  };
+}
+
+export function extractPayerIPCheck(payload: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const raw = payload.payer_ip_check;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (m.checked !== true) return null;
+  return {
+    checked: true,
+    matched: m.matched === true,
+    reason_code: String(m.reason_code ?? '').trim(),
+    reason: String(m.reason ?? '').trim(),
+    order_ip: String(m.order_ip ?? '').trim(),
+    payer_ip: String(m.payer_ip ?? '').trim(),
+    checked_at: String(m.checked_at ?? '').trim(),
+  };
+}
+
+export function redactAdminPayment(p: PaymentRow): Record<string, unknown> {
+  const payerIpCheck = extractPayerIPCheck(p.provider_payload);
+  const displayChannelType = String(p.provider_payload?.display_channel_type ?? '').trim();
+  return {
+    id: p.id,
+    order_id: p.order_id,
+    channel_id: p.channel_id,
+    provider_type: p.provider_type,
+    channel_type: p.channel_type,
+    interaction_mode: p.interaction_mode,
+    amount: p.amount,
+    fee_rate: p.fee_rate,
+    fixed_fee: p.fixed_fee,
+    fee_amount: p.fee_amount,
+    fee_policy: p.fee_policy,
+    currency: p.currency,
+    status: p.status,
+    ...(p.exception_code ? { exception_code: p.exception_code } : {}),
+    provider_ref: p.provider_ref,
+    gateway_order_no: p.gateway_order_no,
+    pay_url: '',
+    qr_code: '',
+    created_at: p.created_at,
+    updated_at: p.updated_at,
+    paid_at: p.paid_at,
+    expired_at: p.expired_at,
+    ...(p.superseded_at ? { superseded_at: p.superseded_at } : {}),
+    ...(p.superseded_by_payment_id !== null ? { superseded_by_payment_id: p.superseded_by_payment_id } : {}),
+    callback_at: p.callback_at,
+    ...(displayChannelType ? { display_channel_type: displayChannelType } : {}),
+    ...(payerIpCheck ? { payer_ip_check: payerIpCheck } : {}),
   };
 }
 
@@ -425,6 +478,17 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
 
 // ---------- Mark order paid + fulfillment ----------
 
+function shouldAutoFulfillOrder(order: OrderEntity): boolean {
+  if (!order || !order.items.length) return false;
+  return order.items.every((item) => String(item.fulfillment_type ?? '').trim() === 'auto');
+}
+
+function isOrderFullyAutoFulfill(order: OrderEntity): boolean {
+  if (!order) return false;
+  if (order.children.length) return order.children.every((child) => shouldAutoFulfillOrder(child));
+  return shouldAutoFulfillOrder(order);
+}
+
 export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: number, paidAt: string, c?: Ctx): Promise<void> {
   const children = order.children.length ? order.children : [order];
   const updates: Array<{ id: number; status: string }> = [];
@@ -563,6 +627,9 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
     }
   });
   await handleOrderPaid(db, order.id).catch((err) => console.error('[affiliate] handleOrderPaid failed', err));
+  if (order.user_id > 0) {
+    await checkAndUpgrade(db, order.user_id).catch((err) => console.error('[memberlevel] checkAndUpgrade failed', err));
+  }
   if (c) {
     await createProcurementForOrder(c, order.id).catch((err) => console.error('[procurement] createProcurementForOrder failed', err));
     const paymentRow = await db.get<Record<string, unknown>>(
@@ -605,6 +672,8 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
         data: await buildManualFulfillmentNotificationPayload(db, paidOrder, null),
       });
     }
+    const fullyAuto = isOrderFullyAutoFulfill(order);
+    await sendOrderStatusEmailForOrder(c, order.id, fullyAuto ? ORDER_STATUS.completed : ORDER_STATUS.paid);
   }
 }
 
@@ -662,6 +731,10 @@ export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackA
       );
     }
     await tx.run(
+      `UPDATE users SET total_recharged = total_recharged + ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+      [formatMoney(amount), paidAt, userId],
+    );
+    await tx.run(
       `UPDATE wallet_recharge_orders SET status = 'success', paid_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
       [paidAt, paidAt, rechargeId],
     );
@@ -672,6 +745,7 @@ export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackA
       payment.id,
     ]);
   });
+  await checkAndUpgrade(db, userId).catch((err) => console.error('[memberlevel] checkAndUpgrade failed', err));
   if (c) {
     await enqueueNotificationEvent(c, {
       eventType: 'wallet_recharge_success',

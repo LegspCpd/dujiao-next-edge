@@ -13,6 +13,13 @@ import {
 } from '../../core/settings';
 import { decodeOrderRiskControlConfig, defaultOrderRiskControlConfig } from '../orderrisk/service';
 import {
+  applyOrderEmailTemplateSettingPatch,
+  defaultOrderEmailTemplateSetting,
+  normalizeOrderEmailTemplateSetting,
+  validateOrderEmailTemplateSetting,
+  type OrderEmailTemplateSetting,
+} from '../order/email';
+import {
   applyNotificationCenterPatch,
   buildNotificationTestVariables,
   loadNotificationCenterSetting,
@@ -771,111 +778,9 @@ export async function adminUpdateAffiliate(c: Ctx): Promise<Response> {
 
 // ---------- Order email template ----------
 
-function defaultOrderEmailTemplate(): SettingMap {
-  const scene = (zhSubject: string, zhBody: string, twSubject: string, twBody: string, enSubject: string, enBody: string) => ({
-    'zh-CN': { subject: zhSubject, body: zhBody },
-    'zh-TW': { subject: twSubject, body: twBody },
-    'en-US': { subject: enSubject, body: enBody },
-  });
-  return {
-    templates: {
-      default: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n金额：{{amount}} {{currency}}\n\n感谢您的购买。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n金額：{{amount}} {{currency}}\n\n感謝您的購買。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nAmount: {{amount}} {{currency}}\n\nThank you for your purchase.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-      paid: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n金额：{{amount}} {{currency}}\n\n我们已收到您的付款，将尽快完成交付。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n金額：{{amount}} {{currency}}\n\n已收到付款，將盡快完成交付。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nAmount: {{amount}} {{currency}}\n\nWe have received your payment and will deliver soon.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-      delivered: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n金额：{{amount}} {{currency}}\n\n交付已完成，感谢您的购买。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n金額：{{amount}} {{currency}}\n\n交付已完成，感謝您的購買。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nAmount: {{amount}} {{currency}}\n\nDelivery completed. Thank you for your purchase.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-      delivered_with_content: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n金额：{{amount}} {{currency}}\n\n交付内容：\n{{fulfillment_info}}\n\n使用说明：\n{{instructions}}\n\n感谢您的购买。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n金額：{{amount}} {{currency}}\n\n交付內容：\n{{fulfillment_info}}\n\n使用說明：\n{{instructions}}\n\n感謝您的購買。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nAmount: {{amount}} {{currency}}\n\nDelivery content:\n{{fulfillment_info}}\n\nUsage instructions:\n{{instructions}}\n\nThank you for your purchase.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-      refunded: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n退款金额：{{refund_amount}} {{currency}}\n退款原因：{{refund_reason}}\n\n订单已退款，如有疑问请联系管理员。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n退款金額：{{refund_amount}} {{currency}}\n退款原因：{{refund_reason}}\n\n訂單已退款，如有疑問請聯絡管理員。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nRefund Amount: {{refund_amount}} {{currency}}\nReason for refund: {{refund_reason}}\n\nThe order has been refunded. Please contact admin if needed.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-      partially_refunded: scene(
-        '订单状态更新：{{status}}',
-        '订单号：{{order_no}}\n状态：{{status}}\n退款金额：{{refund_amount}} {{currency}}\n退款原因：{{refund_reason}}\n\n订单已部分退款，如有疑问请联系管理员。\n\n{{site_name}} 的网址：{{site_url}}',
-        '訂單狀態更新：{{status}}',
-        '訂單號：{{order_no}}\n狀態：{{status}}\n退款金額：{{refund_amount}} {{currency}}\n退款原因：{{refund_reason}}\n\n訂單已部分退款，如有疑問請聯絡管理員。\n\n{{site_name}} 的網址：{{site_url}}',
-        'Order status updated: {{status}}',
-        "Order No: {{order_no}}\nStatus: {{status}}\nRefund Amount: {{refund_amount}} {{currency}}\nReason for refund: {{refund_reason}}\n\nThe order has been partially refunded. Please contact admin if needed.\n\n{{site_name}}'s Site URL: {{site_url}}",
-      ),
-    },
-    guest_tip: {
-      'zh-CN': '游客订单可使用下单邮箱与订单密码在网站查询订单详情。',
-      'zh-TW': '遊客訂單可使用下單信箱與訂單密碼在網站查詢訂單詳情。',
-      'en-US': 'Guest orders can be queried on the site using the checkout email and order password.',
-    },
-    fulfillment_attachment_tip: {
-      'zh-CN': '交付内容较多，已作为附件发送，请查看邮件附件获取完整交付内容。',
-      'zh-TW': '交付內容較多，已作為附件發送，請查看郵件附件獲取完整交付內容。',
-      'en-US': 'The delivery content is included as an attachment. Please check the email attachment for the full content.',
-    },
-  };
-}
-
-const ORDER_EMAIL_SCENES = ['default', 'paid', 'delivered', 'delivered_with_content', 'refunded', 'partially_refunded'];
-
-function normalizeOrderEmailTemplate(raw: SettingMap): SettingMap {
-  const base = defaultOrderEmailTemplate();
-  const src = isObj(raw) ? raw : {};
-  const templatesSrc = isObj(src.templates) ? src.templates : {};
-  const templates: SettingMap = {};
-  for (const sceneKey of ORDER_EMAIL_SCENES) {
-    const sceneSrc = isObj(templatesSrc[sceneKey]) ? templatesSrc[sceneKey] : {};
-    const baseScene = (base.templates as SettingMap)[sceneKey] as SettingMap;
-    const scene: SettingMap = {};
-    for (const lang of LOCALES) {
-      const langSrc = isObj(sceneSrc[lang]) ? sceneSrc[lang] : {};
-      const baseLang = baseScene[lang] as SettingMap;
-      scene[lang] = {
-        subject: langSrc.subject === undefined ? baseLang.subject : str(langSrc.subject),
-        body: langSrc.body === undefined ? baseLang.body : str(langSrc.body),
-      };
-    }
-    templates[sceneKey] = scene;
-  }
-  const guestTipSrc = isObj(src.guest_tip) ? src.guest_tip : {};
-  const attachTipSrc = isObj(src.fulfillment_attachment_tip) ? src.fulfillment_attachment_tip : {};
-  const guestTip: SettingMap = {};
-  const attachTip: SettingMap = {};
-  for (const lang of LOCALES) {
-    guestTip[lang] = guestTipSrc[lang] === undefined ? (base.guest_tip as SettingMap)[lang] : str(guestTipSrc[lang]);
-    attachTip[lang] = attachTipSrc[lang] === undefined ? (base.fulfillment_attachment_tip as SettingMap)[lang] : str(attachTipSrc[lang]);
-  }
-  return { templates, guest_tip: guestTip, fulfillment_attachment_tip: attachTip };
-}
-
-async function loadOrderEmailTemplate(db: Db): Promise<SettingMap> {
+async function loadOrderEmailTemplate(db: Db): Promise<OrderEmailTemplateSetting> {
   const stored = await getSetting(db, SETTING_KEYS.orderEmailTemplateConfig);
-  return normalizeOrderEmailTemplate(stored ?? {});
+  return normalizeOrderEmailTemplateSetting(stored ?? {});
 }
 
 export async function adminGetOrderEmailTemplate(c: Ctx): Promise<Response> {
@@ -885,54 +790,14 @@ export async function adminGetOrderEmailTemplate(c: Ctx): Promise<Response> {
 export async function adminUpdateOrderEmailTemplate(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const current = await loadOrderEmailTemplate(c.db);
-  const patch = isObj(body) ? body : {};
-  const next: SettingMap = {
-    templates: { ...(current.templates as SettingMap) },
-    guest_tip: { ...(current.guest_tip as SettingMap) },
-    fulfillment_attachment_tip: { ...(current.fulfillment_attachment_tip as SettingMap) },
-  };
-  if (isObj(patch.templates)) {
-    for (const sceneKey of ORDER_EMAIL_SCENES) {
-      const scenePatch = patch.templates[sceneKey];
-      if (!isObj(scenePatch)) continue;
-      const scene = { ...((next.templates as SettingMap)[sceneKey] as SettingMap) };
-      for (const lang of LOCALES) {
-        const langPatch = scenePatch[lang];
-        if (!isObj(langPatch)) continue;
-        scene[lang] = {
-          subject: langPatch.subject === undefined ? (scene[lang] as SettingMap).subject : str(langPatch.subject),
-          body: langPatch.body === undefined ? (scene[lang] as SettingMap).body : str(langPatch.body),
-        };
-      }
-      (next.templates as SettingMap)[sceneKey] = scene;
-    }
-  }
-  if (isObj(patch.guest_tip)) {
-    for (const lang of LOCALES) {
-      if (patch.guest_tip[lang] !== undefined) (next.guest_tip as SettingMap)[lang] = str(patch.guest_tip[lang]);
-    }
-  }
-  if (isObj(patch.fulfillment_attachment_tip)) {
-    for (const lang of LOCALES) {
-      if (patch.fulfillment_attachment_tip[lang] !== undefined) {
-        (next.fulfillment_attachment_tip as SettingMap)[lang] = str(patch.fulfillment_attachment_tip[lang]);
-      }
-    }
-  }
-  const normalized = normalizeOrderEmailTemplate(next);
-  for (const sceneKey of ORDER_EMAIL_SCENES) {
-    const scene = (normalized.templates as SettingMap)[sceneKey] as SettingMap;
-    for (const lang of LOCALES) {
-      const lt = scene[lang] as SettingMap;
-      if (!lt.subject || !lt.body) throw new ApiError(400, 'order email template config invalid');
-    }
-  }
-  await setSetting(c.db, SETTING_KEYS.orderEmailTemplateConfig, normalized);
-  return ok(c, normalized);
+  const next = applyOrderEmailTemplateSettingPatch(current, body);
+  if (!validateOrderEmailTemplateSetting(next)) throw new ApiError(400, 'order email template config invalid');
+  await setSetting(c.db, SETTING_KEYS.orderEmailTemplateConfig, next);
+  return ok(c, next);
 }
 
 export async function adminResetOrderEmailTemplate(c: Ctx): Promise<Response> {
-  const def = defaultOrderEmailTemplate();
+  const def = defaultOrderEmailTemplateSetting();
   await setSetting(c.db, SETTING_KEYS.orderEmailTemplateConfig, def);
   return ok(c, def);
 }

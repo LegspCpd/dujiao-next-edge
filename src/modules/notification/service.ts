@@ -2,7 +2,7 @@ import { cacheGetJson, cacheSetJson, type Cache } from '../../core/cache';
 import { sha256Hex } from '../../core/crypto';
 import { rowInt, rowJson, rowString, type Db } from '../../core/db';
 import { ApiError, type Ctx } from '../../core/http';
-import { sendMail, type SmtpConfig } from '../../core/mailer';
+import { isPlaceholderEmail, sendMail, type SmtpConfig } from '../../core/mailer';
 import { getSetting, parseBool, parseNumberArray, parseStringArray, SETTING_KEYS } from '../../core/settings';
 import { getInventoryAlertItems, getPaymentOrderAlertCounts, loadDashboardAlertSetting, type DashboardAlertSetting, type InventoryAlertRow } from '../admin/dashboard';
 import { sendTelegramWithToken } from '../telegram/service';
@@ -349,11 +349,7 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] || ch);
 }
 
-export function isPlaceholderEmail(email: string): boolean {
-  const normalized = str(email).toLowerCase();
-  if (!normalized) return false;
-  return normalized.startsWith('telegram_') && normalized.endsWith('@login.local');
-}
+export { isPlaceholderEmail };
 
 export async function sendNotificationEmail(c: Ctx, target: string, title: string, body: string): Promise<void> {
   const to = str(target);

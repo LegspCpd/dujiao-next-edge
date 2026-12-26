@@ -1,10 +1,34 @@
 import type { AppEnv } from './http';
 
+export interface MailAttachment {
+  filename: string;
+  content: string;
+}
+
 export interface MailMessage {
   to: string;
   subject: string;
   html: string;
   text?: string;
+  attachments?: MailAttachment[];
+  fromName?: string;
+  replyTo?: string;
+}
+
+export function isPlaceholderEmail(email: string): boolean {
+  const normalized = String(email ?? '').trim().toLowerCase();
+  if (!normalized) return false;
+  return normalized.startsWith('telegram_') && normalized.endsWith('@login.local');
+}
+
+function base64EncodeUtf8(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
 }
 
 export interface SmtpConfig {
@@ -36,16 +60,30 @@ export class MailNotConfiguredError extends Error {
 }
 
 export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): Promise<void> {
+  if (isPlaceholderEmail(msg.to)) return;
   const apiKey = String(cfg.resend_api_key || cfg.api_key || env.RESEND_API_KEY || '').trim();
   const from = String(cfg.from || env.MAIL_FROM || '').trim();
-  const fromName = String(cfg.from_name || '').trim();
+  const fromName = String(msg.fromName || cfg.from_name || '').trim();
   const fromHeader = from ? (fromName ? `${fromName} <${from}>` : from) : '';
+  const attachments = msg.attachments ?? [];
 
   if (apiKey && fromHeader) {
-    const res = await fetch('https://api.resend.com/emails', {
+    const payload: Record<string, unknown> = {
+      from: fromHeader,
+      to: [msg.to],
+      subject: msg.subject,
+      html: msg.html,
+      text: msg.text,
+    };
+    if (msg.replyTo) payload.reply_to = msg.replyTo;
+    if (attachments.length) {
+      payload.attachments = attachments.map((a) => ({ filename: a.filename, content: base64EncodeUtf8(a.content) }));
+    }
+    const resendBase = String(env.RESEND_API_BASE || 'https://api.resend.com').trim().replace(/\/+$/, '');
+    const res = await fetch(`${resendBase}/emails`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: fromHeader, to: [msg.to], subject: msg.subject, html: msg.html, text: msg.text }),
+      body: JSON.stringify(payload),
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
@@ -84,6 +122,8 @@ export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): 
       subject: msg.subject,
       html: msg.html,
       text: msg.text,
+      ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+      ...(attachments.length ? { attachments: attachments.map((a) => ({ filename: a.filename, content: a.content })) } : {}),
     });
     return;
   } catch (err: any) {

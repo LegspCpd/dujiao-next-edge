@@ -12,7 +12,7 @@ import {
   type Db,
   type Tx,
 } from '../../core/db';
-import { ApiError } from '../../core/http';
+import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import { getOrderConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
@@ -1037,9 +1037,53 @@ export async function createOrder(
   return created;
 }
 
+// ---------- Parent status sync ----------
+
+export function calculateParentStatus(children: Array<{ status: string }>, currentStatus: string): string {
+  if (!children.length) return currentStatus;
+  const counts: Record<string, number> = {};
+  for (const child of children) {
+    const st = String(child.status ?? '').trim().toLowerCase();
+    counts[st] = (counts[st] ?? 0) + 1;
+  }
+  const size = children.length;
+  if (counts[ORDER_STATUS.canceled] === size) return ORDER_STATUS.canceled;
+  if (counts[ORDER_STATUS.refunded] === size) return ORDER_STATUS.refunded;
+  if ((counts[ORDER_STATUS.refunded] ?? 0) > 0 || (counts[ORDER_STATUS.partiallyRefunded] ?? 0) > 0) {
+    return ORDER_STATUS.partiallyRefunded;
+  }
+  if (counts[ORDER_STATUS.completed] === size) return ORDER_STATUS.completed;
+  const delivered = (counts[ORDER_STATUS.delivered] ?? 0) + (counts[ORDER_STATUS.completed] ?? 0);
+  if (delivered === size) return ORDER_STATUS.delivered;
+  if (delivered > 0) return ORDER_STATUS.partiallyDelivered;
+  if ((counts[ORDER_STATUS.fulfilling] ?? 0) > 0) return ORDER_STATUS.fulfilling;
+  if ((counts[ORDER_STATUS.paid] ?? 0) > 0) return ORDER_STATUS.paid;
+  if ((counts[ORDER_STATUS.pendingPayment] ?? 0) > 0) return ORDER_STATUS.pendingPayment;
+  return currentStatus;
+}
+
+export async function syncParentStatus(c: Ctx, parentId: number, now: string): Promise<string> {
+  if (!parentId) return '';
+  const parent = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [parentId]);
+  if (!parent) return '';
+  if (rowIntOrNull(parent.parent_id) !== null) return '';
+  const currentStatus = rowString(parent.status);
+  if (currentStatus === ORDER_STATUS.canceled) return currentStatus;
+  const children = await c.db.all<{ status: unknown }>('SELECT status FROM orders WHERE deleted_at IS NULL AND parent_id = ?', [
+    parentId,
+  ]);
+  const newStatus = calculateParentStatus(
+    children.map((ch) => ({ status: rowString(ch.status) })),
+    currentStatus,
+  );
+  if (!newStatus || newStatus === currentStatus) return currentStatus;
+  await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [newStatus, now, parentId]);
+  return newStatus;
+}
+
 // ---------- Cancel ----------
 
-export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollbackCoupon: boolean): Promise<void> {
+export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollbackCoupon: boolean, reason = 'order_canceled'): Promise<void> {
   const nowIso = new Date().toISOString();
   const childIds = order.children.map((c) => c.id);
   const allItems = order.children.length
@@ -1113,7 +1157,7 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
     );
   });
 
-  await handleOrderCanceled(db, order.id, 'order_canceled').catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));
+  await handleOrderCanceled(db, order.id, reason).catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));
   order.status = ORDER_STATUS.canceled;
   order.canceled_at = nowIso;
   order.updated_at = nowIso;

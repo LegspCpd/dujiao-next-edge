@@ -4,6 +4,8 @@ import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime } from '../.
 import { ApiError, badRequest, buildPagination, forbidden, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { getSetting, setSetting } from '../../core/settings';
 import { BUILTIN_ROLE_SEEDS } from '../../core/rbac-seeds';
+import { sendOrderStatusEmailForOrder } from '../order/email';
+import { getOrderById, syncParentStatus } from '../order/service';
 
 function isObj(v: unknown): v is Record<string, any> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -717,30 +719,125 @@ export async function restartService(c: Ctx): Promise<Response> {
 
 // ---------- Fulfillment ----------
 
+function manualDeliveryToString(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw);
+  return '';
+}
+
+function normalizeManualDeliveryEntries(raw: unknown): Array<Record<string, string>> {
+  if (!Array.isArray(raw)) return [];
+  const entries: Array<Record<string, string>> = [];
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    const key = manualDeliveryToString(item.key).trim();
+    const value = manualDeliveryToString(item.value).trim();
+    if (!key && !value) continue;
+    const entry: Record<string, string> = {};
+    if (key) entry.key = key;
+    if (value) entry.value = value;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+function normalizeManualDeliveryPrimitive(raw: unknown): string | number | boolean | null {
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    return text ? text : null;
+  }
+  if (typeof raw === 'boolean' || typeof raw === 'number') return raw;
+  return null;
+}
+
+function normalizeManualDeliveryData(raw: unknown): Record<string, unknown> {
+  if (!isObj(raw) || !Object.keys(raw).length) return {};
+  const normalized: Record<string, unknown> = {};
+  const note = manualDeliveryToString(raw.note).trim();
+  if (note) normalized.note = note;
+  if (raw.entries !== undefined) {
+    const entries = normalizeManualDeliveryEntries(raw.entries);
+    if (entries.length) normalized.entries = entries;
+  }
+  const keys = Object.keys(raw)
+    .filter((key) => key !== 'note' && key !== 'entries')
+    .sort();
+  for (const key of keys) {
+    const value = normalizeManualDeliveryPrimitive(raw[key]);
+    if (value === null) continue;
+    normalized[key] = value;
+  }
+  return normalized;
+}
+
+function buildManualDeliveryPayload(data: Record<string, unknown>): string {
+  if (!Object.keys(data).length) return '';
+  const lines: string[] = [];
+  if (typeof data.note === 'string' && data.note.trim()) lines.push(data.note);
+  if (Array.isArray(data.entries)) {
+    for (const item of data.entries) {
+      if (!isObj(item)) continue;
+      const key = manualDeliveryToString(item.key).trim();
+      const value = manualDeliveryToString(item.value).trim();
+      if (!key && !value) continue;
+      if (!key) {
+        lines.push(value);
+        continue;
+      }
+      if (!value) {
+        lines.push(key);
+        continue;
+      }
+      lines.push(`${key}: ${value}`);
+    }
+  }
+  const extraKeys = Object.keys(data)
+    .filter((key) => key !== 'note' && key !== 'entries')
+    .sort();
+  for (const key of extraKeys) {
+    const valueText = manualDeliveryToString(data[key]).trim();
+    if (!valueText) continue;
+    lines.push(`${key}: ${valueText}`);
+  }
+  return lines.join('\n').trim();
+}
+
 export async function adminCreateFulfillment(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const orderId = Number(body.order_id ?? 0) || 0;
-  const payload = String(body.payload ?? '').trim();
-  const deliveryData = isObj(body.delivery_data) ? body.delivery_data : {};
+  const rawPayload = String(body.payload ?? '').trim();
+  const deliveryData = normalizeManualDeliveryData(body.delivery_data);
   if (!orderId) throw badRequest('error.bad_request');
-  const order = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [orderId]);
+  const order = await getOrderById(c.db, orderId);
   if (!order) throw new ApiError(404, 'error.order_not_found');
-  const status = rowString(order.status);
-  if (!['paid', 'fulfilling'].includes(status)) throw new ApiError(400, 'error.order_status_invalid');
-  if (!payload && !Object.keys(deliveryData).length) throw new ApiError(400, 'error.fulfillment_invalid');
-  const existing = await c.db.get('SELECT id FROM fulfillments WHERE order_id = ? AND deleted_at IS NULL', [orderId]);
-  if (existing) throw new ApiError(400, 'error.fulfillment_exists');
+  if (order.parent_id === null && order.children.length > 0) throw new ApiError(400, 'error.fulfillment_invalid');
+  if (order.status !== 'paid' && order.status !== 'fulfilling') throw new ApiError(400, 'error.order_status_invalid');
+  if (!rawPayload && !Object.keys(deliveryData).length) throw new ApiError(400, 'error.fulfillment_invalid');
+  const payload = rawPayload || buildManualDeliveryPayload(deliveryData);
   const now = new Date().toISOString();
   const id = await c.db.nextId('fulfillments');
   await c.db.tx(async (tx) => {
+    const locked = await tx.get<Record<string, unknown>>('SELECT status FROM orders WHERE id = ? AND deleted_at IS NULL', [orderId]);
+    if (!locked) throw new ApiError(404, 'error.order_not_found');
+    const lockedStatus = rowString(locked.status);
+    if (lockedStatus !== 'paid' && lockedStatus !== 'fulfilling') throw new ApiError(400, 'error.order_status_invalid');
+    const existing = await tx.get('SELECT id FROM fulfillments WHERE order_id = ? AND deleted_at IS NULL LIMIT 1', [orderId]);
+    if (existing) throw new ApiError(400, 'error.fulfillment_exists');
     await tx.run(
-      `INSERT INTO fulfillments (id, order_id, type, status, payload, delivery_data_json, delivered_by, delivered_at, created_at, updated_at)
+      `INSERT INTO fulfillments (id, order_id, type, status, payload, logistics_json, delivered_by, delivered_at, created_at, updated_at)
        VALUES (?, ?, 'manual', 'delivered', ?, ?, ?, ?, ?, ?)`,
       [id, orderId, payload, JSON.stringify(deliveryData), c.admin?.adminId ?? null, now, now, now],
     );
-    await tx.run(`UPDATE orders SET status = 'completed', updated_at = ? WHERE id = ?`, [now, orderId]);
-    await tx.guard(`(SELECT status FROM orders WHERE id = ${orderId}) = 'completed'`);
+    await tx.run(`UPDATE orders SET status = 'delivered', updated_at = ? WHERE id = ?`, [now, orderId]);
+    await tx.guard(`(SELECT status FROM orders WHERE id = ${orderId}) = 'delivered'`);
   });
+  if (order.parent_id !== null) {
+    const parentStatus = await syncParentStatus(c, order.parent_id, now);
+    const status = parentStatus || 'delivered';
+    if (status !== 'canceled') await sendOrderStatusEmailForOrder(c, order.parent_id, status);
+  } else {
+    await sendOrderStatusEmailForOrder(c, orderId, 'delivered');
+  }
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM fulfillments WHERE id = ?', [id]);
   return ok(c, {
     id: rowInt(row!.id),
@@ -748,7 +845,8 @@ export async function adminCreateFulfillment(c: Ctx): Promise<Response> {
     type: rowString(row!.type),
     status: rowString(row!.status),
     payload: rowString(row!.payload),
-    delivery_data: rowJson(row!.delivery_data_json, {}),
+    payload_line_count: 0,
+    delivery_data: rowJson(row!.logistics_json, {}),
     delivered_by: rowIntOrNull(row!.delivered_by),
     delivered_at: rowTime(row!.delivered_at),
     created_at: rowTime(row!.created_at),

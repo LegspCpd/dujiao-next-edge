@@ -2,7 +2,9 @@ import { uuid } from '../../core/crypto';
 import { nowIso, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
-import { ORDER_STATUS, getOrderById, type OrderEntity } from '../order/service';
+import { ORDER_STATUS, getOrderById, syncParentStatus, type OrderEntity } from '../order/service';
+
+export { syncParentStatus };
 import { connectionPresenter, getAdapterForConnection, getConnectionByID, type SiteConnection } from '../siteconnection/service';
 import { isUpstreamCancelNotAllowed, type UpstreamFulfillment, type UpstreamOrderDetail } from '../upstream/adapter';
 import { enqueueNotificationEvent } from '../notification/service';
@@ -393,48 +395,6 @@ export async function getProcurementPayload(c: Ctx, id: number): Promise<{ paylo
 }
 
 // ---------- lifecycle helpers ----------
-
-function calculateParentStatus(children: Array<{ status: string }>, currentStatus: string): string {
-  if (!children.length) return currentStatus;
-  const counts: Record<string, number> = {};
-  for (const child of children) {
-    const s = String(child.status ?? '').trim().toLowerCase();
-    counts[s] = (counts[s] ?? 0) + 1;
-  }
-  const size = children.length;
-  if (counts[ORDER_STATUS.canceled] === size) return ORDER_STATUS.canceled;
-  if (counts[ORDER_STATUS.refunded] === size) return ORDER_STATUS.refunded;
-  if ((counts[ORDER_STATUS.refunded] ?? 0) > 0 || (counts[ORDER_STATUS.partiallyRefunded] ?? 0) > 0) {
-    return ORDER_STATUS.partiallyRefunded;
-  }
-  if (counts[ORDER_STATUS.completed] === size) return ORDER_STATUS.completed;
-  const delivered = (counts[ORDER_STATUS.delivered] ?? 0) + (counts[ORDER_STATUS.completed] ?? 0);
-  if (delivered === size) return ORDER_STATUS.delivered;
-  if (delivered > 0) return ORDER_STATUS.partiallyDelivered;
-  if ((counts[ORDER_STATUS.fulfilling] ?? 0) > 0) return ORDER_STATUS.fulfilling;
-  if ((counts[ORDER_STATUS.paid] ?? 0) > 0) return ORDER_STATUS.paid;
-  if ((counts[ORDER_STATUS.pendingPayment] ?? 0) > 0) return ORDER_STATUS.pendingPayment;
-  return currentStatus;
-}
-
-export async function syncParentStatus(c: Ctx, parentId: number, now: string): Promise<string> {
-  if (!parentId) return '';
-  const parent = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [parentId]);
-  if (!parent) return '';
-  if (rowIntOrNull(parent.parent_id) !== null) return '';
-  const currentStatus = rowString(parent.status);
-  if (currentStatus === ORDER_STATUS.canceled) return currentStatus;
-  const children = await c.db.all<{ status: unknown }>('SELECT status FROM orders WHERE deleted_at IS NULL AND parent_id = ?', [
-    parentId,
-  ]);
-  const newStatus = calculateParentStatus(
-    children.map((ch) => ({ status: rowString(ch.status) })),
-    currentStatus,
-  );
-  if (!newStatus || newStatus === currentStatus) return currentStatus;
-  await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [newStatus, now, parentId]);
-  return newStatus;
-}
 
 export async function deliverUpstreamOrder(
   c: Ctx,
