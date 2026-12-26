@@ -5,7 +5,7 @@ import { formatMoney, parseMoney } from '../../core/money';
 import { applyPaymentSuccess, getPaymentById } from '../payment/service';
 import { creditWalletDirect, debitWalletDirect, ensureWalletAccount, listWalletTransactions } from '../wallet/service';
 
-function adminUser(row: Record<string, unknown>, balance?: string): Record<string, unknown> {
+export function adminUser(row: Record<string, unknown>, balance?: string): Record<string, unknown> {
   const out: Record<string, unknown> = {
     id: rowInt(row.id),
     email: rowString(row.email),
