@@ -18,6 +18,7 @@ import { registerAdProxyRoutes } from './modules/adproxy/routes';
 import { registerMappingRoutes } from './modules/catalog/mapping/routes';
 import { registerSiteConnectionRoutes } from './modules/siteconnection/routes';
 import { registerProcurementRoutes } from './modules/procurement/routes';
+import { registerReconciliationRoutes } from './modules/reconciliation/routes';
 
 export interface App {
   router: Router;
@@ -55,6 +56,7 @@ export function buildRouter(): Router {
   registerMappingRoutes(router);
   registerSiteConnectionRoutes(router);
   registerProcurementRoutes(router);
+  registerReconciliationRoutes(router);
 
   return router;
 }
