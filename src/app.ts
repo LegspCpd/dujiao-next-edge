@@ -23,6 +23,7 @@ import { registerTelegramRoutes } from './modules/telegram/routes';
 import { registerChannelClientRoutes } from './modules/channelclient/routes';
 import { registerResellerRoutes } from './modules/reseller/routes';
 import { registerChannelRoutes } from './modules/channelapi/routes';
+import { registerUpstreamApiRoutes } from './modules/upstreamapi/routes';
 
 export interface App {
   router: Router;
@@ -65,6 +66,7 @@ export function buildRouter(): Router {
   registerChannelClientRoutes(router);
   registerResellerRoutes(router);
   registerChannelRoutes(router);
+  registerUpstreamApiRoutes(router);
 
   return router;
 }
@@ -77,7 +79,7 @@ function corsMiddleware(): Middleware {
       'Access-Control-Allow-Credentials': 'true',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers':
-        'Content-Type, Content-Length, Accept-Encoding, Authorization, Cache-Control, X-Requested-With, X-CSRF-Token, X-Lang, X-Request-ID, Dujiao-Next-Channel-Key, Dujiao-Next-Upstream-Key',
+        'Content-Type, Content-Length, Accept-Encoding, Authorization, Cache-Control, X-Requested-With, X-CSRF-Token, X-Lang, X-Request-ID, Dujiao-Next-Channel-Key, Dujiao-Next-Channel-Timestamp, Dujiao-Next-Channel-Signature, Dujiao-Next-Api-Key, Dujiao-Next-Timestamp, Dujiao-Next-Signature, Dujiao-Next-Upstream-Key',
       'Access-Control-Max-Age': '600',
     };
     if (origin) headers.Vary = 'Origin';

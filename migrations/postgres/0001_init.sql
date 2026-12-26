@@ -1094,6 +1094,7 @@ CREATE INDEX IF NOT EXISTS idx_downstream_order_refs_trace_id ON downstream_orde
 CREATE INDEX IF NOT EXISTS idx_downstream_order_refs_created_at ON downstream_order_refs (created_at);
 CREATE INDEX IF NOT EXISTS idx_downstream_order_refs_updated_at ON downstream_order_refs (updated_at);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_downstream_order_refs_order_id ON downstream_order_refs (order_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_downstream_order_refs_credential_downstream_no ON downstream_order_refs (api_credential_id, downstream_order_no);
 CREATE INDEX IF NOT EXISTS idx_email_verify_codes_email ON email_verify_codes (email);
 CREATE INDEX IF NOT EXISTS idx_email_verify_codes_user_id ON email_verify_codes (user_id);
 CREATE INDEX IF NOT EXISTS idx_email_verify_codes_purpose ON email_verify_codes (purpose);
