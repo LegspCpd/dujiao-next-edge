@@ -12,6 +12,7 @@ import { registerContentRoutes } from './modules/content/routes';
 import { registerUploadRoutes } from './modules/upload/routes';
 import { registerSitemapRoutes } from './modules/sitemap/routes';
 import { registerAdminRoutes } from './modules/admin/routes';
+import { registerAffiliateRoutes } from './modules/affiliate/routes';
 
 export interface App {
   router: Router;
@@ -43,6 +44,7 @@ export function buildRouter(): Router {
   registerUploadRoutes(router);
   registerSitemapRoutes(router);
   registerAdminRoutes(router);
+  registerAffiliateRoutes(router);
 
   return router;
 }

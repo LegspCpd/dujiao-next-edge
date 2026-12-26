@@ -135,6 +135,8 @@ export async function previewUserOrder(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   return ok(c, preview);
 }
@@ -148,6 +150,8 @@ export async function createUserOrder(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   return ok(c, await enrichDetail(c.db, order));
 }
@@ -161,6 +165,8 @@ export async function createUserOrderAndPay(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   const detail = await enrichDetail(c.db, order);
   const channelId = Number(body.channel_id ?? 0) || 0;
@@ -306,6 +312,8 @@ export async function previewGuestOrder(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   return ok(c, preview);
 }
@@ -323,6 +331,8 @@ export async function createGuestOrder(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   return ok(c, await enrichDetail(c.db, order));
 }
@@ -340,6 +350,8 @@ export async function createGuestOrderAndPay(c: Ctx): Promise<Response> {
     couponCode: String(body.coupon_code ?? ''),
     clientIp: clientIp(c),
     manualFormData: parseManualFormData(body.manual_form_data),
+    affiliateCode: String(body.affiliate_code ?? ''),
+    affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
   });
   const detail = await enrichDetail(c.db, order);
   const channelId = Number(body.channel_id ?? 0) || 0;

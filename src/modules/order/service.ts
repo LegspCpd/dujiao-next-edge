@@ -15,6 +15,7 @@ import { ApiError } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import { getOrderConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
+import { handleOrderCanceled, resolveOrderAffiliateSnapshot } from '../affiliate/service';
 import {
   applyPromotion,
   decodePaymentChannelIds,
@@ -320,6 +321,8 @@ export interface BuildOrderParams {
   clientIp?: string;
   manualFormData?: Record<string, unknown>;
   skipManualFormCheck?: boolean;
+  affiliateCode?: string;
+  affiliateVisitorKey?: string;
 }
 
 interface OrderItemDraft {
@@ -764,6 +767,7 @@ export async function createOrder(
 
   const couponSnapshot = result.appliedCoupon;
   const userId = input.isGuest ? 0 : input.userId;
+  const affiliateSnapshot = await resolveOrderAffiliateSnapshot(db, userId, input.affiliateCode, input.affiliateVisitorKey);
 
   await db.tx(async (tx: Tx) => {
     await tx.run(
@@ -772,7 +776,7 @@ export async function createOrder(
         total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
         affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
         expires_at, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL, '', 0, ?, '', ?, ?, ?)`,
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', 0, ?, '', ?, ?, ?)`,
       [
         parentId,
         orderNo,
@@ -794,6 +798,8 @@ export async function createOrder(
         result.memberLevelId,
         couponId,
         result.orderPromotionId,
+        affiliateSnapshot.profileId,
+        affiliateSnapshot.code,
         (input.clientIp || '').trim(),
         expiresAt,
         nowIso,
@@ -999,6 +1005,7 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
     );
   });
 
+  await handleOrderCanceled(db, order.id, 'order_canceled').catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));
   order.status = ORDER_STATUS.canceled;
   order.canceled_at = nowIso;
   order.updated_at = nowIso;

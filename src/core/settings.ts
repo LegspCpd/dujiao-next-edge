@@ -326,9 +326,10 @@ export function publicCaptchaSetting(captcha: SettingMap): SettingMap {
 export function publicAffiliateSetting(affiliate: SettingMap): SettingMap {
   return {
     enabled: parseBool(affiliate.enabled, false),
-    commission_rate_percent: String(affiliate.commission_rate_percent ?? affiliate.default_rate_percent ?? '0'),
-    min_withdraw_amount: String(affiliate.min_withdraw_amount ?? '0'),
-    settlement_confirm_days: Number(affiliate.settlement_confirm_days ?? 0),
+    commission_rate: Number(affiliate.commission_rate ?? 0) || 0,
+    confirm_days: Number(affiliate.confirm_days ?? 0) || 0,
+    min_withdraw_amount: Number(affiliate.min_withdraw_amount ?? 0) || 0,
+    withdraw_channels: parseStringArray(affiliate.withdraw_channels),
   };
 }
 

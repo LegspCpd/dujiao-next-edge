@@ -2,6 +2,7 @@ import { rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Tx } f
 import { ApiError } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
+import { handleOrderPaid } from '../affiliate/service';
 import {
   allowedChannelIdsForItems,
   attachOrderRelations,
@@ -490,6 +491,7 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
       paymentId,
     ]);
   });
+  await handleOrderPaid(db, order.id).catch((err) => console.error('[affiliate] handleOrderPaid failed', err));
 }
 
 // ---------- Payment success handling (callbacks) ----------
