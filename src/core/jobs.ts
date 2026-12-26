@@ -3,6 +3,7 @@ import { rowInt, type Db } from './db';
 import type { Ctx } from './http';
 import { attachOrderRelations, cancelOrderWithChildren, mapOrderRow, ORDER_STATUS, type OrderEntity } from '../modules/order/service';
 import { syncAcceptedProcurementOrders } from '../modules/procurement/service';
+import { processPendingBroadcasts } from '../modules/telegram/service';
 
 export interface ScheduledResult {
   expiredOrders: number;
@@ -38,6 +39,11 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
       await syncAcceptedProcurementOrders(c);
     } catch (err) {
       console.error('[jobs] procurement sync failed', err);
+    }
+    try {
+      await processPendingBroadcasts(c);
+    } catch (err) {
+      console.error('[jobs] telegram broadcast sync failed', err);
     }
   }
   return result;

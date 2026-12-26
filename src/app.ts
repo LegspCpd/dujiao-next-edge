@@ -19,6 +19,8 @@ import { registerMappingRoutes } from './modules/catalog/mapping/routes';
 import { registerSiteConnectionRoutes } from './modules/siteconnection/routes';
 import { registerProcurementRoutes } from './modules/procurement/routes';
 import { registerReconciliationRoutes } from './modules/reconciliation/routes';
+import { registerTelegramRoutes } from './modules/telegram/routes';
+import { registerChannelClientRoutes } from './modules/channelclient/routes';
 
 export interface App {
   router: Router;
@@ -57,6 +59,8 @@ export function buildRouter(): Router {
   registerSiteConnectionRoutes(router);
   registerProcurementRoutes(router);
   registerReconciliationRoutes(router);
+  registerTelegramRoutes(router);
+  registerChannelClientRoutes(router);
 
   return router;
 }

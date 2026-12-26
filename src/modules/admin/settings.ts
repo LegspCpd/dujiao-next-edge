@@ -1184,9 +1184,26 @@ function normalizeTelegramBot(raw: SettingMap): SettingMap {
   };
 }
 
-async function loadTelegramBotConfig(db: Db): Promise<SettingMap> {
+export async function loadTelegramBotConfig(db: Db): Promise<SettingMap> {
   const stored = await getSetting(db, SETTING_KEYS.telegramBotConfig);
   return normalizeTelegramBot(stored ?? {});
+}
+
+export async function loadTelegramBotRuntimeStatus(db: Db): Promise<Record<string, unknown>> {
+  const stored = await getSetting(db, SETTING_KEYS.telegramBotRuntimeStatus);
+  const src = isObj(stored) ? stored : {};
+  return {
+    connected: parseBool(src.connected, false),
+    last_seen_at: str(src.last_seen_at),
+    bot_version: str(src.bot_version),
+    webhook_status: str(src.webhook_status),
+    machine_code: str(src.machine_code),
+    license_status: str(src.license_status),
+    license_expires_at: str(src.license_expires_at),
+    warnings: Array.isArray(src.warnings) ? src.warnings.map(String) : [],
+    config_version: intOr(src.config_version, 0),
+    last_config_sync_at: str(src.last_config_sync_at),
+  };
 }
 
 export async function adminGetTelegramBot(c: Ctx): Promise<Response> {
@@ -1205,20 +1222,7 @@ export async function adminUpdateTelegramBot(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetTelegramBotRuntimeStatus(c: Ctx): Promise<Response> {
-  const stored = await getSetting(c.db, SETTING_KEYS.telegramBotRuntimeStatus);
-  const src = isObj(stored) ? stored : {};
-  return ok(c, {
-    connected: parseBool(src.connected, false),
-    last_seen_at: str(src.last_seen_at),
-    bot_version: str(src.bot_version),
-    webhook_status: str(src.webhook_status),
-    machine_code: str(src.machine_code),
-    license_status: str(src.license_status),
-    license_expires_at: str(src.license_expires_at),
-    warnings: Array.isArray(src.warnings) ? src.warnings.map(String) : [],
-    config_version: intOr(src.config_version, 0),
-    last_config_sync_at: str(src.last_config_sync_at),
-  });
+  return ok(c, await loadTelegramBotRuntimeStatus(c.db));
 }
 
 // ---------- Notification center ----------

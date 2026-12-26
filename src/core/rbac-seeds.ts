@@ -967,6 +967,10 @@ export const BUILTIN_ROLE_SEEDS: RoleSeed[] = [
         "action": "GET"
       },
       {
+        "object": "/admin/telegram-bot/broadcasts/:id",
+        "action": "DELETE"
+      },
+      {
         "object": "/admin/telegram-bot/users",
         "action": "GET"
       },
