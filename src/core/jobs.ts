@@ -5,6 +5,8 @@ import { attachOrderRelations, cancelOrderWithChildren, mapOrderRow, ORDER_STATU
 import { syncAcceptedProcurementOrders } from '../modules/procurement/service';
 import { processPendingBroadcasts } from '../modules/telegram/service';
 import { confirmDueLedgerEntries } from '../modules/reseller/accounting';
+import { confirmDueCommissions } from '../modules/affiliate/service';
+import { dispatchNotificationEvent } from '../modules/notification/service';
 
 export interface ScheduledResult {
   expiredOrders: number;
@@ -41,6 +43,11 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
   } catch (err) {
     console.error('[jobs] reseller confirm ledger failed', err);
   }
+  try {
+    await confirmDueCommissions(db, new Date(now));
+  } catch (err) {
+    console.error('[jobs] affiliate confirm commissions failed', err);
+  }
   if (c) {
     try {
       await syncAcceptedProcurementOrders(c);
@@ -51,6 +58,16 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
       await processPendingBroadcasts(c);
     } catch (err) {
       console.error('[jobs] telegram broadcast sync failed', err);
+    }
+    try {
+      await dispatchNotificationEvent(c, {
+        eventType: 'exception_alert_check',
+        bizType: 'dashboard_alert',
+        bizId: 0,
+        data: { message: 'scheduled_inventory_alert_check' },
+      });
+    } catch (err) {
+      console.error('[jobs] notification alert check failed', err);
     }
   }
   return result;

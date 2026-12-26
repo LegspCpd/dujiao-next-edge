@@ -5,6 +5,7 @@ import { formatMoney, parseMoney } from '../../core/money';
 import { ORDER_STATUS, getOrderById, type OrderEntity } from '../order/service';
 import { connectionPresenter, getAdapterForConnection, getConnectionByID, type SiteConnection } from '../siteconnection/service';
 import { isUpstreamCancelNotAllowed, type UpstreamFulfillment, type UpstreamOrderDetail } from '../upstream/adapter';
+import { enqueueNotificationEvent } from '../notification/service';
 
 export const PROCUREMENT_STATUS = {
   pending: 'pending',
@@ -502,6 +503,16 @@ async function rollbackLocalOrderOnProcurementFailure(c: Ctx, procOrder: Procure
     if (parentId) await syncParentStatus(c, parentId, now);
   }
   console.error('[procurement] failure', procOrder.id, errMsg);
+  await enqueueNotificationEvent(c, {
+    eventType: 'exception_alert',
+    bizType: 'procurement',
+    bizId: procOrder.id,
+    data: {
+      procurement_order_id: procOrder.id,
+      local_order_no: procOrder.local_order_no,
+      error: errMsg,
+    },
+  });
 }
 
 export async function handleUpstreamCallback(

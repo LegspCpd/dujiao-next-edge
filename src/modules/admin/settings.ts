@@ -12,6 +12,17 @@ import {
   type SettingMap,
 } from '../../core/settings';
 import { decodeOrderRiskControlConfig, defaultOrderRiskControlConfig } from '../orderrisk/service';
+import {
+  applyNotificationCenterPatch,
+  buildNotificationTestVariables,
+  loadNotificationCenterSetting,
+  maskNotificationCenterSetting,
+  recordNotificationLog,
+  renderNotificationTemplate,
+  sendNotificationEmail,
+  sendNotificationFeishu,
+  sendNotificationTelegram,
+} from '../notification/service';
 
 const LOCALES = ['zh-CN', 'zh-TW', 'en-US'] as const;
 
@@ -1153,167 +1164,16 @@ export async function adminGetTelegramBotRuntimeStatus(c: Ctx): Promise<Response
 
 // ---------- Notification center ----------
 
-function defaultNotificationCenter(): SettingMap {
-  return {
-    default_locale: 'zh-CN',
-    channels: {
-      email: { enabled: false, recipients: [] },
-      telegram: { enabled: false, recipients: [] },
-      feishu: { enabled: false, app_id: '', app_secret: '', receive_id_type: 'chat_id', recipients: [] },
-    },
-    scenes: { wallet_recharge_success: true, order_paid_success: true, manual_fulfillment_pending: true, exception_alert: true },
-    templates: {
-      wallet_recharge_success: {
-        'zh-CN': { title: '用户充值成功通知', body: '用户：{{customer_label}}\n邮箱：{{customer_email}}\n充值单号：{{recharge_no}}\n充值金额：{{amount}} {{currency}}\n支付渠道：{{payment_channel}}' },
-        'zh-TW': { title: '用戶儲值成功通知', body: '用戶：{{customer_label}}\n郵箱：{{customer_email}}\n儲值單號：{{recharge_no}}\n儲值金額：{{amount}} {{currency}}\n支付渠道：{{payment_channel}}' },
-        'en-US': { title: 'Wallet Recharge Succeeded', body: 'Customer: {{customer_label}}\nEmail: {{customer_email}}\nRecharge No: {{recharge_no}}\nAmount: {{amount}} {{currency}}\nChannel: {{payment_channel}}' },
-      },
-      order_paid_success: {
-        'zh-CN': { title: '订单支付成功通知', body: '购买人：{{customer_label}}\n邮箱：{{customer_email}}\n订单号：{{order_no}}\n订单金额：{{amount}} {{currency}}\n支付渠道：{{payment_channel}}\n商品明细：\n{{items_summary}}\n交付摘要：{{delivery_summary}}' },
-        'zh-TW': { title: '訂單支付成功通知', body: '購買人：{{customer_label}}\n郵箱：{{customer_email}}\n訂單號：{{order_no}}\n訂單金額：{{amount}} {{currency}}\n支付渠道：{{payment_channel}}\n商品明細：\n{{items_summary}}\n交付摘要：{{delivery_summary}}' },
-        'en-US': { title: 'Order Payment Succeeded', body: 'Customer: {{customer_label}}\nEmail: {{customer_email}}\nOrder No: {{order_no}}\nAmount: {{amount}} {{currency}}\nChannel: {{payment_channel}}\nItems:\n{{items_summary}}\nDelivery Summary: {{delivery_summary}}' },
-      },
-      manual_fulfillment_pending: {
-        'zh-CN': { title: '待人工交付订单提醒', body: '购买人：{{customer_label}}\n邮箱：{{customer_email}}\n订单号：{{order_no}}\n订单状态：{{order_status}}\n待处理商品：\n{{fulfillment_items_summary}}\n交付摘要：{{delivery_summary}}' },
-        'zh-TW': { title: '待人工交付訂單提醒', body: '購買人：{{customer_label}}\n郵箱：{{customer_email}}\n訂單號：{{order_no}}\n訂單狀態：{{order_status}}\n待處理商品：\n{{fulfillment_items_summary}}\n交付摘要：{{delivery_summary}}' },
-        'en-US': { title: 'Manual Fulfillment Required', body: 'Customer: {{customer_label}}\nEmail: {{customer_email}}\nOrder No: {{order_no}}\nOrder Status: {{order_status}}\nPending Items:\n{{fulfillment_items_summary}}\nDelivery Summary: {{delivery_summary}}' },
-      },
-      exception_alert: {
-        'zh-CN': { title: '系统异常告警', body: '告警类型：{{alert_type}}\n告警级别：{{alert_level}}\n当前值：{{alert_value}}\n阈值：{{alert_threshold}}\n详情：{{message}}\n{{affected_items_summary}}' },
-        'zh-TW': { title: '系統異常告警', body: '告警類型：{{alert_type}}\n告警級別：{{alert_level}}\n當前值：{{alert_value}}\n閾值：{{alert_threshold}}\n詳情：{{message}}\n{{affected_items_summary}}' },
-        'en-US': { title: 'System Exception Alert', body: 'Type: {{alert_type}}\nLevel: {{alert_level}}\nCurrent: {{alert_value}}\nThreshold: {{alert_threshold}}\nDetails: {{message}}\n{{affected_items_summary}}' },
-      },
-    },
-    dedupe_ttl_seconds: 300,
-    inventory_alert_interval_seconds: 1800,
-    payment_order_alert_interval_seconds: 1800,
-    payment_order_alert_check_interval_seconds: 86400,
-    ignored_product_ids: [],
-  };
-}
-
-const NOTIFICATION_SCENES = ['wallet_recharge_success', 'order_paid_success', 'manual_fulfillment_pending', 'exception_alert'];
-const FEISHU_RECEIVE_TYPES = ['chat_id', 'open_id', 'user_id', 'union_id', 'email'];
-
-function normalizeNotificationCenter(raw: SettingMap): SettingMap {
-  const base = defaultNotificationCenter();
-  const src = isObj(raw) ? raw : {};
-  const channelsSrc = isObj(src.channels) ? src.channels : {};
-  const emailSrc = isObj(channelsSrc.email) ? channelsSrc.email : {};
-  const telegramSrc = isObj(channelsSrc.telegram) ? channelsSrc.telegram : {};
-  const feishuSrc = isObj(channelsSrc.feishu) ? channelsSrc.feishu : {};
-  const scenesSrc = isObj(src.scenes) ? src.scenes : {};
-  const templatesSrc = isObj(src.templates) ? src.templates : {};
-  const localeRaw = str(src.default_locale);
-  const defaultLocale = ['zh-CN', 'zh-TW', 'en-US'].includes(localeRaw) ? localeRaw : 'zh-CN';
-  const receiveType = FEISHU_RECEIVE_TYPES.includes(str(feishuSrc.receive_id_type)) ? str(feishuSrc.receive_id_type) : 'chat_id';
-  const templates: SettingMap = {};
-  for (const sceneKey of NOTIFICATION_SCENES) {
-    const sceneSrc = isObj(templatesSrc[sceneKey]) ? templatesSrc[sceneKey] : {};
-    const baseScene = (base.templates as SettingMap)[sceneKey] as SettingMap;
-    const scene: SettingMap = {};
-    for (const lang of LOCALES) {
-      const langSrc = isObj(sceneSrc[lang]) ? sceneSrc[lang] : {};
-      const baseLang = baseScene[lang] as SettingMap;
-      scene[lang] = {
-        title: langSrc.title === undefined ? baseLang.title : str(langSrc.title),
-        body: langSrc.body === undefined ? baseLang.body : str(langSrc.body),
-      };
-    }
-    templates[sceneKey] = scene;
-  }
-  const scenes: SettingMap = {};
-  for (const key of NOTIFICATION_SCENES) scenes[key] = parseBool(scenesSrc[key], true);
-  return {
-    default_locale: defaultLocale,
-    channels: {
-      email: { enabled: parseBool(emailSrc.enabled, false), recipients: parseStringArray(emailSrc.recipients) },
-      telegram: { enabled: parseBool(telegramSrc.enabled, false), recipients: parseStringArray(telegramSrc.recipients) },
-      feishu: {
-        enabled: parseBool(feishuSrc.enabled, false),
-        app_id: str(feishuSrc.app_id),
-        app_secret: str(feishuSrc.app_secret),
-        receive_id_type: receiveType,
-        recipients: parseStringArray(feishuSrc.recipients),
-      },
-    },
-    scenes,
-    templates,
-    dedupe_ttl_seconds: clampInt(src.dedupe_ttl_seconds, 0, 86400, 300),
-    inventory_alert_interval_seconds: clampInt(src.inventory_alert_interval_seconds, 60, 604800, 1800),
-    payment_order_alert_interval_seconds: clampInt(src.payment_order_alert_interval_seconds, 60, 604800, 1800),
-    payment_order_alert_check_interval_seconds: clampInt(src.payment_order_alert_check_interval_seconds, 60, 604800, 86400),
-    ignored_product_ids: parseNumberArray(src.ignored_product_ids),
-  };
-}
-
-function maskNotificationCenter(setting: SettingMap): SettingMap {
-  const channels = setting.channels as SettingMap;
-  const feishu = channels.feishu as SettingMap;
-  return {
-    ...setting,
-    channels: {
-      ...channels,
-      feishu: { ...feishu, app_secret: '', has_app_secret: Boolean(feishu.app_secret) },
-    },
-  };
-}
-
-async function loadNotificationCenter(db: Db): Promise<SettingMap> {
-  const stored = await getSetting(db, SETTING_KEYS.notificationCenterConfig);
-  return normalizeNotificationCenter(stored ?? {});
-}
-
 export async function adminGetNotificationCenter(c: Ctx): Promise<Response> {
-  return ok(c, maskNotificationCenter(await loadNotificationCenter(c.db)));
+  return ok(c, maskNotificationCenterSetting(await loadNotificationCenterSetting(c.db)));
 }
 
 export async function adminUpdateNotificationCenter(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const current = await loadNotificationCenter(c.db);
-  const patch = isObj(body) ? body : {};
-  const next: SettingMap = JSON.parse(JSON.stringify(current));
-  for (const key of ['default_locale', 'dedupe_ttl_seconds', 'inventory_alert_interval_seconds', 'payment_order_alert_interval_seconds', 'payment_order_alert_check_interval_seconds', 'ignored_product_ids']) {
-    if (patch[key] !== undefined) next[key] = patch[key];
-  }
-  if (isObj(patch.scenes)) next.scenes = { ...(next.scenes as SettingMap), ...patch.scenes };
-  if (isObj(patch.channels)) {
-    const channels = next.channels as SettingMap;
-    for (const ch of ['email', 'telegram']) {
-      if (isObj(patch.channels[ch])) channels[ch] = { ...(channels[ch] as SettingMap), ...patch.channels[ch] };
-    }
-    if (isObj(patch.channels.feishu)) {
-      const feishuPatch = { ...patch.channels.feishu };
-      if (feishuPatch.app_secret === undefined || String(feishuPatch.app_secret).trim() === '') delete feishuPatch.app_secret;
-      channels.feishu = { ...(channels.feishu as SettingMap), ...feishuPatch };
-    }
-  }
-  if (isObj(patch.templates)) {
-    const templates = next.templates as SettingMap;
-    for (const sceneKey of NOTIFICATION_SCENES) {
-      const scenePatch = patch.templates[sceneKey];
-      if (!isObj(scenePatch)) continue;
-      const scene = templates[sceneKey] as SettingMap;
-      for (const lang of LOCALES) {
-        if (!isObj(scenePatch[lang])) continue;
-        scene[lang] = { ...(scene[lang] as SettingMap), ...scenePatch[lang] };
-      }
-    }
-  }
-  const normalized = normalizeNotificationCenter(next);
-  const channels = normalized.channels as SettingMap;
-  const email = channels.email as SettingMap;
-  const telegram = channels.telegram as SettingMap;
-  const feishu = channels.feishu as SettingMap;
-  if (email.enabled && (email.recipients as string[]).length === 0) throw new ApiError(400, 'notification config invalid: 邮件渠道已启用但未配置收件邮箱');
-  if (telegram.enabled && (telegram.recipients as string[]).length === 0) throw new ApiError(400, 'notification config invalid: Telegram 渠道已启用但未配置接收人ID');
-  if (feishu.enabled) {
-    if (!feishu.app_id) throw new ApiError(400, 'notification config invalid: 飞书 App ID 不能为空');
-    if (!feishu.app_secret) throw new ApiError(400, 'notification config invalid: 飞书 App Secret 不能为空');
-    if ((feishu.recipients as string[]).length === 0) throw new ApiError(400, 'notification config invalid: 飞书渠道已启用但未配置接收人ID');
-  }
-  await setSetting(c.db, SETTING_KEYS.notificationCenterConfig, normalized);
-  return ok(c, maskNotificationCenter(normalized));
+  const current = await loadNotificationCenterSetting(c.db);
+  const next = applyNotificationCenterPatch(current, body);
+  await setSetting(c.db, SETTING_KEYS.notificationCenterConfig, next);
+  return ok(c, maskNotificationCenterSetting(next));
 }
 
 export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
@@ -1337,9 +1197,9 @@ export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
   }
   const isTestRaw = q(c, 'is_test').trim().toLowerCase();
   if (isTestRaw === 'true' || isTestRaw === '1') {
-    where.push('is_test = 1');
+    where.push('is_test = TRUE');
   } else if (isTestRaw === 'false' || isTestRaw === '0') {
-    where.push('is_test = 0');
+    where.push('is_test = FALSE');
   }
   const createdFrom = q(c, 'created_from').trim();
   if (createdFrom) {
@@ -1377,113 +1237,51 @@ export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
   return okPage(c, items, buildPagination(page, pageSize, total));
 }
 
-function renderNotificationTemplate(template: string, variables: Record<string, unknown>): string {
-  return template.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key) => {
-    const v = variables[key];
-    return v === undefined || v === null ? '' : String(v);
-  });
-}
-
-function sampleNotificationVariables(scene: string, locale: string): Record<string, string> {
-  const zh = locale !== 'en-US';
-  const base: Record<string, string> = {
-    customer_label: zh ? '测试用户' : 'Test User',
-    customer_email: 'test@example.com',
-    order_no: 'DJ202601010001',
-    recharge_no: 'RC202601010001',
-    amount: '10.00',
-    currency: 'CNY',
-    payment_channel: zh ? '测试渠道' : 'Test Channel',
-    order_status: zh ? '已支付' : 'paid',
-    items_summary: zh ? '测试商品 x1' : 'Test Product x1',
-    delivery_summary: zh ? '自动交付' : 'Auto delivery',
-    fulfillment_items_summary: zh ? '测试商品 x1' : 'Test Product x1',
-    alert_type: 'inventory_low',
-    alert_level: 'warning',
-    alert_value: '1',
-    alert_threshold: '5',
-    message: zh ? '这是一条测试通知' : 'This is a test notification',
-    affected_items_summary: '',
-    event_type: scene,
-  };
-  return base;
-}
-
-async function sendTelegramMessage(token: string, chatId: string, text: string): Promise<void> {
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' }),
-  });
-  if (!res.ok) throw new Error(`telegram send failed: ${res.status}`);
-}
-
-async function sendFeishuMessage(appId: string, appSecret: string, receiveIdType: string, receiveId: string, title: string, body: string): Promise<void> {
-  const tokenRes = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-  });
-  const tokenData: any = await tokenRes.json().catch(() => ({}));
-  const token = tokenData?.tenant_access_token;
-  if (!token) throw new Error('feishu token failed');
-  const res = await fetch(`https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(receiveIdType)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({
-      receive_id: receiveId,
-      msg_type: 'text',
-      content: JSON.stringify({ text: `${title}\n${body}` }),
-    }),
-  });
-  if (!res.ok) throw new Error(`feishu send failed: ${res.status}`);
-}
-
 export async function adminTestNotificationCenter(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const channel = str(body.channel).toLowerCase();
   const target = str(body.target);
   if (!['email', 'telegram', 'feishu'].includes(channel) || !target) throw badRequest('error.bad_request');
-  const setting = await loadNotificationCenter(c.db);
+  const setting = await loadNotificationCenterSetting(c.db);
   const scene = str(body.scene).toLowerCase() || 'exception_alert';
-  const locale = ['zh-CN', 'zh-TW', 'en-US'].includes(str(body.locale)) ? str(body.locale) : String(setting.default_locale || 'zh-CN');
-  const templates = setting.templates as SettingMap;
-  const sceneTemplate = (templates[scene] ?? templates.exception_alert) as SettingMap;
-  const lt = (sceneTemplate[locale] ?? sceneTemplate['zh-CN']) as SettingMap;
-  const variables: Record<string, unknown> = { ...sampleNotificationVariables(scene, locale), ...(isObj(body.variables) ? body.variables : {}) };
-  let title = renderNotificationTemplate(String(lt.title || ''), variables) || 'Notification Test';
-  let text = renderNotificationTemplate(String(lt.body || ''), variables) || title;
-  const now = new Date().toISOString();
-  let errorMessage = '';
+  const locale = ['zh-CN', 'zh-TW', 'en-US'].includes(str(body.locale)) ? str(body.locale) : setting.default_locale;
+  const sceneTemplate = setting.templates[scene] ?? setting.templates.exception_alert;
+  const lt = sceneTemplate[locale] ?? sceneTemplate['zh-CN'];
+  const variables: Record<string, unknown> = { ...buildNotificationTestVariables(scene, locale), ...(isObj(body.variables) ? body.variables : {}) };
+  variables.event_type = scene;
+  let title = renderNotificationTemplate(lt?.title ?? '', variables) || 'Notification Test';
+  let text = renderNotificationTemplate(lt?.body ?? '', variables) || title;
+  let sendError: unknown = null;
   try {
     if (channel === 'email') {
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(target)) throw new ApiError(400, 'error.email_invalid');
-      const smtp = await loadSmtpSetting(c.db);
-      if (!smtp.enabled && !smtp.resend_api_key && !smtp.api_key) throw new ApiError(400, 'error.email_service_not_configured');
-      await sendMail(c.env, smtp as SmtpConfig, { to: target, subject: title, html: `<p>${escapeHtml(text).replace(/\n/g, '<br>')}</p>`, text });
+      await sendNotificationEmail(c, target, title, text);
     } else if (channel === 'telegram') {
-      const auth = await loadTelegramAuth(c.db);
-      const token = String(auth.bot_token || '');
-      if (!token) throw new ApiError(400, 'error.email_service_not_configured');
-      await sendTelegramMessage(token, target, `<b>${escapeHtml(title)}</b>\n${escapeHtml(text)}`);
+      await sendNotificationTelegram(c, target, title, text);
     } else {
-      const channels = setting.channels as SettingMap;
-      const feishu = channels.feishu as SettingMap;
-      if (!feishu.app_id || !feishu.app_secret) throw new ApiError(400, 'error.email_service_not_configured');
-      await sendFeishuMessage(String(feishu.app_id), String(feishu.app_secret), String(feishu.receive_id_type || 'chat_id'), target, title, text);
+      await sendNotificationFeishu(c, setting.channels.feishu, target, title, text);
     }
   } catch (err) {
-    errorMessage = err instanceof Error ? err.message : String(err);
+    sendError = err;
   }
-  const logId = await c.db.nextId('notification_logs');
-  await c.db.run(
-    `INSERT INTO notification_logs (id, event_type, biz_type, biz_id, channel, recipient, locale, title, body, status, error_message, is_test, variables_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [logId, scene, '', 0, channel, target, locale, title, text, errorMessage ? 'failed' : 'success', errorMessage || null, true, JSON.stringify(variables), now],
-  );
-  if (errorMessage) {
-    if (errorMessage.includes('email_invalid')) throw new ApiError(400, 'error.email_invalid');
-    if (errorMessage.includes('email_service_not_configured')) throw new ApiError(400, 'error.email_service_not_configured');
+  await recordNotificationLog(c.db, {
+    eventType: scene,
+    channel,
+    recipient: target,
+    locale,
+    title,
+    body: text,
+    error: sendError ?? undefined,
+    isTest: true,
+    variables,
+  });
+  if (sendError) {
+    if (sendError instanceof ApiError) throw sendError;
+    const message = sendError instanceof Error ? sendError.message : String(sendError);
+    if (message.includes('invalid email')) throw new ApiError(400, 'error.email_invalid');
+    if (message.includes('email service disabled') || message.includes('email service not configured') || message.includes('telegram bot token not configured')) {
+      throw new ApiError(400, 'error.email_service_not_configured');
+    }
     throw new ApiError(500, 'error.notification_send_failed');
   }
   return ok(c, { sent: true });

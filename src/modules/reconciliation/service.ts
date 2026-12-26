@@ -1,3 +1,4 @@
+import { enqueueNotificationEvent } from '../notification/service';
 import { nowIso, rowBool, rowInt, rowIntOrNull, rowString, rowTime, type SqlStatement } from '../../core/db';
 import type { Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
@@ -400,6 +401,18 @@ async function executeJob(c: Ctx, job: ReconciliationJobRow): Promise<Reconcilia
     );
     if (completed.mismatched_count > 0) {
       console.warn('[reconciliation] mismatches detected', job.id, completed.mismatched_count);
+      await enqueueNotificationEvent(c, {
+        eventType: 'exception_alert',
+        bizType: 'reconciliation',
+        bizId: job.id,
+        data: {
+          message: `对账任务 #${job.id} 完成，发现 ${completed.mismatched_count} 项差异`,
+          job_id: job.id,
+          connection_id: job.connection_id,
+          total_count: completed.total_count,
+          mismatched_count: completed.mismatched_count,
+        },
+      });
     }
     return completed;
   } catch (err) {

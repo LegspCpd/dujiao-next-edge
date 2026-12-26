@@ -3,6 +3,13 @@ import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderPaid } from '../affiliate/service';
+import {
+  buildManualFulfillmentNotificationPayload,
+  buildOrderNotificationPayload,
+  buildWalletRechargeNotificationPayload,
+  enqueueNotificationEvent,
+  hasManualFulfillmentItems,
+} from '../notification/service';
 import { createProcurementForOrder } from '../procurement/service';
 import { postOrderProfitInTx } from '../reseller/accounting';
 import { resellerCfg } from '../reseller/common';
@@ -558,6 +565,46 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
   await handleOrderPaid(db, order.id).catch((err) => console.error('[affiliate] handleOrderPaid failed', err));
   if (c) {
     await createProcurementForOrder(c, order.id).catch((err) => console.error('[procurement] createProcurementForOrder failed', err));
+    const paymentRow = await db.get<Record<string, unknown>>(
+      'SELECT id, provider_type, channel_type, provider_payload FROM payments WHERE id = ?',
+      [paymentId],
+    );
+    const paymentLike = paymentRow
+      ? {
+          id: rowInt(paymentRow.id),
+          provider_type: rowString(paymentRow.provider_type),
+          channel_type: rowString(paymentRow.channel_type),
+          provider_payload: rowJson<Record<string, unknown>>(paymentRow.provider_payload, {}),
+        }
+      : null;
+    const paidOrder = { ...order, status: parentStatus };
+    await enqueueNotificationEvent(c, {
+      eventType: 'order_paid_success',
+      bizType: 'order',
+      bizId: order.id,
+      data: await buildOrderNotificationPayload(db, paidOrder, paymentLike),
+    });
+    const childStatusById = new Map(updates.map((u) => [u.id, u.status]));
+    if (order.children.length) {
+      for (const child of order.children) {
+        const childStatus = childStatusById.get(child.id) ?? child.status;
+        if (childStatus !== ORDER_STATUS.fulfilling) continue;
+        if (!hasManualFulfillmentItems({ items: child.items })) continue;
+        await enqueueNotificationEvent(c, {
+          eventType: 'manual_fulfillment_pending',
+          bizType: 'order',
+          bizId: child.id,
+          data: await buildManualFulfillmentNotificationPayload(db, { ...child, status: childStatus }, paidOrder),
+        });
+      }
+    } else if (parentStatus === ORDER_STATUS.fulfilling && hasManualFulfillmentItems({ items: order.items })) {
+      await enqueueNotificationEvent(c, {
+        eventType: 'manual_fulfillment_pending',
+        bizType: 'order',
+        bizId: order.id,
+        data: await buildManualFulfillmentNotificationPayload(db, paidOrder, null),
+      });
+    }
   }
 }
 
@@ -625,6 +672,26 @@ export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackA
       payment.id,
     ]);
   });
+  if (c) {
+    await enqueueNotificationEvent(c, {
+      eventType: 'wallet_recharge_success',
+      bizType: 'wallet_recharge',
+      bizId: rechargeId,
+      data: await buildWalletRechargeNotificationPayload(
+        db,
+        {
+          id: rechargeId,
+          recharge_no: rowString(recharge.recharge_no),
+          user_id: userId,
+          amount: formatMoney(parseMoney(recharge.amount)),
+          currency: rowString(recharge.currency) || 'CNY',
+          provider_type: rowString(recharge.provider_type),
+          channel_type: rowString(recharge.channel_type),
+        },
+        { id: payment.id, provider_type: payment.provider_type, channel_type: payment.channel_type },
+      ),
+    });
+  }
   void callbackAmount;
 }
 
