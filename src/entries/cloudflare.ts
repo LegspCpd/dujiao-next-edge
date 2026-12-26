@@ -1,5 +1,5 @@
 import { createApp, handleRequest, isReservedPath, type App } from '../app';
-import type { AppEnv } from '../core/http';
+import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 
 let cachedApp: App | null = null;
@@ -55,8 +55,15 @@ export default {
 
   async scheduled(event: ScheduledEvent, env: AppEnv, ctx: ExecutionContext): Promise<void> {
     const app = await getApp(env);
+    const cronCtx = createBaseCtx({
+      request: new Request('https://internal/api/cron/tick'),
+      env,
+      db: app.runtime.db,
+      cache: app.runtime.cache,
+      storage: app.runtime.storage,
+    });
     ctx.waitUntil(
-      runScheduledJobs(app.runtime.db, app.runtime.cache).catch((err) => {
+      runScheduledJobs(app.runtime.db, app.runtime.cache, cronCtx).catch((err) => {
         console.error('[scheduled]', event.cron, err);
       }),
     );

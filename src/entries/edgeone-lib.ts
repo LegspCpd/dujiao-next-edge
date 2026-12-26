@@ -1,5 +1,5 @@
 import { createApp, handleRequest, isReservedPath, type App } from '../app';
-import type { AppEnv } from '../core/http';
+import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 
 let cachedApp: App | null = null;
@@ -38,7 +38,8 @@ export async function handle(context: any): Promise<Response> {
 
   if (url.pathname === '/api/cron/tick' || url.pathname === '/api/scheduled/tick') {
     const app = await getApp(env);
-    const result = await runScheduledJobs(app.runtime.db, app.runtime.cache);
+    const cronCtx = createBaseCtx({ request: incoming, env, db: app.runtime.db, cache: app.runtime.cache, storage: app.runtime.storage, ip });
+    const result = await runScheduledJobs(app.runtime.db, app.runtime.cache, cronCtx);
     return new Response(JSON.stringify({ status_code: 0, msg: 'success', data: result }), {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize, resolve } from 'node:path';
 import { createApp, handleRequest, isReservedPath, type App } from '../app';
-import type { AppEnv } from '../core/http';
+import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 
 const MIME: Record<string, string> = {
@@ -115,7 +115,8 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
       const ip = String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || req.socket.remoteAddress || '127.0.0.1');
 
       if (url.pathname === '/api/cron/tick') {
-        const result = await runScheduledJobs(app.runtime.db, app.runtime.cache);
+        const cronCtx = createBaseCtx({ request, env, db: app.runtime.db, cache: app.runtime.cache, storage: app.runtime.storage, ip });
+        const result = await runScheduledJobs(app.runtime.db, app.runtime.cache, cronCtx);
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.end(JSON.stringify({ status_code: 0, msg: 'success', data: result }));

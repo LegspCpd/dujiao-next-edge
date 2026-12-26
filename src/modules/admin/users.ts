@@ -362,7 +362,7 @@ export async function adminConfirmRecharge(c: Ctx): Promise<Response> {
   const payment = await getPaymentById(c.db, paymentId);
   if (!payment) throw new ApiError(404, 'error.payment_not_found');
   if (payment.status !== 'success') {
-    await applyPaymentSuccess(c.db, payment, payment.amount);
+    await applyPaymentSuccess(c.db, payment, payment.amount, c);
   }
   const refreshed = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_recharge_orders WHERE id = ?', [id]);
   return ok(c, rechargeRow(refreshed ?? row));

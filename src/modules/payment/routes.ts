@@ -76,7 +76,7 @@ export async function createUserPayment(c: Ctx): Promise<Response> {
     isGuest: false,
     userId: c.user!.userId,
     requestScheme: c.url.protocol.replace(':', ''),
-  });
+  }, c);
   let channelName = '';
   if (result.payment?.channel_id) {
     const ch = await getChannelById(c.db, result.payment.channel_id);
@@ -101,7 +101,7 @@ export async function createGuestPayment(c: Ctx): Promise<Response> {
     isGuest: true,
     userId: 0,
     requestScheme: c.url.protocol.replace(':', ''),
-  });
+  }, c);
   let channelName = '';
   if (result.payment?.channel_id) {
     const ch = await getChannelById(c.db, result.payment.channel_id);
@@ -232,7 +232,7 @@ export async function paymentCallback(c: Ctx): Promise<Response> {
       return new Response('fail', { status: 200, headers: { 'Content-Type': 'text/plain' } });
     }
   }
-  await applyPaymentSuccess(c.db, payment, money);
+  await applyPaymentSuccess(c.db, payment, money, c);
   return new Response('success', { status: 200, headers: { 'Content-Type': 'text/plain' } });
 }
 
@@ -251,7 +251,7 @@ export async function paymentWebhook(c: Ctx): Promise<Response> {
       const obj = payload?.data?.object ?? {};
       const ref = String(obj?.client_reference_id ?? obj?.metadata?.order_no ?? '');
       const payment = await findPaymentForCallback(c.db, ref);
-      if (payment) await applyPaymentSuccess(c.db, payment, '');
+      if (payment) await applyPaymentSuccess(c.db, payment, '', c);
     }
     return jsonResponse({ received: true });
   }
@@ -260,7 +260,7 @@ export async function paymentWebhook(c: Ctx): Promise<Response> {
     const ref = String(resource?.purchase_units?.[0]?.reference_id ?? resource?.custom_id ?? '');
     if (payload?.event_type === 'CHECKOUT.ORDER.APPROVED' || payload?.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
       const payment = await findPaymentForCallback(c.db, ref);
-      if (payment) await applyPaymentSuccess(c.db, payment, '');
+      if (payment) await applyPaymentSuccess(c.db, payment, '', c);
     }
     return jsonResponse({ received: true });
   }
@@ -269,7 +269,7 @@ export async function paymentWebhook(c: Ctx): Promise<Response> {
     const status = String(payload?.status ?? payload?.data?.status ?? '').toLowerCase();
     if (ref && (status === 'paid' || status === 'success' || status === 'confirmed')) {
       const payment = await findPaymentForCallback(c.db, ref);
-      if (payment) await applyPaymentSuccess(c.db, payment, '');
+      if (payment) await applyPaymentSuccess(c.db, payment, '', c);
     }
     return jsonResponse({ received: true });
   }

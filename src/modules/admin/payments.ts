@@ -306,7 +306,7 @@ export async function adminManualConfirmPayment(c: Ctx): Promise<Response> {
   if (providerRef) {
     await c.db.run('UPDATE payments SET provider_ref = ? WHERE id = ?', [providerRef, paymentId]);
   }
-  await applyPaymentSuccess(c.db, payment, payment.amount);
+  await applyPaymentSuccess(c.db, payment, payment.amount, c);
   const updated = await getPaymentById(c.db, paymentId);
   return ok(c, { payment_id: paymentId, status: updated?.status ?? 'success' });
 }

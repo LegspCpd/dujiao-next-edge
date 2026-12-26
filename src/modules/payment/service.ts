@@ -1,8 +1,9 @@
 import { rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Tx } from '../../core/db';
-import { ApiError } from '../../core/http';
+import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderPaid } from '../affiliate/service';
+import { createProcurementForOrder } from '../procurement/service';
 import {
   allowedChannelIdsForItems,
   attachOrderRelations,
@@ -185,7 +186,7 @@ export interface CreatePaymentResult {
   payment: PaymentRow | null;
 }
 
-export async function createPayment(db: Db, env: Record<string, unknown>, input: CreatePaymentInput): Promise<CreatePaymentResult> {
+export async function createPayment(db: Db, env: Record<string, unknown>, input: CreatePaymentInput, c?: Ctx): Promise<CreatePaymentResult> {
   if (!input.orderId) throw new ApiError(400, 'error.payment_invalid');
   const order = await getOrderById(db, input.orderId);
   if (!order) throw new ApiError(404, 'error.order_not_found');
@@ -265,7 +266,7 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
         [nowIso, paymentId, nowIso, order.id, paymentId],
       );
     });
-    await markOrderPaid(db, order, paymentId, nowIso);
+    await markOrderPaid(db, order, paymentId, nowIso, c);
     return { orderPaid: true, walletPaidAmount: formatMoney(walletPaid), onlinePayAmount: '0.00', payment: null };
   }
 
@@ -379,7 +380,7 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
 
 // ---------- Mark order paid + fulfillment ----------
 
-export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: number, paidAt: string): Promise<void> {
+export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: number, paidAt: string, c?: Ctx): Promise<void> {
   const children = order.children.length ? order.children : [order];
   const updates: Array<{ id: number; status: string }> = [];
   const fulfillments: Array<{ orderId: number; payload: string; type: string; status: string }> = [];
@@ -492,11 +493,14 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
     ]);
   });
   await handleOrderPaid(db, order.id).catch((err) => console.error('[affiliate] handleOrderPaid failed', err));
+  if (c) {
+    await createProcurementForOrder(c, order.id).catch((err) => console.error('[procurement] createProcurementForOrder failed', err));
+  }
 }
 
 // ---------- Payment success handling (callbacks) ----------
 
-export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackAmount?: string): Promise<void> {
+export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackAmount?: string, c?: Ctx): Promise<void> {
   if (payment.status === 'success') return;
   const paidAt = new Date().toISOString();
   if (payment.order_id > 0) {
@@ -511,7 +515,7 @@ export async function applyPaymentSuccess(db: Db, payment: PaymentRow, callbackA
       ]);
       return;
     }
-    await markOrderPaid(db, order, payment.id, paidAt);
+    await markOrderPaid(db, order, payment.id, paidAt, c);
     return;
   }
   // Wallet recharge payment

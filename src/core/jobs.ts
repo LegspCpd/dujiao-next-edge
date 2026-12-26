@@ -1,13 +1,15 @@
 import type { Cache } from './cache';
 import { rowInt, type Db } from './db';
+import type { Ctx } from './http';
 import { attachOrderRelations, cancelOrderWithChildren, mapOrderRow, ORDER_STATUS, type OrderEntity } from '../modules/order/service';
+import { syncAcceptedProcurementOrders } from '../modules/procurement/service';
 
 export interface ScheduledResult {
   expiredOrders: number;
   expiredPayments: number;
 }
 
-export async function runScheduledJobs(db: Db, _cache: Cache): Promise<ScheduledResult> {
+export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<ScheduledResult> {
   const now = new Date().toISOString();
   const result: ScheduledResult = { expiredOrders: 0, expiredPayments: 0 };
 
@@ -29,6 +31,13 @@ export async function runScheduledJobs(db: Db, _cache: Cache): Promise<Scheduled
       result.expiredOrders += 1;
     } catch (err) {
       console.error('[jobs] cancel expired order failed', rowInt(row.id), err);
+    }
+  }
+  if (c) {
+    try {
+      await syncAcceptedProcurementOrders(c);
+    } catch (err) {
+      console.error('[jobs] procurement sync failed', err);
     }
   }
   return result;
