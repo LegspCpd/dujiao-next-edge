@@ -657,28 +657,43 @@ function buildSplitCommissionType(sourceId: number): string {
   return result.length > 20 ? result.slice(0, 20) : result;
 }
 
+export type AffiliateWithdrawErrorCode =
+  | 'not_opened'
+  | 'withdraw_amount_invalid'
+  | 'withdraw_channel_invalid'
+  | 'withdraw_insufficient';
+
+export class AffiliateWithdrawError extends ApiError {
+  constructor(public readonly code: AffiliateWithdrawErrorCode) {
+    super(400, 'error.bad_request');
+    this.name = 'AffiliateWithdrawError';
+  }
+}
+
 export async function applyWithdraw(
   db: Db,
   userId: number,
   input: { amount: string; channel: string; account: string },
 ): Promise<WithdrawRow> {
-  if (!userId) throw badRequest('error.bad_request');
+  if (!userId) throw new AffiliateWithdrawError('not_opened');
   const setting = await getAffiliateSetting(db);
   if (!setting.enabled) throw forbidden('error.forbidden');
   const amount = parseMoney(input.amount);
-  if (amount <= 0n) throw badRequest('error.bad_request');
+  if (amount <= 0n) throw new AffiliateWithdrawError('withdraw_amount_invalid');
   const minAmount = parseMoney(setting.min_withdraw_amount);
-  if (amount < minAmount) throw badRequest('error.bad_request');
+  if (amount < minAmount) throw new AffiliateWithdrawError('withdraw_amount_invalid');
   const channel = String(input.channel ?? '').trim();
   const account = String(input.account ?? '').trim();
-  if (!channel || !account) throw badRequest('error.bad_request');
+  if (!channel || !account) throw new AffiliateWithdrawError('withdraw_channel_invalid');
   if (setting.withdraw_channels.length) {
     const target = channel.toLowerCase();
-    if (!setting.withdraw_channels.some((c) => c.trim().toLowerCase() === target)) throw badRequest('error.bad_request');
+    if (!setting.withdraw_channels.some((c) => c.trim().toLowerCase() === target)) {
+      throw new AffiliateWithdrawError('withdraw_channel_invalid');
+    }
   }
   await confirmDueCommissions(db);
   const profile = await getProfileByUserId(db, userId);
-  if (!profile || profile.status !== AFFILIATE_PROFILE_STATUS.active) throw badRequest('error.bad_request');
+  if (!profile || profile.status !== AFFILIATE_PROFILE_STATUS.active) throw new AffiliateWithdrawError('not_opened');
   const available = await db.all<Record<string, unknown>>(
     `SELECT * FROM affiliate_commissions WHERE affiliate_profile_id = ? AND status = ? AND withdraw_request_id IS NULL AND deleted_at IS NULL
      ORDER BY id ASC`,
@@ -709,7 +724,7 @@ export async function applyWithdraw(
     remaining = 0n;
     break;
   }
-  if (remaining > 0n) throw badRequest('error.bad_request');
+  if (remaining > 0n) throw new AffiliateWithdrawError('withdraw_insufficient');
   const withdrawId = await db.nextId('affiliate_withdraw_requests');
   await db.run(
     `INSERT INTO affiliate_withdraw_requests (id, affiliate_profile_id, amount, channel, account, status, reject_reason, created_at, updated_at)

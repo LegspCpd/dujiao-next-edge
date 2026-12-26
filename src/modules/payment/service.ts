@@ -152,12 +152,15 @@ function calculatePaymentAmounts(
 function validateChannelEligibility(channel: PaymentChannel, order: OrderEntity, isGuest: boolean, memberLevelId: number): void {
   if (channel.payment_roles.length) {
     const role = isGuest ? 'guest' : 'member';
-    if (!channel.payment_roles.includes(role)) throw new ApiError(400, 'error.payment_channel_not_allowed');
+    if (!channel.payment_roles.includes(role)) throw new ApiError(400, 'error.payment_channel_not_allowed_for_product');
   }
   if (channel.member_levels.length) {
     if (!memberLevelId || !channel.member_levels.includes(memberLevelId)) {
-      throw new ApiError(400, 'error.payment_channel_not_allowed');
+      throw new ApiError(400, 'error.payment_channel_not_allowed_for_product');
     }
+  }
+  if (channel.payment_types.length && !channel.payment_types.includes('order')) {
+    throw new ApiError(400, 'error.payment_channel_not_allowed_for_product');
   }
   void order;
 }
@@ -165,8 +168,8 @@ function validateChannelEligibility(channel: PaymentChannel, order: OrderEntity,
 function validateAmountForChannel(amount: bigint, channel: PaymentChannel): void {
   const min = parseMoney(channel.min_amount);
   const max = parseMoney(channel.max_amount);
-  if (min > 0n && amount < min) throw new ApiError(400, 'error.payment_amount_too_small');
-  if (max > 0n && amount > max) throw new ApiError(400, 'error.payment_amount_too_large');
+  if (min > 0n && amount < min) throw new ApiError(400, 'error.payment_create_failed');
+  if (max > 0n && amount > max) throw new ApiError(400, 'error.payment_create_failed');
 }
 
 export interface CreatePaymentInput {
@@ -353,7 +356,7 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
 
   const updatedAt = new Date().toISOString();
   await db.run(
-    `UPDATE payments SET status = 'pending', pay_url = ?, q_r_code = ?, provider_ref = ?, provider_payload = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE payments SET status = 'pending', pay_url = ?, qr_code = ?, provider_ref = ?, provider_payload = ?, updated_at = ? WHERE id = ?`,
     [
       gatewayResult.payUrl,
       gatewayResult.qrCode,
@@ -594,10 +597,10 @@ export async function createWalletRechargePayment(
   if (!userRow) throw new ApiError(404, 'error.user_not_found');
   const memberLevelId = rowInt(userRow.member_level_id);
   if (channel.payment_roles.length && !channel.payment_roles.includes('member')) {
-    throw new ApiError(400, 'error.payment_channel_not_allowed');
+    throw new ApiError(400, 'error.payment_channel_not_allowed_for_recharge');
   }
   if (channel.member_levels.length && !channel.member_levels.includes(memberLevelId)) {
-    throw new ApiError(400, 'error.payment_channel_not_allowed');
+    throw new ApiError(400, 'error.payment_channel_not_allowed_for_recharge');
   }
   validateAmountForChannel(amount, channel);
   const site = await getSiteConfig(db);
@@ -693,7 +696,7 @@ export async function createWalletRechargePayment(
   }
   const updatedAt = new Date().toISOString();
   await db.run(
-    `UPDATE payments SET status = 'pending', pay_url = ?, q_r_code = ?, provider_ref = ?, provider_payload = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE payments SET status = 'pending', pay_url = ?, qr_code = ?, provider_ref = ?, provider_payload = ?, updated_at = ? WHERE id = ?`,
     [
       gatewayResult.payUrl,
       gatewayResult.qrCode,

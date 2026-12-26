@@ -83,6 +83,8 @@ export interface ProductRow {
   is_mapped: boolean;
   is_active: boolean;
   sort_order: number;
+  auto_stock_available: number;
+  upstream_stock: number;
   created_at: string | null;
   updated_at: string | null;
   category?: CategoryRow;
@@ -140,6 +142,8 @@ export function mapProduct(row: Record<string, unknown>, skus: SkuRow[] = []): P
     is_mapped: rowBool(row.is_mapped),
     is_active: rowBool(row.is_active),
     sort_order: rowInt(row.sort_order),
+    auto_stock_available: 0,
+    upstream_stock: 0,
     created_at: rowTime(row.created_at),
     updated_at: rowTime(row.updated_at),
     skus,
@@ -248,6 +252,21 @@ export async function loadSkusForProducts(db: Db, productIds: number[], onlyActi
   return out;
 }
 
+function resolveLegacyStockTargetSkuIndex(skus: SkuRow[]): number {
+  if (!skus.length) return -1;
+  let firstActiveIdx = -1;
+  for (let idx = 0; idx < skus.length; idx++) {
+    if (!skus[idx].is_active) continue;
+    if (firstActiveIdx < 0) firstActiveIdx = idx;
+    if (skus[idx].sku_code.trim().toUpperCase() === 'DEFAULT') return idx;
+  }
+  if (firstActiveIdx >= 0) return firstActiveIdx;
+  for (let idx = 0; idx < skus.length; idx++) {
+    if (skus[idx].sku_code.trim().toUpperCase() === 'DEFAULT') return idx;
+  }
+  return 0;
+}
+
 export async function applyAutoStockCounts(db: Db, products: ProductRow[]): Promise<void> {
   const autoIds = products.filter((p) => p.fulfillment_type === 'auto').map((p) => p.id);
   if (!autoIds.length) return;
@@ -269,7 +288,19 @@ export async function applyAutoStockCounts(db: Db, products: ProductRow[]): Prom
   for (const product of products) {
     if (product.fulfillment_type !== 'auto') continue;
     const map = byProduct.get(product.id) ?? new Map<number, number>();
-    for (const sku of product.skus) sku.auto_stock_available = map.get(sku.id) ?? 0;
+    let total = 0;
+    for (const [sid, count] of map) {
+      if (sid !== 0) total += count;
+    }
+    const legacy = map.get(0) ?? 0;
+    total += legacy;
+    product.auto_stock_available = total;
+    const legacyIdx = resolveLegacyStockTargetSkuIndex(product.skus);
+    product.skus.forEach((sku, idx) => {
+      let available = map.get(sku.id) ?? 0;
+      if (idx === legacyIdx) available += legacy;
+      sku.auto_stock_available = available;
+    });
   }
 }
 
@@ -575,7 +606,112 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
   return result;
 }
 
-async function loadProductsWithRelations(
+export function resolveLocalizedJson(
+  values: Record<string, unknown> | null | undefined,
+  locale: string,
+  defaultLocale = 'zh-CN',
+): string {
+  if (!values || typeof values !== 'object') return '';
+  for (const key of [locale, defaultLocale]) {
+    const v = values[key];
+    if (v !== undefined && v !== null) {
+      const text = String(v);
+      if (text && text !== '<nil>') return text;
+    }
+  }
+  for (const v of Object.values(values)) {
+    if (v !== undefined && v !== null) {
+      const text = String(v);
+      if (text && text !== '<nil>') return text;
+    }
+  }
+  return '';
+}
+
+export function stripHtml(value: string): string {
+  const text = String(value ?? '').replace(/<[^>]*>/g, '');
+  const lines = text.split('\n');
+  const result: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed) result.push(trimmed);
+  }
+  return result.join('\n');
+}
+
+export function truncateText(value: string, limit: number): string {
+  const runes = Array.from(value);
+  if (runes.length <= limit) return value;
+  return runes.slice(0, limit).join('') + '...';
+}
+
+export interface UserPriceRule {
+  fixed: bigint;
+  rate: bigint;
+}
+
+export type UserPriceBook = Map<string, UserPriceRule>;
+
+export async function loadUserPriceBook(db: Db, userId: number): Promise<UserPriceBook> {
+  const book: UserPriceBook = new Map();
+  if (!userId) return book;
+  const rows = await db.all<Record<string, unknown>>(
+    'SELECT * FROM user_product_prices WHERE user_id = ? AND deleted_at IS NULL',
+    [userId],
+  );
+  for (const row of rows) {
+    const fixed = parseMoney(row.price_amount);
+    const rate = parseMoney(row.discount_rate);
+    let rule: UserPriceRule | null = null;
+    if (fixed > 0n) rule = { fixed, rate: 0n };
+    else if (rate >= 100n && rate < 10000n) rule = { fixed: 0n, rate };
+    if (rule) book.set(`${rowInt(row.product_id)}:${rowInt(row.sku_id)}`, rule);
+  }
+  return book;
+}
+
+function userPriceRulePrice(rule: UserPriceRule, base: bigint): bigint | null {
+  if (base <= 0n) return null;
+  if (rule.fixed > 0n) return rule.fixed < base ? rule.fixed : null;
+  if (rule.rate > 0n && rule.rate < 10000n) {
+    const price = (base * rule.rate + 5000n) / 10000n;
+    if (price > 0n && price < base) return price;
+  }
+  return null;
+}
+
+export async function resolveCatalogPrice(
+  db: Db,
+  book: UserPriceBook,
+  levelId: number,
+  productId: number,
+  skuId: number,
+  basePrice: string,
+): Promise<{ price: string; hit: boolean }> {
+  const base = parseMoney(basePrice);
+  let best = base;
+  let hit = false;
+  if (levelId > 0) {
+    const mp = parseMoney(await resolveMemberPrice(db, levelId, productId, skuId, basePrice));
+    if (mp < best) {
+      best = mp;
+      hit = true;
+    }
+  }
+  let rule: UserPriceRule | undefined;
+  if (skuId > 0) rule = book.get(`${productId}:${skuId}`);
+  if (!rule) rule = book.get(`${productId}:0`);
+  if (rule) {
+    const p = userPriceRulePrice(rule, base);
+    if (p !== null && p < best) {
+      best = p;
+      hit = true;
+    }
+  }
+  return { price: formatMoney(best), hit };
+}
+
+export async function loadProductsWithRelations(
   db: Db,
   whereSql: string,
   params: unknown[],
