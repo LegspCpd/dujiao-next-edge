@@ -42,16 +42,26 @@ import {
   parseBool,
 } from '../../core/settings';
 import { t } from '../../core/i18n';
+import { registerOAuthRoutes } from './oauth';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function normalizeEmail(raw: unknown): string {
+export function inviteCodeUsable(row: Record<string, unknown>, now = Date.now()): boolean {
+  if (rowString(row.status) !== 'active') return false;
+  const maxUses = rowInt(row.max_uses);
+  if (maxUses > 0 && rowInt(row.used_count) >= maxUses) return false;
+  const expiresAt = rowTime(row.expires_at);
+  if (expiresAt && new Date(expiresAt).getTime() <= now) return false;
+  return true;
+}
+
+export function normalizeEmail(raw: unknown): string {
   const email = String(raw ?? '').trim().toLowerCase();
   if (!email || !EMAIL_RE.test(email)) throw badRequest('error.email_invalid');
   return email;
 }
 
-function nicknameFromEmail(email: string): string {
+export function nicknameFromEmail(email: string): string {
   const prefix = email.split('@')[0] || 'user';
   return prefix.slice(0, 32);
 }
@@ -61,15 +71,15 @@ function validDisplayName(name: string): boolean {
   return !/[<>"'`\u0000-\u001f\u007f]/.test(name);
 }
 
-async function findUserByEmail(db: Db, email: string): Promise<Record<string, unknown> | null> {
+export async function findUserByEmail(db: Db, email: string): Promise<Record<string, unknown> | null> {
   return db.get<Record<string, unknown>>('SELECT * FROM users WHERE email = ? AND deleted_at IS NULL', [email]);
 }
 
-async function findUserById(db: Db, id: number): Promise<Record<string, unknown> | null> {
+export async function findUserById(db: Db, id: number): Promise<Record<string, unknown> | null> {
   return db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
 }
 
-async function recordUserLogin(
+export async function recordUserLogin(
   c: Ctx,
   email: string,
   userId: number,
@@ -112,7 +122,7 @@ async function recordAdminLogin(
 
 // ---------- Email verification codes ----------
 
-async function sendVerifyCode(c: Ctx, email: string, purpose: string, locale: string): Promise<void> {
+export async function sendVerifyCode(c: Ctx, email: string, purpose: string, locale: string): Promise<void> {
   const smtp = (await getSmtpConfig(c.db)) as SmtpConfig;
   const vc = smtp.verify_code ?? {};
   const expireMinutes = Number(vc.expire_minutes ?? 10) || 10;
@@ -155,7 +165,7 @@ async function sendVerifyCode(c: Ctx, email: string, purpose: string, locale: st
   }
 }
 
-async function verifyEmailCode(c: Ctx, email: string, purpose: string, code: string): Promise<void> {
+export async function verifyEmailCode(c: Ctx, email: string, purpose: string, code: string): Promise<void> {
   const clean = String(code ?? '').trim();
   if (!clean) throw badRequest('error.verify_code_invalid');
   const row = await c.db.get<Record<string, unknown>>(
@@ -190,16 +200,13 @@ export async function userRegister(c: Ctx): Promise<Response> {
     const domain = email.split('@')[1] || '';
     if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
   }
+  let inviteCodeId: number | null = null;
   if (reg.invite_only_enabled) {
-    const inviteCode = String(body.invite_code ?? '').trim();
+    const inviteCode = String(body.invite_code ?? '').trim().toUpperCase();
     if (!inviteCode) throw badRequest('error.invite_code_required');
-    const invite = await c.db.get<Record<string, unknown>>(
-      'SELECT * FROM invite_codes WHERE code = ? AND deleted_at IS NULL',
-      [inviteCode],
-    );
-    if (!invite || !rowBool(invite.is_active)) throw badRequest('error.invite_code_invalid');
-    const maxUses = rowInt(invite.max_uses);
-    if (maxUses > 0 && rowInt(invite.used_count) >= maxUses) throw badRequest('error.invite_code_invalid');
+    const invite = await c.db.get<Record<string, unknown>>('SELECT * FROM invite_codes WHERE code = ?', [inviteCode]);
+    if (!invite || !inviteCodeUsable(invite)) throw badRequest('error.invite_code_invalid');
+    inviteCodeId = rowInt(invite.id);
   }
 
   const weak = validatePassword(password);
@@ -222,8 +229,8 @@ export async function userRegister(c: Ctx): Promise<Response> {
   await c.db.run(
     `INSERT INTO users (id, email, password_hash, password_setup_required, display_name, locale, status, member_level_id,
       total_recharged, total_spent, admin_note, token_version, totp_secret, totp_pending_secret, recovery_codes,
-      email_verified_at, last_login_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?)`,
+      email_verified_at, last_login_at, invite_code_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?, ?)`,
     [
       userId,
       email,
@@ -234,12 +241,13 @@ export async function userRegister(c: Ctx): Promise<Response> {
       rowInt(defaultLevel?.id),
       now,
       now,
+      inviteCodeId,
       now,
       now,
     ],
   );
-  if (reg.invite_only_enabled && body.invite_code) {
-    await c.db.run('UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?', [String(body.invite_code).trim()]);
+  if (inviteCodeId) {
+    await c.db.run('UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ?', [inviteCodeId]);
   }
   const user = await findUserById(c.db, userId);
   const { token, expiresAt } = await issueUserToken(c, { id: userId, email, token_version: 0 }, { resellerId: c.reseller?.resellerId ?? 0 });
@@ -481,7 +489,12 @@ export async function userChangePassword(c: Ctx): Promise<Response> {
   return ok(c, { updated: true });
 }
 
-function userProfileResponse(user: Record<string, unknown>) {
+export function isTelegramPlaceholderEmail(email: string): boolean {
+  const normalized = String(email || '').trim().toLowerCase();
+  return normalized.startsWith('telegram_') && normalized.endsWith('@login.local');
+}
+
+export function userProfileResponse(user: Record<string, unknown>) {
   return {
     id: rowInt(user.id),
     email: rowString(user.email),
@@ -491,7 +504,7 @@ function userProfileResponse(user: Record<string, unknown>) {
     member_level_id: rowInt(user.member_level_id),
     total_recharged: rowString(user.total_recharged) || '0.00',
     total_spent: rowString(user.total_spent) || '0.00',
-    email_change_mode: 'change_with_old_and_new',
+    email_change_mode: isTelegramPlaceholderEmail(rowString(user.email)) ? 'bind_only' : 'change_with_old_and_new',
     password_change_mode: rowBool(user.password_setup_required) ? 'set_without_old' : 'change_with_old',
   };
 }
@@ -872,6 +885,7 @@ export function registerAuthRoutes(router: Router): void {
   router.post('/api/v1/auth/login/verify-2fa', userVerify2FA);
   router.post('/api/v1/auth/send-verify-code', userSendVerifyCode);
   router.post('/api/v1/auth/forgot-password', userForgotPassword);
+  registerOAuthRoutes(router);
 
   router.get('/api/v1/me', userGetMe, [requireUser()]);
   router.put('/api/v1/me/profile', userUpdateProfile, [requireUser()]);
