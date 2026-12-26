@@ -1,0 +1,485 @@
+import { verifyJwt, signJwt, sha256Hex, type JwtClaims } from './crypto';
+import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from './db';
+import {
+  ApiError,
+  forbidden,
+  unauthorized,
+  type AdminAuth,
+  type Ctx,
+  type Middleware,
+  type UserAuth,
+} from './http';
+import { t } from './i18n';
+import { BUILTIN_ROLE_SEEDS } from './rbac-seeds';
+import { serverConfig } from './runtime';
+
+// ---------- Password policy ----------
+
+export interface PasswordPolicy {
+  minLength: number;
+  requireUpper: boolean;
+  requireLower: boolean;
+  requireNumber: boolean;
+  requireSpecial: boolean;
+}
+
+export const DEFAULT_PASSWORD_POLICY: PasswordPolicy = {
+  minLength: 8,
+  requireUpper: true,
+  requireLower: true,
+  requireNumber: true,
+  requireSpecial: false,
+};
+
+export function validatePassword(password: string, policy: PasswordPolicy = DEFAULT_PASSWORD_POLICY): string | null {
+  const chars = Array.from(password ?? '');
+  if (policy.minLength > 0 && chars.length < policy.minLength) return 'error.password_min_length';
+  let hasUpper = false;
+  let hasLower = false;
+  let hasNumber = false;
+  let hasSpecial = false;
+  for (const ch of chars) {
+    if (/\p{Lu}/u.test(ch)) hasUpper = true;
+    else if (/\p{Ll}/u.test(ch)) hasLower = true;
+    else if (/\p{Nd}/u.test(ch)) hasNumber = true;
+    else hasSpecial = true;
+  }
+  if (policy.requireUpper && !hasUpper) return 'error.password_require_upper';
+  if (policy.requireLower && !hasLower) return 'error.password_require_lower';
+  if (policy.requireNumber && !hasNumber) return 'error.password_require_number';
+  if (policy.requireSpecial && !hasSpecial) return 'error.password_require_special';
+  return null;
+}
+
+// ---------- JWT issuing ----------
+
+export async function issueUserToken(
+  c: Ctx,
+  user: { id: number; email: string; token_version: number },
+  opts: { rememberMe?: boolean; resellerId?: number } = {},
+): Promise<{ token: string; expiresAt: string }> {
+  const cfg = serverConfig(c.env);
+  const hours = opts.rememberMe ? cfg.userJwtRememberHours : cfg.userJwtExpireHours;
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + hours * 3600;
+  const claims: JwtClaims = {
+    user_id: user.id,
+    email: user.email,
+    token_version: user.token_version,
+    typ: 'access',
+    rid: opts.resellerId ?? 0,
+    iat: now,
+    exp,
+  };
+  const token = await signJwt(claims, cfg.userJwtSecret);
+  return { token, expiresAt: new Date(exp * 1000).toISOString() };
+}
+
+export async function issueAdminToken(
+  c: Ctx,
+  admin: { id: number; username: string; token_version: number },
+  sessionStartedAt?: number,
+): Promise<{ token: string; expiresAt: string }> {
+  const cfg = serverConfig(c.env);
+  const now = Math.floor(Date.now() / 1000);
+  const sst = sessionStartedAt && sessionStartedAt > 0 ? sessionStartedAt : now;
+  let exp = now + cfg.jwtExpireHours * 3600;
+  if (cfg.jwtMaxSessionHours > 0) {
+    const limit = sst + cfg.jwtMaxSessionHours * 3600;
+    if (now >= limit) throw new ApiError(401, 'error.session_expired');
+    if (limit < exp) exp = limit;
+  }
+  const claims: JwtClaims = {
+    admin_id: admin.id,
+    username: admin.username,
+    token_version: admin.token_version,
+    typ: 'access',
+    sst,
+    iat: now,
+    exp,
+  };
+  const token = await signJwt(claims, cfg.jwtSecret);
+  return { token, expiresAt: new Date(exp * 1000).toISOString() };
+}
+
+// ---------- Middleware ----------
+
+function issuedAfterInvalidBefore(iat: unknown, invalidBefore: string | null): boolean {
+  if (!invalidBefore) return true;
+  if (typeof iat !== 'number') return false;
+  const invalidMs = new Date(invalidBefore).getTime();
+  if (Number.isNaN(invalidMs)) return true;
+  return iat >= Math.floor(invalidMs / 1000);
+}
+
+export function requireUser(): Middleware {
+  return async (c, next) => {
+    const cfg = serverConfig(c.env);
+    if (!cfg.userJwtSecret) throw unauthorized('error.jwt_secret_missing');
+    const header = c.request.headers.get('Authorization') || '';
+    if (!header) throw unauthorized('error.auth_header_missing');
+    const parts = header.split(' ');
+    if (parts.length !== 2 || parts[0] !== 'Bearer') throw unauthorized('error.auth_header_invalid');
+    const claims = await verifyJwt(parts[1], cfg.userJwtSecret);
+    if (!claims || !claims.user_id) throw unauthorized('error.token_invalid');
+    if (claims.typ && claims.typ !== 'access') throw unauthorized('error.token_invalid');
+    const rid = Number(claims.rid ?? 0);
+    if (rid !== (c.reseller?.resellerId ?? 0)) throw unauthorized('error.token_invalid');
+    const row = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [
+      rowInt(claims.user_id),
+    ]);
+    if (!row) throw unauthorized('error.token_invalid');
+    if (rowString(row.status).toLowerCase() !== 'active') throw unauthorized('error.user_disabled');
+    if (rowInt(row.token_version) !== Number(claims.token_version ?? 0)) throw unauthorized('error.token_revoked');
+    if (!issuedAfterInvalidBefore(claims.iat, rowTime(row.token_invalid_before))) throw unauthorized('error.token_revoked');
+    const user: UserAuth = {
+      userId: rowInt(row.id),
+      email: rowString(row.email),
+      tokenVersion: rowInt(row.token_version),
+      resellerId: rid,
+    };
+    c.user = user;
+    return next();
+  };
+}
+
+export function optionalUser(): Middleware {
+  return async (c, next) => {
+    const header = c.request.headers.get('Authorization') || '';
+    if (header) {
+      try {
+        await requireUser()(c, async () => new Response(null));
+      } catch {
+        /* ignore invalid token for optional auth */
+      }
+    }
+    return next();
+  };
+}
+
+const API_TOKEN_PREFIX = 'dj_admin_';
+
+const API_TOKEN_BUSINESS_ROUTES = new Set<string>([
+  'GET /api/v1/admin/products',
+  'GET /api/v1/admin/products/:id',
+  'POST /api/v1/admin/products',
+  'PUT /api/v1/admin/products/:id',
+  'PATCH /api/v1/admin/products/:id',
+  'PATCH /api/v1/admin/products/:id/wholesale-prices',
+  'DELETE /api/v1/admin/products/:id',
+  'POST /api/v1/admin/products/batch-status',
+  'POST /api/v1/admin/products/batch-category',
+  'POST /api/v1/admin/products/batch-stock-display',
+  'POST /api/v1/admin/products/batch-purchase-type',
+  'POST /api/v1/admin/products/batch-delete',
+  'GET /api/v1/admin/categories',
+  'POST /api/v1/admin/categories',
+  'PUT /api/v1/admin/categories/:id',
+  'PATCH /api/v1/admin/categories/:id/active',
+  'DELETE /api/v1/admin/categories/:id',
+  'GET /api/v1/admin/card-secrets',
+  'POST /api/v1/admin/card-secrets/batch',
+  'POST /api/v1/admin/card-secrets/import',
+  'PUT /api/v1/admin/card-secrets/:id',
+  'PATCH /api/v1/admin/card-secrets/batch-status',
+  'POST /api/v1/admin/card-secrets/batch-delete',
+  'POST /api/v1/admin/card-secrets/export',
+  'POST /api/v1/admin/card-secrets/export-available',
+  'GET /api/v1/admin/card-secrets/stats',
+  'GET /api/v1/admin/card-secrets/batches',
+  'GET /api/v1/admin/card-secrets/template',
+  'GET /api/v1/admin/orders',
+  'GET /api/v1/admin/orders/:id',
+  'GET /api/v1/admin/orders/:id/fulfillment/download',
+  'POST /api/v1/admin/fulfillments',
+  'GET /api/v1/admin/order-refunds',
+  'GET /api/v1/admin/order-refunds/:id',
+  'GET /api/v1/admin/payments',
+  'GET /api/v1/admin/payments/:id',
+  'GET /api/v1/admin/users/:id/wallet',
+  'GET /api/v1/admin/users/:id/wallet/transactions',
+  'GET /api/v1/admin/wallet/recharges',
+]);
+
+const API_TOKEN_FINANCIAL_ROUTES = new Set<string>([
+  'PATCH /api/v1/admin/orders/:id',
+  'POST /api/v1/admin/orders/:id/refund-to-wallet',
+  'POST /api/v1/admin/orders/:id/manual-refund',
+  'POST /api/v1/admin/orders/:id/manual-confirm-payment',
+  'PATCH /api/v1/admin/order-refunds/:id/payment-fee',
+  'POST /api/v1/admin/users/:id/wallet/adjust',
+]);
+
+function ipToBigInt(ip: string): { value: bigint; bits: number } | null {
+  const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    let value = 0n;
+    for (let i = 1; i <= 4; i++) {
+      const n = Number(v4[i]);
+      if (n > 255) return null;
+      value = (value << 8n) | BigInt(n);
+    }
+    return { value, bits: 32 };
+  }
+  if (!ip.includes(':')) return null;
+  let addr = ip.toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+  const mapped = addr.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mapped) return ipToBigInt(mapped[1]);
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (missing < 0) return null;
+  const groups = [...left, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  let value = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    value = (value << 16n) | BigInt(parseInt(g, 16));
+  }
+  return { value, bits: 128 };
+}
+
+function ipAllowedByWhitelist(entries: string[], source: string): boolean {
+  if (!entries.length) return true;
+  if (entries.length > 100) return false;
+  const src = ipToBigInt(source);
+  if (!src) return false;
+  let matched = false;
+  for (const entry of entries) {
+    const [addrPart, prefixPart] = entry.split('/');
+    const net = ipToBigInt(addrPart);
+    if (!net || net.bits !== src.bits) return false;
+    const prefix = prefixPart === undefined ? net.bits : Number(prefixPart);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > net.bits) return false;
+    const shift = BigInt(net.bits - prefix);
+    if (net.value >> shift === src.value >> shift) matched = true;
+  }
+  return matched;
+}
+
+async function authenticateAdminApiToken(c: Ctx, secret: string): Promise<AdminAuth | null> {
+  if (secret.length !== API_TOKEN_PREFIX.length + 64 || !secret.startsWith(API_TOKEN_PREFIX)) return null;
+  const hexPart = secret.slice(API_TOKEN_PREFIX.length);
+  if (!/^[0-9a-f]{64}$/.test(hexPart)) return null;
+  const digest = await sha256Hex(secret);
+  const token = await c.db.get<Record<string, unknown>>('SELECT * FROM admin_api_tokens WHERE digest = ?', [digest]);
+  if (!token) return null;
+  if (rowTime(token.revoked_at)) return null;
+  const expiresAt = rowTime(token.expires_at);
+  if (!expiresAt || Date.now() >= new Date(expiresAt).getTime()) return null;
+  const adminRow = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [
+    rowInt(token.admin_id),
+  ]);
+  if (!adminRow) return null;
+  if (rowBool(adminRow.is_super)) return null;
+  if (rowInt(adminRow.token_version) !== rowInt(token.admin_token_version)) return null;
+  const invalidBefore = rowTime(adminRow.token_invalid_before);
+  const createdAt = rowTime(token.created_at);
+  if (invalidBefore && createdAt && new Date(createdAt).getTime() <= new Date(invalidBefore).getTime()) return null;
+  const totpEnabledAt = rowTime(adminRow.totp_enabled_at);
+  if (totpEnabledAt && createdAt && new Date(createdAt).getTime() <= new Date(totpEnabledAt).getTime()) return null;
+  const whitelist = rowJson<unknown>(token.ip_whitelist, []);
+  const entries = Array.isArray(whitelist) ? whitelist.map((x) => String(x)) : [];
+  const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
+  if (!ipAllowedByWhitelist(entries, sourceIp)) throw new ApiError(403, 'error.admin_api_token_ip_forbidden');
+  const routeKey = `${String(c.state.routeMethod || c.method).toUpperCase()} ${String(c.state.routePattern || c.url.pathname)}`;
+  if (!API_TOKEN_BUSINESS_ROUTES.has(routeKey) && !API_TOKEN_FINANCIAL_ROUTES.has(routeKey)) {
+    throw forbidden('error.forbidden');
+  }
+  await c.db.run('UPDATE admin_api_tokens SET last_used_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(token.id)]);
+  return {
+    adminId: rowInt(adminRow.id),
+    username: rowString(adminRow.username),
+    tokenVersion: rowInt(adminRow.token_version),
+    isSuper: false,
+    sessionStartedAt: 0,
+    viaApiToken: true,
+    apiTokenId: rowInt(token.id),
+  };
+}
+
+export function requireAdmin(): Middleware {
+  return async (c, next) => {
+    const cfg = serverConfig(c.env);
+    if (!cfg.jwtSecret) throw unauthorized('error.jwt_secret_missing');
+    const header = c.request.headers.get('Authorization') || '';
+    if (!header) throw unauthorized('error.auth_header_missing');
+    const parts = header.split(' ');
+    if (parts.length !== 2 || parts[0] !== 'Bearer') throw unauthorized('error.auth_header_invalid');
+    if (parts[1].startsWith(API_TOKEN_PREFIX)) {
+      const apiAdmin = await authenticateAdminApiToken(c, parts[1]);
+      if (!apiAdmin) throw unauthorized('error.token_invalid');
+      c.admin = apiAdmin;
+      return next();
+    }
+    const claims = await verifyJwt(parts[1], cfg.jwtSecret);
+    if (!claims || !claims.admin_id) throw unauthorized('error.token_invalid');
+    if (claims.typ && claims.typ !== 'access') throw unauthorized('error.token_invalid');
+    const row = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [
+      rowInt(claims.admin_id),
+    ]);
+    if (!row) throw unauthorized('error.token_invalid');
+    if (rowInt(row.token_version) !== Number(claims.token_version ?? 0)) throw unauthorized('error.token_revoked');
+    if (!issuedAfterInvalidBefore(claims.iat, rowTime(row.token_invalid_before))) throw unauthorized('error.token_revoked');
+    const admin: AdminAuth = {
+      adminId: rowInt(row.id),
+      username: rowString(row.username),
+      tokenVersion: rowInt(row.token_version),
+      isSuper: rowBool(row.is_super),
+      sessionStartedAt: Number(claims.sst ?? 0),
+    };
+    c.admin = admin;
+    return next();
+  };
+}
+
+// ---------- RBAC (Casbin-compatible rules in casbin_rule) ----------
+
+interface PolicyRule {
+  subject: string;
+  object: string;
+  action: string;
+}
+
+interface GroupRule {
+  subject: string;
+  role: string;
+}
+
+interface RbacState {
+  policies: PolicyRule[];
+  groups: GroupRule[];
+}
+
+const RBAC_CACHE_KEY = 'rbac:state';
+
+async function loadRbacState(c: Ctx): Promise<RbacState> {
+  const cached = await c.cache.get(RBAC_CACHE_KEY);
+  if (cached) {
+    try {
+      return JSON.parse(cached) as RbacState;
+    } catch {
+      /* ignore */
+    }
+  }
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = await c.db.all<Record<string, unknown>>('SELECT ptype, v0, v1, v2 FROM casbin_rule');
+  } catch {
+    rows = [];
+  }
+  const policies: PolicyRule[] = [];
+  const groups: GroupRule[] = [];
+  for (const row of rows) {
+    const ptype = rowString(row.ptype);
+    if (ptype === 'p') policies.push({ subject: rowString(row.v0), object: rowString(row.v1), action: rowString(row.v2) });
+    else if (ptype === 'g') groups.push({ subject: rowString(row.v0), role: rowString(row.v1) });
+  }
+  if (!policies.length && !groups.length) {
+    // Seed built-in roles on first use.
+    const seeded = await seedBuiltinRoles(c);
+    await c.cache.set(RBAC_CACHE_KEY, JSON.stringify(seeded), 30);
+    return seeded;
+  }
+  const state = { policies, groups };
+  await c.cache.set(RBAC_CACHE_KEY, JSON.stringify(state), 30);
+  return state;
+}
+
+export async function seedBuiltinRoles(c: Ctx): Promise<RbacState> {
+  const policies: PolicyRule[] = [];
+  const groups: GroupRule[] = [];
+  const anchor = 'role:__anchor__';
+  for (const seed of BUILTIN_ROLE_SEEDS) {
+    const role = `role:${seed.role}`;
+    groups.push({ subject: role, role: anchor });
+    for (const parent of seed.inherits) groups.push({ subject: role, role: `role:${parent}` });
+    for (const p of seed.policies) policies.push({ subject: role, object: p.object, action: p.action });
+  }
+  try {
+    for (const g of groups) {
+      await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, ?)`, [g.subject, g.role]);
+    }
+    for (const p of policies) {
+      await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1, v2) VALUES ('p', ?, ?, ?)`, [p.subject, p.object, p.action]);
+    }
+  } catch (err) {
+    console.error('[rbac] seed failed', err);
+  }
+  await c.cache.delete(RBAC_CACHE_KEY);
+  return { policies, groups };
+}
+
+export async function invalidateRbacCache(c: Ctx): Promise<void> {
+  await c.cache.delete(RBAC_CACHE_KEY);
+}
+
+export function keyMatch2(path: string, pattern: string): boolean {
+  if (pattern === '*') return true;
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\/:([^/]+)/g, '/[^/]+')
+    .replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`).test(path);
+}
+
+function collectRoles(state: RbacState, subject: string): Set<string> {
+  const roles = new Set<string>();
+  const queue = [subject];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const g of state.groups) {
+      if (g.subject === cur && !roles.has(g.role)) {
+        roles.add(g.role);
+        queue.push(g.role);
+      }
+    }
+  }
+  return roles;
+}
+
+export async function enforceAdmin(c: Ctx, adminId: number, path: string, method: string): Promise<boolean> {
+  const state = await loadRbacState(c);
+  const subject = `admin:${adminId}`;
+  const roles = collectRoles(state, subject);
+  roles.add(subject);
+  const act = method.toUpperCase();
+  for (const p of state.policies) {
+    if (!roles.has(p.subject)) continue;
+    if (p.action !== '*' && p.action.toUpperCase() !== act) continue;
+    if (keyMatch2(path, p.object)) return true;
+  }
+  return false;
+}
+
+export function requireAdminRbac(): Middleware {
+  return async (c, next) => {
+    if (!c.admin) throw unauthorized('error.unauthorized');
+    if (c.admin.isSuper) return next();
+    const allowed = await enforceAdmin(c, c.admin.adminId, c.url.pathname, c.method);
+    if (!allowed) throw forbidden('error.forbidden');
+    return next();
+  };
+}
+
+export async function assignAdminRole(c: Ctx, adminId: number, role: string): Promise<void> {
+  const normalized = role.startsWith('role:') ? role : `role:${role}`;
+  await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, ?)`, [`admin:${adminId}`, normalized]);
+  await invalidateRbacCache(c);
+}
+
+export async function listAdminRoles(c: Ctx, adminId: number): Promise<string[]> {
+  const state = await loadRbacState(c);
+  const roles = collectRoles(state, `admin:${adminId}`);
+  return [...roles].filter((r) => r.startsWith('role:') && r !== 'role:__anchor__').map((r) => r.slice(5));
+}
+
+export function localizedError(c: Ctx, err: unknown): string {
+  if (err instanceof ApiError) return t(c.locale, err.message);
+  return t(c.locale, 'error.internal_error');
+}

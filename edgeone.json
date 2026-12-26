@@ -1,0 +1,30 @@
+{
+  "buildCommand": "node scripts/build-frontend.mjs && node scripts/build.mjs --target=edgeone",
+  "installCommand": "pnpm install",
+  "outputDirectory": "dist",
+  "nodeVersion": "22.11.0",
+  "rewrites": [
+    { "source": "/admin", "destination": "/admin/index.html" },
+    { "source": "/admin/", "destination": "/admin/index.html" },
+    { "source": "/admin/*", "destination": "/admin/index.html" },
+    { "source": "/*", "destination": "/index.html" }
+  ],
+  "headers": [
+    { "source": "/assets/*", "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+  ],
+  "cloudFunctions": {
+    "nodejs": {
+      "maxDuration": 60,
+      "externalNodeModules": []
+    }
+  },
+  "schedules": [
+    {
+      "name": "dujiao-scheduled-jobs",
+      "cron": "0 3 * * *",
+      "path": "/api/cron/tick",
+      "method": "GET",
+      "timezone": "UTC"
+    }
+  ]
+}

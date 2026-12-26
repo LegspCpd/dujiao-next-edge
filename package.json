@@ -1,0 +1,40 @@
+{
+  "name": "dujiao-next-edge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Dujiao-Next edge port: TypeScript backend for Cloudflare Workers and EdgeOne Makers, with the original Vue storefront and admin panel.",
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:all": "node scripts/build-frontend.mjs && node scripts/build.mjs",
+    "build:worker": "node scripts/build.mjs --target=cloudflare",
+    "build:edgeone": "node scripts/build.mjs --target=edgeone",
+    "build:frontend": "node scripts/build-frontend.mjs",
+    "dev": "node scripts/dev.mjs",
+    "dev:cloudflare": "wrangler dev",
+    "deploy:cloudflare": "node scripts/build.mjs --target=cloudflare && wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:migrate:local": "node scripts/migrate-local.mjs",
+    "db:migrate:postgres": "node scripts/migrate-local.mjs --postgres"
+  },
+  "dependencies": {
+    "@edgeone/pages-blob": "^0.0.21",
+    "@neondatabase/serverless": "^1.2.2",
+    "bcryptjs": "^3.0.3",
+    "nodemailer": "^11.2.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "@types/node": "^24.10.1",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pg": "^8.23.1",
+    "esbuild": "^0.28.2",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.177.0"
+  }
+}

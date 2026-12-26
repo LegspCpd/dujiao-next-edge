@@ -1,0 +1,25 @@
+node_modules/
+dist/
+dist-worker/
+.build/
+db/
+uploads/
+logs/
+.scratch/
+.env
+.env.*
+config.yml
+*.log
+.DS_Store
+
+# Generated EdgeOne Cloud Functions bundle (built by `pnpm run build:edgeone`)
+cloud-functions/_lib/
+cloud-functions/api/
+cloud-functions/uploads/
+cloud-functions/health.js
+cloud-functions/sitemap.xml.js
+cloud-functions/robots.txt.js
+
+# Frontend build artifacts
+frontend/*/dist/
+frontend/*/node_modules/

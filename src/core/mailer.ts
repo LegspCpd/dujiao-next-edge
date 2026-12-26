@@ -1,0 +1,120 @@
+import type { AppEnv } from './http';
+
+export interface MailMessage {
+  to: string;
+  subject: string;
+  html: string;
+  text?: string;
+}
+
+export interface SmtpConfig {
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  from?: string;
+  from_name?: string;
+  use_tls?: boolean;
+  use_ssl?: boolean;
+  provider?: string;
+  resend_api_key?: string;
+  api_key?: string;
+  verify_code?: {
+    expire_minutes?: number;
+    send_interval_seconds?: number;
+    max_attempts?: number;
+    length?: number;
+  };
+}
+
+export class MailNotConfiguredError extends Error {
+  constructor() {
+    super('email service not configured');
+    this.name = 'MailNotConfiguredError';
+  }
+}
+
+export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): Promise<void> {
+  const apiKey = String(cfg.resend_api_key || cfg.api_key || env.RESEND_API_KEY || '').trim();
+  const from = String(cfg.from || env.MAIL_FROM || '').trim();
+  const fromName = String(cfg.from_name || '').trim();
+  const fromHeader = from ? (fromName ? `${fromName} <${from}>` : from) : '';
+
+  if (apiKey && fromHeader) {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: fromHeader, to: [msg.to], subject: msg.subject, html: msg.html, text: msg.text }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`resend send failed: ${res.status} ${body.slice(0, 200)}`);
+    }
+    return;
+  }
+
+  const devMode = String(env.MAIL_DEV_MODE || '') === '1' || String(env.MAIL_DEV_MODE || '').toLowerCase() === 'true';
+  if (devMode) {
+    console.log(`[mail:dev] to=${msg.to} subject=${msg.subject}\n${msg.text || msg.html}`);
+    return;
+  }
+
+  if (!cfg.enabled) throw new MailNotConfiguredError();
+
+  // Node.js runtimes (EdgeOne Cloud Functions / local dev) can use SMTP directly via nodemailer.
+  try {
+    let mod: any;
+    if (typeof __EDGE_TARGET__ !== 'undefined' && __EDGE_TARGET__ === 'cloudflare') {
+      throw new Error('SMTP is not available on Cloudflare Workers; configure Resend (resend_api_key)');
+    } else {
+      mod = await import('nodemailer');
+    }
+    const nodemailer = mod.default ?? mod;
+    const transporter = nodemailer.createTransport({
+      host: cfg.host,
+      port: Number(cfg.port || 587),
+      secure: Boolean(cfg.use_ssl),
+      auth: cfg.username ? { user: cfg.username, pass: cfg.password } : undefined,
+      requireTLS: Boolean(cfg.use_tls),
+    });
+    await transporter.sendMail({
+      from: fromHeader || cfg.username,
+      to: msg.to,
+      subject: msg.subject,
+      html: msg.html,
+      text: msg.text,
+    });
+    return;
+  } catch (err: any) {
+    if (err && err.code === 'ERR_MODULE_NOT_FOUND') {
+      throw new Error('SMTP is not available in this runtime; configure Resend (resend_api_key) or deploy on EdgeOne Cloud Functions');
+    }
+    throw err;
+  }
+}
+
+export function verifyCodeEmailHtml(brandName: string, code: string, purpose: string): { subject: string; html: string; text: string } {
+  const name = brandName || 'Dujiao-Next';
+  const action =
+    purpose === 'reset'
+      ? '重置密码'
+      : purpose === 'register'
+        ? '注册账号'
+        : purpose === 'change_email_old' || purpose === 'change_email_new'
+          ? '更换邮箱'
+          : '验证邮箱';
+  const subject = `${name} ${action}验证码`;
+  const html = `<div style="font-family:Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px">
+  <h2 style="margin:0 0 16px">${escapeHtml(name)}</h2>
+  <p>您正在进行${escapeHtml(action)}操作，验证码为：</p>
+  <p style="font-size:28px;font-weight:700;letter-spacing:6px;margin:16px 0">${escapeHtml(code)}</p>
+  <p style="color:#666">验证码 10 分钟内有效，请勿泄露给他人。</p>
+</div>`;
+  const text = `${name} ${action}验证码：${code}（10 分钟内有效）`;
+  return { subject, html, text };
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] || ch);
+}
