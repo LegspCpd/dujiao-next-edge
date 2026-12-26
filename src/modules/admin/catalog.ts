@@ -17,7 +17,7 @@ function adminCategory(row: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-function adminSku(row: Record<string, unknown>): Record<string, unknown> {
+export function adminSku(row: Record<string, unknown>): Record<string, unknown> {
   return {
     id: rowInt(row.id),
     product_id: rowInt(row.product_id),
@@ -43,7 +43,7 @@ function adminSku(row: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-function adminProduct(row: Record<string, unknown>, skus: Array<Record<string, unknown>>, category?: Record<string, unknown>): Record<string, unknown> {
+export function adminProduct(row: Record<string, unknown>, skus: Array<Record<string, unknown>>, category?: Record<string, unknown>): Record<string, unknown> {
   const wholesale = rowJson<unknown>(row.wholesale_prices, []);
   const images = rowJson<unknown>(row.images, []);
   const tags = rowJson<unknown>(row.tags, []);

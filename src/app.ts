@@ -15,6 +15,8 @@ import { registerAdminRoutes } from './modules/admin/routes';
 import { registerAffiliateRoutes } from './modules/affiliate/routes';
 import { registerApiCredentialRoutes } from './modules/apicredential/routes';
 import { registerAdProxyRoutes } from './modules/adproxy/routes';
+import { registerMappingRoutes } from './modules/catalog/mapping/routes';
+import { registerSiteConnectionRoutes } from './modules/siteconnection/routes';
 
 export interface App {
   router: Router;
@@ -49,6 +51,8 @@ export function buildRouter(): Router {
   registerAffiliateRoutes(router);
   registerApiCredentialRoutes(router);
   registerAdProxyRoutes(router);
+  registerMappingRoutes(router);
+  registerSiteConnectionRoutes(router);
 
   return router;
 }
