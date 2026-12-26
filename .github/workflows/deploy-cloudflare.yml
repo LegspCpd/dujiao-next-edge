@@ -24,6 +24,25 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      DB_DRIVER: ${{ vars.DB_DRIVER || 'auto' }}
+      KV_DRIVER: ${{ vars.KV_DRIVER || 'auto' }}
+      CF_D1_DATABASE_NAME: ${{ vars.CF_D1_DATABASE_NAME }}
+      CF_KV_NAMESPACE_NAME: ${{ vars.CF_KV_NAMESPACE_NAME }}
+      JWT_SECRET: ${{ secrets.JWT_SECRET }}
+      USER_JWT_SECRET: ${{ secrets.USER_JWT_SECRET }}
+      APP_SECRET_KEY: ${{ secrets.APP_SECRET_KEY }}
+      SITE_URL: ${{ vars.SITE_URL }}
+      RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      MAIL_FROM: ${{ vars.MAIL_FROM }}
+      BOOTSTRAP_DEFAULT_ADMIN_USERNAME: ${{ vars.BOOTSTRAP_DEFAULT_ADMIN_USERNAME }}
+      BOOTSTRAP_DEFAULT_ADMIN_PASSWORD: ${{ secrets.BOOTSTRAP_DEFAULT_ADMIN_PASSWORD }}
+      RESELLER_ENABLED: ${{ vars.RESELLER_ENABLED }}
+      RESELLER_MAIN_HOSTS: ${{ vars.RESELLER_MAIN_HOSTS }}
+      RESELLER_TRUSTED_FORWARDED_HOST: ${{ vars.RESELLER_TRUSTED_FORWARDED_HOST }}
+      RESELLER_SUBDOMAIN_BASE: ${{ vars.RESELLER_SUBDOMAIN_BASE }}
+      RESELLER_SELF_APPLY_ENABLED: ${{ vars.RESELLER_SELF_APPLY_ENABLED }}
+      RESELLER_SETTLEMENT_CONFIRM_DAYS: ${{ vars.RESELLER_SETTLEMENT_CONFIRM_DAYS }}
     steps:
       - name: Check Cloudflare credentials
         id: creds
@@ -56,18 +75,10 @@ jobs:
         if: steps.creds.outputs.ready == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Build frontends
+      - name: Build frontends, worker bundle, provision D1/KV and apply migrations
         if: steps.creds.outputs.ready == 'true'
-        run: node scripts/build-frontend.mjs
-
-      - name: Build worker bundle
-        if: steps.creds.outputs.ready == 'true'
-        run: node scripts/build.mjs --target=cloudflare
-
-      - name: Apply D1 migrations
-        if: steps.creds.outputs.ready == 'true'
-        run: pnpm exec wrangler d1 migrations apply dujiao-next --remote
+        run: node scripts/cf-build.mjs
 
       - name: Deploy to Cloudflare Workers
         if: steps.creds.outputs.ready == 'true'
-        run: pnpm exec wrangler deploy
+        run: node scripts/cf-deploy.mjs

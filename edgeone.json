@@ -1,5 +1,5 @@
 {
-  "buildCommand": "node scripts/build-frontend.mjs && node scripts/build.mjs --target=edgeone",
+  "buildCommand": "node scripts/edgeone-build.mjs",
   "installCommand": "pnpm install",
   "outputDirectory": "dist",
   "nodeVersion": "22.11.0",

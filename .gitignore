@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-worker/
+wrangler.generated.jsonc
 .build/
 db/
 uploads/

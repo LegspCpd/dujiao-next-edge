@@ -25,6 +25,10 @@ function pickBinding(env: AppEnv, name: string | undefined, fallback: string): a
   return env[key];
 }
 
+function edgeTarget(): string {
+  return typeof __EDGE_TARGET__ !== 'undefined' ? __EDGE_TARGET__ : '';
+}
+
 async function createBlobStore(env: AppEnv, name: string): Promise<any | null> {
   if (env.BLOB && typeof env.BLOB === 'object') return env.BLOB;
   if (typeof __EDGE_TARGET__ !== 'undefined' && __EDGE_TARGET__ === 'cloudflare') return null;
@@ -36,16 +40,61 @@ async function createBlobStore(env: AppEnv, name: string): Promise<any | null> {
   }
 }
 
+function looksLikeSqlitePath(value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  if (v.startsWith('file:')) return true;
+  if (v.startsWith('./') || v.startsWith('../') || v.startsWith('/') || /^[A-Za-z]:[\\/]/.test(v)) return true;
+  return /\.(db|sqlite3?)(\?|$)/i.test(v);
+}
+
+function isNeonUrl(value: string): boolean {
+  try {
+    const host = new URL(value).hostname.toLowerCase();
+    return host.endsWith('.neon.tech') || host.endsWith('.neon.build');
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve the effective database driver. Supports DB_DRIVER=auto: Neon (DATABASE_URL) first, then D1, then local SQLite. */
+export function resolveDbDriver(env: AppEnv): string {
+  const raw = String(env.DB_DRIVER || '').trim().toLowerCase();
+  if (raw && raw !== 'auto') return raw;
+  const databaseUrl = String(env.DATABASE_URL || '').trim();
+  if (databaseUrl) {
+    if (looksLikeSqlitePath(databaseUrl)) return edgeTarget() === 'cloudflare' ? 'd1' : 'sqlite';
+    if (edgeTarget() === 'cloudflare') return 'neon';
+    if (isNeonUrl(databaseUrl)) return 'neon';
+    return 'pg';
+  }
+  if (env.DB) return 'd1';
+  if (edgeTarget() === 'node') return 'sqlite';
+  if (edgeTarget() === 'edgeone') {
+    throw new Error('No database configured: set DATABASE_URL to a Neon/PostgreSQL connection string for EdgeOne Makers');
+  }
+  throw new Error('No database configured: set DATABASE_URL (Neon) or bind a D1 database named DB');
+}
+
+/** Resolve the effective cache/storage driver. Supports KV_DRIVER=auto. */
+export function resolveKvDriver(env: AppEnv, kvBinding: any): string {
+  const raw = String(env.KV_DRIVER || '').trim().toLowerCase();
+  if (raw && raw !== 'auto') return raw;
+  if (kvBinding) return typeof kvBinding.getWithMetadata === 'function' ? 'kv' : 'edgeone-kv';
+  if (edgeTarget() === 'edgeone' || env.BLOB) return 'blob';
+  return 'memory';
+}
+
 export async function createRuntime(env: AppEnv): Promise<Runtime> {
-  const driver = (env.DB_DRIVER || '').toLowerCase();
+  const driver = resolveDbDriver(env);
 
   let db: Db;
-  if (driver === 'd1' || (!driver && env.DB)) {
+  if (driver === 'd1') {
     if (!env.DB) throw new Error('DB_DRIVER=d1 requires a D1 binding named DB');
     db = new D1Db(env.DB);
   } else if (driver === 'neon' || driver === 'neon-http') {
     if (!env.DATABASE_URL) throw new Error('DB_DRIVER=neon requires DATABASE_URL');
-    db = new NeonHttpDb(env.DATABASE_URL);
+    db = new NeonHttpDb(String(env.DATABASE_URL));
   } else if (driver === 'pg' || driver === 'postgres') {
     if (!env.DATABASE_URL) throw new Error('DB_DRIVER=pg requires DATABASE_URL');
     if (typeof __EDGE_TARGET__ !== 'undefined' && __EDGE_TARGET__ === 'cloudflare') {
@@ -60,23 +109,22 @@ export async function createRuntime(env: AppEnv): Promise<Runtime> {
       throw new Error('DB_DRIVER=sqlite is not available on Cloudflare Workers; use DB_DRIVER=d1 or DB_DRIVER=neon');
     } else {
       const { DatabaseSync } = await import('node:sqlite');
-      const file = env.DATABASE_URL || './db/dujiao.db';
+      const rawFile = String(env.DATABASE_URL || './db/dujiao.db');
+      const file = rawFile.startsWith('file:') ? rawFile.slice('file:'.length) : rawFile;
       const sqlite = new DatabaseSync(file);
       sqlite.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = OFF;');
       db = new NodeSqliteDb(sqlite);
     }
-  } else if (env.DATABASE_URL) {
-    db = new NeonHttpDb(env.DATABASE_URL);
   } else {
     throw new Error('No database configured: set DB_DRIVER=d1 with a DB binding, or DB_DRIVER=neon/pg with DATABASE_URL');
   }
 
-  const kvDriver = (env.KV_DRIVER || '').toLowerCase();
+  const kvBinding = pickBinding(env, env.KV_BINDING, 'KV');
+  const kvDriver = resolveKvDriver(env, kvBinding);
   let cache: Cache;
   let storage: Storage;
 
-  const kvBinding = pickBinding(env, env.KV_BINDING, 'KV');
-  if (kvDriver === 'blob' || (!kvDriver && !kvBinding && env.BLOB)) {
+  if (kvDriver === 'blob') {
     const store = await createBlobStore(env, 'dujiao-cache');
     if (store) {
       cache = new BlobCache(store);
@@ -85,13 +133,15 @@ export async function createRuntime(env: AppEnv): Promise<Runtime> {
       cache = new MemoryCache();
       storage = new MemoryStorage();
     }
-  } else if (kvDriver === 'edgeone-kv' || (kvDriver === 'kv' && kvBinding && typeof kvBinding.getWithMetadata !== 'function')) {
-    if (!kvBinding) throw new Error('KV_DRIVER=edgeone-kv requires a KV binding');
-    cache = new EdgeOneKvCache(kvBinding);
-    storage = new EdgeOneKvStorage(kvBinding);
-  } else if (kvBinding) {
-    cache = new WorkersKvCache(kvBinding);
-    storage = new WorkersKvStorage(kvBinding);
+  } else if (kvDriver === 'edgeone-kv' || kvDriver === 'kv') {
+    if (!kvBinding) throw new Error(`KV_DRIVER=${kvDriver} requires a KV binding`);
+    if (kvDriver === 'edgeone-kv' || typeof kvBinding.getWithMetadata !== 'function') {
+      cache = new EdgeOneKvCache(kvBinding);
+      storage = new EdgeOneKvStorage(kvBinding);
+    } else {
+      cache = new WorkersKvCache(kvBinding);
+      storage = new WorkersKvStorage(kvBinding);
+    }
   } else {
     cache = new MemoryCache();
     storage = new MemoryStorage();
