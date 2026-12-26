@@ -44,6 +44,13 @@ import {
   type CouponRow,
 } from './coupon';
 import { validateAndNormalizeManualForm } from './manualform';
+import {
+  applyResellerPricingToOrderBuildResult,
+  bindCreatedOrderItem,
+  buildOrderSnapshotRow,
+  type ResellerPricingContext,
+} from '../reseller/pricing';
+import { isResellerTenant, type TenantContext } from '../reseller/tenant';
 
 export const ORDER_STATUS = {
   pendingPayment: 'pending_payment',
@@ -323,6 +330,7 @@ export interface BuildOrderParams {
   skipManualFormCheck?: boolean;
   affiliateCode?: string;
   affiliateVisitorKey?: string;
+  tenant?: TenantContext;
 }
 
 interface OrderItemDraft {
@@ -372,6 +380,7 @@ export interface OrderBuildResult {
   orderPromotionId: number | null;
   memberLevelId: number | null;
   appliedCoupon: CouponRow | null;
+  resellerPricing?: ResellerPricingContext | null;
 }
 
 function mergeItems(items: OrderCreateItem[]): OrderCreateItem[] {
@@ -413,16 +422,20 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
   if (!input.items.length) throw new ApiError(400, 'error.order_item_invalid');
   if (input.isGuest && !input.guestEmail) throw new ApiError(400, 'error.guest_email_required');
   const merged = mergeItems(input.items);
+  const resellerOrder = isResellerTenant(input.tenant);
+  if (resellerOrder && (input.couponCode || '').trim() !== '') {
+    throw new ApiError(400, 'error.reseller_coupon_not_allowed');
+  }
 
   const site = await getSiteConfig(db);
   const currency = site.currency || 'CNY';
 
   let memberLevelId = 0;
-  if (!input.isGuest && input.userId > 0) {
+  if (!resellerOrder && !input.isGuest && input.userId > 0) {
     const user = await db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [input.userId]);
     if (user && rowInt(user.member_level_id) > 0) memberLevelId = rowInt(user.member_level_id);
   }
-  const userPriceBook: UserPriceBook = !input.isGuest && input.userId > 0 ? await loadUserPriceBook(db, input.userId) : new Map();
+  const userPriceBook: UserPriceBook = !resellerOrder && !input.isGuest && input.userId > 0 ? await loadUserPriceBook(db, input.userId) : new Map();
 
   const productQuantityTotals = new Map<number, number>();
   for (const item of merged) {
@@ -455,7 +468,7 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     const basePrice = parseMoney(sku.price_amount);
     const userPrice = resolveUserPrice(userPriceBook, product.id, sku.id, basePrice);
 
-    const promotions = await loadActivePromotions(db, product.id);
+    const promotions = resellerOrder ? [] : await loadActivePromotions(db, product.id);
     const applied = applyPromotion(sku.price_amount, item.quantity, promotions);
     let promotion = applied.promotion;
     let promoUnitPrice = parseMoney(applied.price);
@@ -465,25 +478,27 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     }
 
     let unitPrice = promoUnitPrice;
-    const matchQuantity = productQuantityTotals.get(product.id) ?? item.quantity;
-    const wholesale = resolveWholesaleUnitPriceForSku(
-      product,
-      sku.price_amount,
-      sku.id,
-      sku.sku_code,
-      matchQuantity,
-      item.quantity,
-    );
     let wholesaleDiscount = 0n;
-    if (wholesale.matched && parseMoney(wholesale.unitPrice) < unitPrice) {
-      unitPrice = parseMoney(wholesale.unitPrice);
-      wholesaleDiscount = parseMoney(wholesale.discount);
-      promotion = null;
-      promotionDiscount = 0n;
+    if (!resellerOrder) {
+      const matchQuantity = productQuantityTotals.get(product.id) ?? item.quantity;
+      const wholesale = resolveWholesaleUnitPriceForSku(
+        product,
+        sku.price_amount,
+        sku.id,
+        sku.sku_code,
+        matchQuantity,
+        item.quantity,
+      );
+      if (wholesale.matched && parseMoney(wholesale.unitPrice) < unitPrice) {
+        unitPrice = parseMoney(wholesale.unitPrice);
+        wholesaleDiscount = parseMoney(wholesale.discount);
+        promotion = null;
+        promotionDiscount = 0n;
+      }
     }
 
     let itemMemberDiscount = 0n;
-    if (memberLevelId > 0) {
+    if (!resellerOrder && memberLevelId > 0) {
       const mp = parseMoney(await resolveMemberPrice(db, memberLevelId, product.id, sku.id, formatMoney(unitPrice)));
       if (mp < unitPrice) {
         itemMemberDiscount = (unitPrice - mp) * BigInt(item.quantity);
@@ -491,7 +506,7 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
       }
     }
 
-    if (userPrice.hit && userPrice.price < unitPrice) {
+    if (!resellerOrder && userPrice.hit && userPrice.price < unitPrice) {
       unitPrice = userPrice.price;
       promotion = null;
       promotionDiscount = 0n;
@@ -590,7 +605,7 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
   let discountAmount = 0n;
   let appliedCoupon: CouponRow | null = null;
   const couponCode = (input.couponCode || '').trim();
-  if (couponCode) {
+  if (!resellerOrder && couponCode) {
     const eligibilityItems = plans.map((p) => ({
       productId: p.item.productId,
       skuId: p.item.skuId,
@@ -626,7 +641,7 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
   }
   if (totalAmount <= 0n) throw new ApiError(400, 'error.order_amount_invalid');
 
-  return {
+  const result: OrderBuildResult = {
     plans,
     originalAmount,
     memberDiscountAmount,
@@ -638,7 +653,13 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     orderPromotionId,
     memberLevelId: memberLevelId > 0 ? memberLevelId : null,
     appliedCoupon,
+    resellerPricing: null,
   };
+  if (resellerOrder) {
+    result.resellerPricing = await applyResellerPricingToOrderBuildResult(db, input.tenant, input.userId, result);
+    if (result.totalAmount <= 0n) throw new ApiError(400, 'error.order_amount_invalid');
+  }
+  return result;
 }
 
 // ---------- Preview ----------
@@ -707,6 +728,7 @@ export async function createOrder(
   }
 
   const result = await buildOrderResult(db, input);
+  const resellerPricing = result.resellerPricing ?? null;
 
   const walletCfg = await getWalletConfig(db);
   if (walletCfg.wallet_only_payment) {
@@ -731,6 +753,7 @@ export async function createOrder(
   for (let i = 0; i < result.plans.length; i++) childIds.push(await db.nextId('orders'));
   const itemIds: number[] = [];
   for (let i = 0; i < result.plans.length; i++) itemIds.push(await db.nextId('order_items'));
+  const snapshotId = resellerPricing ? await db.nextId('reseller_order_snapshots') : 0;
 
   const couponId = result.appliedCoupon ? result.appliedCoupon.id : null;
   const couponUsageId = result.appliedCoupon ? await db.nextId('coupon_usages') : 0;
@@ -767,7 +790,9 @@ export async function createOrder(
 
   const couponSnapshot = result.appliedCoupon;
   const userId = input.isGuest ? 0 : input.userId;
-  const affiliateSnapshot = await resolveOrderAffiliateSnapshot(db, userId, input.affiliateCode, input.affiliateVisitorKey);
+  const affiliateSnapshot = resellerPricing
+    ? { profileId: null, code: '' }
+    : await resolveOrderAffiliateSnapshot(db, userId, input.affiliateCode, input.affiliateVisitorKey);
 
   await db.tx(async (tx: Tx) => {
     await tx.run(
@@ -776,7 +801,7 @@ export async function createOrder(
         total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
         affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
         expires_at, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', 0, ?, '', ?, ?, ?)`,
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
       [
         parentId,
         orderNo,
@@ -800,6 +825,9 @@ export async function createOrder(
         result.orderPromotionId,
         affiliateSnapshot.profileId,
         affiliateSnapshot.code,
+        resellerPricing ? resellerPricing.resellerId : null,
+        resellerPricing ? resellerPricing.domain : '',
+        resellerPricing ? formatMoney(resellerPricing.effectiveProfit) : '0.00',
         (input.clientIp || '').trim(),
         expiresAt,
         nowIso,
@@ -817,7 +845,7 @@ export async function createOrder(
           total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
           affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
           expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, '', NULL, '', 0, ?, '', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, '', ?, ?, ?, ?, '', ?, ?, ?)`,
         [
           childId,
           buildChildOrderNo(orderNo, i + 1),
@@ -839,6 +867,9 @@ export async function createOrder(
           '0.00',
           couponId && plan.couponDiscount > 0n ? couponId : null,
           plan.item.promotionId,
+          resellerPricing ? resellerPricing.resellerId : null,
+          resellerPricing ? resellerPricing.domain : '',
+          resellerPricing && resellerPricing.profitEligible ? formatMoney(resellerPricing.items[i]?.profitAmount ?? 0n) : '0.00',
           (input.clientIp || '').trim(),
           expiresAt,
           nowIso,
@@ -879,6 +910,7 @@ export async function createOrder(
           nowIso,
         ],
       );
+      if (resellerPricing) bindCreatedOrderItem(resellerPricing, i, childId, itemIds[i]);
     }
 
     for (const res of cardReservations) {
@@ -921,6 +953,34 @@ export async function createOrder(
           `(SELECT COUNT(*) FROM coupon_usages WHERE coupon_id = ${couponSnapshot.id} AND user_id = ${userId} AND deleted_at IS NULL) <= ${couponSnapshot.per_user_limit}`,
         );
       }
+    }
+
+    if (resellerPricing) {
+      const snap = buildOrderSnapshotRow(resellerPricing, parentId, nowIso);
+      await tx.run(
+        `INSERT INTO reseller_order_snapshots (id, order_id, reseller_id, domain, currency, reseller_user_id, buyer_user_id,
+          base_amount, reseller_amount, profit_amount, profit_eligible, profit_block_reason, pricing_snapshot_json, risk_snapshot_json,
+          created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        [
+          snapshotId,
+          snap.orderId,
+          snap.resellerId,
+          snap.domain,
+          snap.currency,
+          snap.resellerUserId,
+          snap.buyerUserId,
+          snap.baseAmount,
+          snap.resellerAmount,
+          snap.profitAmount,
+          snap.profitEligible,
+          snap.profitBlockReason,
+          jsonParam(snap.pricingSnapshotJson),
+          jsonParam(snap.riskSnapshotJson),
+          snap.createdAt,
+          snap.updatedAt,
+        ],
+      );
     }
   });
 
@@ -1053,11 +1113,23 @@ export interface OrderListFilter {
   orderNo?: string;
   page: number;
   pageSize: number;
+  tenant?: TenantContext;
+}
+
+function tenantScope(tenant?: TenantContext | null): { sql: string; params: unknown[] } {
+  if (!tenant) return { sql: '', params: [] };
+  if (isResellerTenant(tenant)) return { sql: ' AND reseller_id = ?', params: [tenant.resellerId!] };
+  return { sql: ' AND reseller_id IS NULL', params: [] };
 }
 
 export async function listOrdersByUser(db: Db, filter: OrderListFilter): Promise<{ orders: OrderEntity[]; total: number }> {
+  const scope = tenantScope(filter.tenant);
   const where: string[] = ['deleted_at IS NULL', 'parent_id IS NULL', 'user_id = ?'];
   const params: unknown[] = [filter.userId ?? 0];
+  if (scope.sql) {
+    where.push(scope.sql.replace(/^ AND /, ''));
+    params.push(...scope.params);
+  }
   if (filter.status) {
     where.push('status = ?');
     params.push(filter.status);
@@ -1082,9 +1154,14 @@ export async function listOrdersByUser(db: Db, filter: OrderListFilter): Promise
   return { orders, total };
 }
 
-export async function statsOrdersByUser(db: Db, userId: number, orderNo: string): Promise<Record<string, number>> {
+export async function statsOrdersByUser(db: Db, userId: number, orderNo: string, tenant?: TenantContext): Promise<Record<string, number>> {
+  const scope = tenantScope(tenant);
   const where = ['deleted_at IS NULL', 'parent_id IS NULL', 'user_id = ?'];
   const params: unknown[] = [userId];
+  if (scope.sql) {
+    where.push(scope.sql.replace(/^ AND /, ''));
+    params.push(...scope.params);
+  }
   if (orderNo) {
     where.push('order_no LIKE ?');
     params.push(`%${orderNo}%`);
@@ -1098,10 +1175,11 @@ export async function statsOrdersByUser(db: Db, userId: number, orderNo: string)
   return out;
 }
 
-export async function getOrderByUserOrderNo(db: Db, orderNo: string, userId: number): Promise<OrderEntity> {
+export async function getOrderByUserOrderNo(db: Db, orderNo: string, userId: number, tenant?: TenantContext): Promise<OrderEntity> {
+  const scope = tenantScope(tenant);
   const row = await db.get<Record<string, unknown>>(
-    'SELECT * FROM orders WHERE order_no = ? AND user_id = ? AND parent_id IS NULL AND deleted_at IS NULL',
-    [orderNo, userId],
+    `SELECT * FROM orders WHERE order_no = ? AND user_id = ? AND parent_id IS NULL AND deleted_at IS NULL${scope.sql}`,
+    [orderNo, userId, ...scope.params],
   );
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
@@ -1109,10 +1187,11 @@ export async function getOrderByUserOrderNo(db: Db, orderNo: string, userId: num
   return order;
 }
 
-export async function getAnyOrderByUserOrderNo(db: Db, orderNo: string, userId: number): Promise<OrderEntity> {
+export async function getAnyOrderByUserOrderNo(db: Db, orderNo: string, userId: number, tenant?: TenantContext): Promise<OrderEntity> {
+  const scope = tenantScope(tenant);
   const row = await db.get<Record<string, unknown>>(
-    'SELECT * FROM orders WHERE order_no = ? AND user_id = ? AND deleted_at IS NULL',
-    [orderNo, userId],
+    `SELECT * FROM orders WHERE order_no = ? AND user_id = ? AND deleted_at IS NULL${scope.sql}`,
+    [orderNo, userId, ...scope.params],
   );
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
@@ -1127,15 +1206,17 @@ export async function listOrdersByGuest(
   password: string,
   page: number,
   pageSize: number,
+  tenant?: TenantContext,
 ): Promise<{ orders: OrderEntity[]; total: number }> {
   const normalized = email.trim().toLowerCase();
   const hash = await hashGuestCredential(guestCredentialSecret(env), normalized, password);
-  const where = 'deleted_at IS NULL AND parent_id IS NULL AND user_id = 0 AND guest_email = ? AND guest_password = ?';
-  const countRow = await db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM orders WHERE ${where}`, [normalized, hash]);
+  const scope = tenantScope(tenant);
+  const where = `deleted_at IS NULL AND parent_id IS NULL AND user_id = 0 AND guest_email = ? AND guest_password = ?${scope.sql}`;
+  const countRow = await db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM orders WHERE ${where}`, [normalized, hash, ...scope.params]);
   const total = rowInt(countRow?.total);
   const rows = await db.all<Record<string, unknown>>(
     `SELECT * FROM orders WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`,
-    [normalized, hash, pageSize, (page - 1) * pageSize],
+    [normalized, hash, ...scope.params, pageSize, (page - 1) * pageSize],
   );
   const orders: OrderEntity[] = [];
   for (const row of rows) orders.push(await attachOrderRelations(db, mapOrderRow(row) as OrderEntity));
@@ -1150,13 +1231,15 @@ export async function getGuestOrderByOrderNo(
   email: string,
   password: string,
   any = false,
+  tenant?: TenantContext,
 ): Promise<OrderEntity> {
   const normalized = email.trim().toLowerCase();
   const hash = await hashGuestCredential(guestCredentialSecret(env), normalized, password);
   const parentClause = any ? '' : ' AND parent_id IS NULL';
+  const scope = tenantScope(tenant);
   const row = await db.get<Record<string, unknown>>(
-    `SELECT * FROM orders WHERE order_no = ? AND user_id = 0 AND guest_email = ? AND guest_password = ?${parentClause} AND deleted_at IS NULL`,
-    [orderNo, normalized, hash],
+    `SELECT * FROM orders WHERE order_no = ? AND user_id = 0 AND guest_email = ? AND guest_password = ?${parentClause} AND deleted_at IS NULL${scope.sql}`,
+    [orderNo, normalized, hash, ...scope.params],
   );
   if (!row) throw new ApiError(404, 'error.guest_order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);

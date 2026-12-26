@@ -24,6 +24,7 @@ import { registerChannelClientRoutes } from './modules/channelclient/routes';
 import { registerResellerRoutes } from './modules/reseller/routes';
 import { registerChannelRoutes } from './modules/channelapi/routes';
 import { registerUpstreamApiRoutes } from './modules/upstreamapi/routes';
+import { resellerTenantMiddleware } from './modules/reseller/tenant';
 
 export interface App {
   router: Router;
@@ -42,6 +43,7 @@ export function buildRouter(): Router {
 
   router.use(corsMiddleware());
   router.use(securityHeadersMiddleware());
+  router.use(resellerTenantMiddleware());
 
   router.get('/health', (c) => jsonResponse({ status: 'ok' }));
   registerPublicConfigRoutes(router);

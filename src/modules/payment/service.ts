@@ -4,6 +4,9 @@ import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderPaid } from '../affiliate/service';
 import { createProcurementForOrder } from '../procurement/service';
+import { postOrderProfitInTx } from '../reseller/accounting';
+import { resellerCfg } from '../reseller/common';
+import { isResellerTenant, tenantFromCtx, type TenantContext } from '../reseller/tenant';
 import {
   allowedChannelIdsForItems,
   attachOrderRelations,
@@ -189,6 +192,33 @@ export interface CreatePaymentResult {
   payment: PaymentRow | null;
 }
 
+function tenantReturnPath(channel: PaymentChannel | null): string {
+  if (channel) {
+    const cfg = (channel.config_json ?? {}) as Record<string, unknown>;
+    for (const key of ['return_url', 'success_url']) {
+      const raw = String(cfg[key] ?? '').trim();
+      if (!raw) continue;
+      try {
+        const u = new URL(raw);
+        let path = u.pathname;
+        if (!path || path === '/') continue;
+        if (u.search) path += u.search;
+        return path;
+      } catch {
+        continue;
+      }
+    }
+  }
+  return '/pay';
+}
+
+function resolveTenantReturnUrl(tenant: TenantContext, requestScheme: string, channel: PaymentChannel | null): string {
+  const host = (tenant.host || tenant.primaryDomain || '').trim();
+  if (!host) return '';
+  const scheme = requestScheme.trim().toLowerCase() === 'http' ? 'http' : 'https';
+  return `${scheme}://${host}${tenantReturnPath(channel)}`;
+}
+
 export async function createPayment(db: Db, env: Record<string, unknown>, input: CreatePaymentInput, c?: Ctx): Promise<CreatePaymentResult> {
   if (!input.orderId) throw new ApiError(400, 'error.payment_invalid');
   const order = await getOrderById(db, input.orderId);
@@ -327,6 +357,10 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
   const siteUrl = String((env.SITE_URL as string) || site.brand?.site_url || '').replace(/\/+$/, '');
   const notifyUrl = `${siteUrl}/api/v1/payments/callback`;
   const returnUrl = `${siteUrl}/payment/result?order_no=${encodeURIComponent(order.order_no)}${order.user_id === 0 ? '&guest=1' : ''}`;
+  const tenant = c ? tenantFromCtx(c) : null;
+  const returnUrlOverride = isResellerTenant(tenant)
+    ? resolveTenantReturnUrl(tenant!, input.requestScheme || 'https', channel)
+    : '';
 
   let gatewayResult;
   try {
@@ -343,6 +377,7 @@ export async function createPayment(db: Db, env: Record<string, unknown>, input:
       channelType: channel.channel_type,
       notifyUrl,
       returnUrl,
+      returnUrlOverride,
       siteUrl,
     });
   } catch (err) {
@@ -447,6 +482,9 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
     parentStatus = updates[0]?.status ?? ORDER_STATUS.paid;
   }
 
+  const resellerConfirmDays = resellerCfg(c?.env ?? {}).settlementConfirmDays;
+  const profitLedgerId = order.reseller_id ? await db.nextId('reseller_ledger_entries') : 0;
+  const profitBalanceId = order.reseller_id ? await db.nextId('reseller_balance_accounts') : 0;
   await db.tx(async (tx) => {
     await tx.run(
       `UPDATE orders SET status = ?, paid_at = ?, updated_at = ? WHERE id = ? AND status = ? AND deleted_at IS NULL`,
@@ -494,6 +532,28 @@ export async function markOrderPaid(db: Db, order: OrderEntity, paymentId: numbe
       paidAt,
       paymentId,
     ]);
+    if (order.reseller_id) {
+      const payRow = await tx.get<Record<string, unknown>>(
+        'SELECT id, channel_id, amount, status FROM payments WHERE id = ? LIMIT 1',
+        [paymentId],
+      );
+      await postOrderProfitInTx(
+        tx,
+        order,
+        payRow
+          ? {
+              id: rowInt(payRow.id),
+              channel_id: rowInt(payRow.channel_id),
+              amount: rowString(payRow.amount),
+              status: rowString(payRow.status),
+            }
+          : null,
+        paidAt,
+        profitLedgerId,
+        profitBalanceId,
+        resellerConfirmDays,
+      );
+    }
   });
   await handleOrderPaid(db, order.id).catch((err) => console.error('[affiliate] handleOrderPaid failed', err));
   if (c) {

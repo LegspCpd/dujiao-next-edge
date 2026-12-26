@@ -139,7 +139,7 @@ export function resolveUnitAmount(
 
 export function validateUnitAmount(
   profile: ResellerProfileRow | null,
-  sku: ResellerSKURow | null,
+  sku: { cost_price_amount: string } | null,
   baseCents: bigint,
   resellerCents: bigint,
 ): void {

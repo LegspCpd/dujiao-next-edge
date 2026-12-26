@@ -19,6 +19,7 @@ import {
 import { parseMoney } from '../../core/money';
 import { getAvailableChannels } from '../payment/channels';
 import { createPayment } from '../payment/service';
+import { tenantFromCtx } from '../reseller/tenant';
 import {
   allowedChannelIdsForItems,
   cancelOrder,
@@ -89,12 +90,13 @@ export async function listUserOrders(c: Ctx): Promise<Response> {
     orderNo: q(c, 'order_no').trim(),
     page,
     pageSize,
+    tenant: tenantFromCtx(c),
   });
   return okPage(c, orders.map(orderSummary), buildPagination(page, pageSize, total));
 }
 
 export async function userOrderStats(c: Ctx): Promise<Response> {
-  const stats = await statsOrdersByUser(c.db, c.user!.userId, q(c, 'order_no').trim());
+  const stats = await statsOrdersByUser(c.db, c.user!.userId, q(c, 'order_no').trim(), tenantFromCtx(c));
   let total = 0;
   for (const v of Object.values(stats)) total += v;
   return ok(c, { total, by_status: stats });
@@ -103,14 +105,14 @@ export async function userOrderStats(c: Ctx): Promise<Response> {
 export async function getUserOrder(c: Ctx): Promise<Response> {
   const orderNo = (c.params.order_no || '').trim();
   if (!orderNo) throw badRequest('error.order_item_invalid');
-  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
   return ok(c, await enrichDetail(c.db, order));
 }
 
 export async function downloadUserFulfillment(c: Ctx): Promise<Response> {
   const orderNo = (c.params.order_no || '').trim();
   if (!orderNo) throw badRequest('error.order_item_invalid');
-  const order = await getAnyOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+  const order = await getAnyOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
   return fulfillmentDownloadResponse(order);
 }
 
@@ -137,6 +139,7 @@ export async function previewUserOrder(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   return ok(c, preview);
 }
@@ -152,6 +155,7 @@ export async function createUserOrder(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   return ok(c, await enrichDetail(c.db, order));
 }
@@ -167,6 +171,7 @@ export async function createUserOrderAndPay(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   const detail = await enrichDetail(c.db, order);
   const channelId = Number(body.channel_id ?? 0) || 0;
@@ -221,7 +226,7 @@ async function respondCreateAndPay(
 export async function cancelUserOrder(c: Ctx): Promise<Response> {
   const orderNo = (c.params.order_no || '').trim();
   if (!orderNo) throw badRequest('error.order_item_invalid');
-  const found = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+  const found = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
   const order = await cancelOrder(c.db, found.id, c.user!.userId);
   return ok(c, orderDetail(order));
 }
@@ -242,7 +247,7 @@ export async function getOrderPaymentChannels(c: Ctx): Promise<Response> {
   const orderNo = String(body.order_no ?? '').trim();
   let allowedIds: number[] | null = null;
   if (orderNo) {
-    const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+    const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
     const allItems = order.children.length ? order.children.flatMap((ch) => ch.items) : order.items;
     allowedIds = await allowedChannelIdsForItems(c.db, allItems);
   } else if (Array.isArray(body.items) && body.items.length) {
@@ -270,7 +275,7 @@ export async function listGuestOrders(c: Ctx): Promise<Response> {
   const orderNo = q(c, 'order_no').trim();
   if (orderNo) {
     try {
-      const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false);
+      const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false, tenantFromCtx(c));
       return okPage(c, [orderSummary(order)], { page: 1, page_size: 1, total: 1, total_page: 1 });
     } catch (err) {
       if (err instanceof ApiError && err.statusCode === 404) {
@@ -280,7 +285,7 @@ export async function listGuestOrders(c: Ctx): Promise<Response> {
     }
   }
   const { page, pageSize } = pageParams(c, 20, 100);
-  const { orders, total } = await listOrdersByGuest(c.db, c.env, email, password, page, pageSize);
+  const { orders, total } = await listOrdersByGuest(c.db, c.env, email, password, page, pageSize, tenantFromCtx(c));
   return okPage(c, orders.map(orderSummary), buildPagination(page, pageSize, total));
 }
 
@@ -288,7 +293,7 @@ export async function getGuestOrder(c: Ctx): Promise<Response> {
   const { email, password } = guestCredentials(c);
   const orderNo = (c.params.order_no || '').trim();
   if (!orderNo) throw badRequest('error.order_item_invalid');
-  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false);
+  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false, tenantFromCtx(c));
   return ok(c, await enrichDetail(c.db, order));
 }
 
@@ -296,7 +301,7 @@ export async function downloadGuestFulfillment(c: Ctx): Promise<Response> {
   const { email, password } = guestCredentials(c);
   const orderNo = (c.params.order_no || '').trim();
   if (!orderNo) throw badRequest('error.order_item_invalid');
-  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, true);
+  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, true, tenantFromCtx(c));
   return fulfillmentDownloadResponse(order);
 }
 
@@ -314,6 +319,7 @@ export async function previewGuestOrder(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   return ok(c, preview);
 }
@@ -333,6 +339,7 @@ export async function createGuestOrder(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   return ok(c, await enrichDetail(c.db, order));
 }
@@ -352,6 +359,7 @@ export async function createGuestOrderAndPay(c: Ctx): Promise<Response> {
     manualFormData: parseManualFormData(body.manual_form_data),
     affiliateCode: String(body.affiliate_code ?? ''),
     affiliateVisitorKey: String(body.affiliate_visitor_key ?? ''),
+    tenant: tenantFromCtx(c),
   });
   const detail = await enrichDetail(c.db, order);
   const channelId = Number(body.channel_id ?? 0) || 0;

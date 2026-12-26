@@ -12,6 +12,7 @@ import {
 import { getPaymentById, mapPayment } from '../payment/service';
 import { creditWalletDirect, ensureWalletAccount } from '../wallet/service';
 import { handleOrderRefunded } from '../affiliate/service';
+import { handleRefundDeduct } from '../reseller/accounting';
 
 function adminOrderBase(order: OrderEntity): Record<string, unknown> {
   return {
@@ -402,6 +403,15 @@ async function applyRefund(
   await handleOrderRefunded(c.db, order, formatMoney(amount), formatMoney(refunded), 'order_refunded').catch((err) =>
     console.error('[affiliate] handleOrderRefunded failed', err),
   );
+  if (order.reseller_id) {
+    await handleRefundDeduct(
+      c.db,
+      c.env,
+      { id: order.id, order_no: order.order_no, reseller_id: order.reseller_id, total_amount: order.total_amount, currency: order.currency },
+      { id: recordId, type, amount: formatMoney(amount), currency: order.currency },
+      refunded,
+    ).catch((err) => console.error('[reseller] handleRefundDeduct failed', err));
+  }
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ?', [recordId]);
   return mapRefundRecord(row!);
 }

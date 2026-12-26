@@ -4,6 +4,7 @@ import { rowInt, rowString } from '../../core/db';
 import { ApiError, badRequest, clientIp, jsonResponse, ok, q, readJson, readText, type Ctx, type Router } from '../../core/http';
 import { parseMoney } from '../../core/money';
 import { getGuestOrderByOrderNo, getOrderByUserOrderNo } from '../order/service';
+import { tenantFromCtx } from '../reseller/tenant';
 import { getChannelById } from './channels';
 import { verifyEpaySign } from './gateway';
 import {
@@ -65,7 +66,7 @@ export async function createUserPayment(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const orderNo = String(body.order_no ?? '').trim();
   if (!orderNo) throw badRequest('error.bad_request');
-  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
   const channelId = Number(body.channel_id ?? 0) || 0;
   const useBalance = Boolean(body.use_balance);
   const result = await createPayment(c.db, c.env, {
@@ -90,7 +91,7 @@ export async function createGuestPayment(c: Ctx): Promise<Response> {
   const orderNo = String(body.order_no ?? '').trim();
   if (!orderNo) throw badRequest('error.bad_request');
   const { email, password } = guestCredentials(c);
-  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false);
+  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false, tenantFromCtx(c));
   const channelId = Number(body.channel_id ?? 0) || 0;
   if (!channelId) throw badRequest('error.bad_request');
   const result = await createPayment(c.db, c.env, {
@@ -115,7 +116,7 @@ export async function captureUserPayment(c: Ctx): Promise<Response> {
   if (!paymentId) throw badRequest('error.payment_invalid');
   const payment = await getPaymentById(c.db, paymentId);
   if (!payment) throw new ApiError(404, 'error.payment_not_found');
-  await getOrderByUserOrderNo(c.db, (await c.db.get<Record<string, unknown>>('SELECT order_no FROM orders WHERE id = ?', [payment.order_id]))?.order_no as string, c.user!.userId);
+  await getOrderByUserOrderNo(c.db, (await c.db.get<Record<string, unknown>>('SELECT order_no FROM orders WHERE id = ?', [payment.order_id]))?.order_no as string, c.user!.userId, tenantFromCtx(c));
   const updated = await capturePayment(c.db, paymentId);
   return ok(c, { payment_id: updated.id, status: updated.status });
 }
@@ -128,7 +129,7 @@ export async function captureGuestPayment(c: Ctx): Promise<Response> {
   const { email, password } = guestCredentials(c);
   const orderRow = await c.db.get<Record<string, unknown>>('SELECT order_no FROM orders WHERE id = ?', [payment.order_id]);
   if (!orderRow) throw new ApiError(404, 'error.guest_order_not_found');
-  await getGuestOrderByOrderNo(c.db, c.env, rowString(orderRow.order_no), email, password, false);
+  await getGuestOrderByOrderNo(c.db, c.env, rowString(orderRow.order_no), email, password, false, tenantFromCtx(c));
   const updated = await capturePayment(c.db, paymentId);
   return ok(c, { payment_id: updated.id, status: updated.status });
 }
@@ -162,7 +163,7 @@ async function respondLatestPayment(c: Ctx, orderId: number, orderNo: string): P
 export async function getLatestUserPayment(c: Ctx): Promise<Response> {
   const orderNo = q(c, 'order_no').trim();
   if (!orderNo) throw badRequest('error.bad_request');
-  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId);
+  const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
   if (order.status !== 'pending_payment') throw new ApiError(400, 'error.order_status_invalid');
   return respondLatestPayment(c, order.id, order.order_no);
 }
@@ -171,7 +172,7 @@ export async function getLatestGuestPayment(c: Ctx): Promise<Response> {
   const orderNo = q(c, 'order_no').trim();
   if (!orderNo) throw badRequest('error.bad_request');
   const { email, password } = guestCredentials(c);
-  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false);
+  const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false, tenantFromCtx(c));
   if (order.status !== 'pending_payment') throw new ApiError(400, 'error.order_status_invalid');
   return respondLatestPayment(c, order.id, order.order_no);
 }

@@ -13,6 +13,7 @@ import {
   type Router,
 } from '../../core/http';
 import { storeUploadedFile } from '../upload/routes';
+import { requireMainTenant } from './tenant';
 import {
   adminDomainResp,
   adminProfileResp,
@@ -1188,7 +1189,7 @@ export function registerResellerRoutes(router: Router): void {
   router.post(`${A}/resellers/withdraws/:id/reject`, adminRejectWithdraw, admin);
   router.post(`${A}/resellers/withdraws/:id/pay`, adminPayWithdraw, admin);
 
-  const user = [requireUser()];
+  const user = [requireUser(), requireMainTenant('error.forbidden')];
   const U = '/api/v1/reseller';
 
   router.get(`${U}/profile`, userGetManagementSnapshot, user);

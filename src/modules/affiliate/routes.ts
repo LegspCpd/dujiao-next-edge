@@ -2,6 +2,7 @@ import { requireAdmin, requireAdminRbac, requireUser } from '../../core/auth';
 import { rowInt } from '../../core/db';
 import { badRequest, buildPagination, clientIp, ok, okPage, pageParams, q, readJson, type Ctx, type Router } from '../../core/http';
 import { parseMoney } from '../../core/money';
+import { requireMainTenant } from '../reseller/tenant';
 import {
   affiliateProfilePresenter,
   applyWithdraw,
@@ -164,7 +165,7 @@ export async function adminPayAffiliateWithdraw(c: Ctx): Promise<Response> {
 // ---------- registration ----------
 
 export function registerAffiliateRoutes(router: Router): void {
-  const user = [requireUser()];
+  const user = [requireUser(), requireMainTenant('error.affiliate_not_supported_on_reseller_site')];
   const admin = [requireAdmin(), requireAdminRbac()];
 
   router.post('/api/v1/public/affiliate/click', publicTrackAffiliateClick);

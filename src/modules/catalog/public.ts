@@ -1,6 +1,13 @@
 import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { buildPagination, notFound, ok, okPage, pageParams, q, qInt, type Ctx, type Router } from '../../core/http';
 import { cmpMoney, formatMoney, moneyStr, parseMoney, percentOf, subMoney } from '../../core/money';
+import {
+  listHiddenProductIds,
+  loadDisplayPricingBatch,
+  resolveDisplayPrices,
+  type DisplayPriceResult,
+} from '../reseller/pricing';
+import { isResellerTenant, tenantFromCtx } from '../reseller/tenant';
 
 export const STOCK_UNLIMITED = -1;
 const LOW_STOCK_THRESHOLD = 5;
@@ -439,9 +446,11 @@ export async function resolveMemberPrice(
 export interface DecorateOptions {
   memberLevelId?: number;
   includeRelatedPosts?: boolean;
+  resellerDisplay?: boolean;
 }
 
 export async function decorateProduct(db: Db, product: ProductRow, opts: DecorateOptions = {}) {
+  const resellerDisplay = Boolean(opts.resellerDisplay);
   const mode = normalizeStockDisplayMode(product.stock_display_mode);
   const activeSkus = product.skus.filter((s) => s.is_active);
   const fulfillmentType = product.fulfillment_type || 'manual';
@@ -485,7 +494,7 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
   const productQuantity = stockStatus === 'unlimited' ? STOCK_UNLIMITED : fulfillmentType === 'auto' ? autoAvailable : manualAvailable;
   const productDisplay = stockDisplay(mode, stockStatus, productQuantity);
 
-  const promotions = await loadActivePromotions(db, product.id);
+  const promotions = resellerDisplay ? [] : await loadActivePromotions(db, product.id);
   const promotionRules = promotions.map((p) => ({
     id: p.id,
     name: p.name.trim(),
@@ -494,10 +503,12 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
     min_amount: moneyStr(p.min_amount),
   }));
 
-  const memberPricesRows = await db.all<Record<string, unknown>>(
-    'SELECT * FROM member_level_prices WHERE product_id = ? AND deleted_at IS NULL',
-    [product.id],
-  );
+  const memberPricesRows = resellerDisplay
+    ? []
+    : await db.all<Record<string, unknown>>(
+        'SELECT * FROM member_level_prices WHERE product_id = ? AND deleted_at IS NULL',
+        [product.id],
+      );
   const memberPrices = memberPricesRows.map((row) => ({
     member_level_id: rowInt(row.member_level_id),
     sku_id: rowInt(row.sku_id),
@@ -513,12 +524,12 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
   const skuViews: Record<string, unknown>[] = [];
   for (const sku of product.skus) {
     let memberPriceAmount: string | null = null;
-    if (opts.memberLevelId && sku.is_active) {
+    if (!resellerDisplay && opts.memberLevelId && sku.is_active) {
       const mp = await resolveMemberPrice(db, opts.memberLevelId, product.id, sku.id, sku.price_amount);
       if (cmpMoney(mp, sku.price_amount) < 0) memberPriceAmount = mp;
     }
     let promotionPriceAmount: string | null = null;
-    if (sku.is_active) {
+    if (!resellerDisplay && sku.is_active) {
       const applied = applyPromotion(sku.price_amount, 1, promotions);
       if (applied.promotion && cmpMoney(applied.price, sku.price_amount) < 0) {
         promotionPriceAmount = applied.price;
@@ -563,7 +574,7 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
     description: product.description,
     content: product.content,
     price_amount: displayPrice,
-    ...(product.wholesale_prices.length
+    ...(!resellerDisplay && product.wholesale_prices.length
       ? {
           wholesale_prices: product.wholesale_prices
             .filter((t: any) => Number(t?.min_quantity) > 0 && parseMoney(t?.unit_price) > 0n)
@@ -742,10 +753,27 @@ export async function loadProductsWithRelations(
   return products;
 }
 
+export function applyResellerDisplayToProduct(product: ProductRow, display: DisplayPriceResult): ProductRow {
+  const skus: SkuRow[] = [];
+  for (const sku of product.skus) {
+    if (!sku.is_active || display.hiddenSkuIds.has(sku.id)) continue;
+    const price = display.skuPrices.get(sku.id);
+    skus.push(price !== undefined ? { ...sku, price_amount: formatMoney(price) } : { ...sku });
+  }
+  return {
+    ...product,
+    price_amount: formatMoney(display.displayPrice),
+    wholesale_prices: [],
+    skus,
+  };
+}
+
 export async function listPublicProducts(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 100);
   const categoryIdRaw = q(c, 'category_id');
   const search = q(c, 'search').trim();
+  const tenant = tenantFromCtx(c);
+  const resellerTenant = isResellerTenant(tenant);
 
   const where: string[] = [
     'products.deleted_at IS NULL',
@@ -777,6 +805,13 @@ export async function listPublicProducts(c: Ctx): Promise<Response> {
     }
   }
 
+  if (resellerTenant) {
+    const hiddenIds = await listHiddenProductIds(c.db, tenant.resellerId!);
+    if (hiddenIds.length) {
+      where.push(`products.id NOT IN (${hiddenIds.map(() => '?').join(',')})`);
+      params.push(...hiddenIds);
+    }
+  }
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM products WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -797,12 +832,24 @@ export async function listPublicProducts(c: Ctx): Promise<Response> {
   }
 
   const decorated: Record<string, unknown>[] = [];
-  for (const p of products) decorated.push(await decorateProduct(c.db, p, { memberLevelId }));
+  if (resellerTenant) {
+    const batch = await loadDisplayPricingBatch(c.db, tenant, products);
+    for (const p of products) {
+      const display = resolveDisplayPrices(tenant, p, batch);
+      if (!display || !display.visible) continue;
+      const copy = applyResellerDisplayToProduct(p, display);
+      decorated.push(await decorateProduct(c.db, copy, { resellerDisplay: true }));
+    }
+  } else {
+    for (const p of products) decorated.push(await decorateProduct(c.db, p, { memberLevelId }));
+  }
   return okPage(c, decorated, buildPagination(page, pageSize, total));
 }
 
 export async function getPublicProduct(c: Ctx): Promise<Response> {
   const slug = c.params.slug;
+  const tenant = tenantFromCtx(c);
+  const resellerTenant = isResellerTenant(tenant);
   const rows = await loadProductsWithRelations(
     c.db,
     'products.deleted_at IS NULL AND products.is_active = ? AND products.slug = ? AND EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)',
@@ -813,13 +860,26 @@ export async function getPublicProduct(c: Ctx): Promise<Response> {
   );
   if (!rows.length) throw notFound('error.product_not_found');
   const product = rows[0];
+  if (resellerTenant) {
+    const hiddenIds = await listHiddenProductIds(c.db, tenant.resellerId!);
+    if (hiddenIds.includes(product.id)) throw notFound('error.product_not_found');
+  }
   await applyAutoStockCounts(c.db, [product]);
   let memberLevelId = 0;
   if (c.user) {
     const u = await c.db.get<Record<string, unknown>>('SELECT member_level_id FROM users WHERE id = ?', [c.user.userId]);
     memberLevelId = rowInt(u?.member_level_id);
   }
-  const decorated = await decorateProduct(c.db, product, { memberLevelId });
+  let decorated: Record<string, unknown>;
+  if (resellerTenant) {
+    const batch = await loadDisplayPricingBatch(c.db, tenant, [product]);
+    const display = resolveDisplayPrices(tenant, product, batch);
+    if (!display || !display.visible) throw notFound('error.product_not_found');
+    const copy = applyResellerDisplayToProduct(product, display);
+    decorated = await decorateProduct(c.db, copy, { resellerDisplay: true });
+  } else {
+    decorated = await decorateProduct(c.db, product, { memberLevelId });
+  }
   const posts = await c.db.all<Record<string, unknown>>(
     `SELECT p.* FROM posts p JOIN post_products pp ON pp.post_id = p.id
      WHERE pp.product_id = ? AND p.deleted_at IS NULL AND p.is_published = ? ORDER BY p.published_at DESC LIMIT 6`,

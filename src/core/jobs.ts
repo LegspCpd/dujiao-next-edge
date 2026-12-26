@@ -4,18 +4,20 @@ import type { Ctx } from './http';
 import { attachOrderRelations, cancelOrderWithChildren, mapOrderRow, ORDER_STATUS, type OrderEntity } from '../modules/order/service';
 import { syncAcceptedProcurementOrders } from '../modules/procurement/service';
 import { processPendingBroadcasts } from '../modules/telegram/service';
+import { confirmDueLedgerEntries } from '../modules/reseller/accounting';
 
 export interface ScheduledResult {
   expiredOrders: number;
   expiredPayments: number;
+  confirmedLedgerEntries: number;
 }
 
 export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<ScheduledResult> {
   const now = new Date().toISOString();
-  const result: ScheduledResult = { expiredOrders: 0, expiredPayments: 0 };
+  const result: ScheduledResult = { expiredOrders: 0, expiredPayments: 0, confirmedLedgerEntries: 0 };
 
   const expiredPayments = await db.run(
-    `UPDATE payments SET status = 'expired', updated_at = ? WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at < ? AND deleted_at IS NULL`,
+    `UPDATE payments SET status = 'expired', updated_at = ? WHERE status = 'pending' AND expired_at IS NOT NULL AND expired_at < ? AND deleted_at IS NULL`,
     [now, now],
   );
   result.expiredPayments = expiredPayments.changes;
@@ -33,6 +35,11 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
     } catch (err) {
       console.error('[jobs] cancel expired order failed', rowInt(row.id), err);
     }
+  }
+  try {
+    result.confirmedLedgerEntries = await confirmDueLedgerEntries(db, new Date(now));
+  } catch (err) {
+    console.error('[jobs] reseller confirm ledger failed', err);
   }
   if (c) {
     try {

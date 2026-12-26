@@ -15,6 +15,7 @@ export interface GatewayCreateInput {
   channelType: string;
   notifyUrl: string;
   returnUrl: string;
+  returnUrlOverride?: string;
   siteUrl: string;
 }
 
@@ -186,7 +187,7 @@ async function createEpayV1(config: Record<string, any>, input: GatewayCreateInp
   requireConfig(config, ['gateway_url', 'merchant_id', 'merchant_key']);
   const gatewayUrl = trimSlash(str(config.gateway_url));
   const notifyUrl = str(config.notify_url) || input.notifyUrl;
-  const returnUrl = str(config.return_url) || input.returnUrl;
+  const returnUrl = input.returnUrlOverride || str(config.return_url) || input.returnUrl;
   const payType = mapEpayPayType(input.channelType);
   if (!payType) throw new ApiError(400, 'error.payment_provider_not_supported');
   const params: Record<string, string> = {
@@ -225,7 +226,7 @@ async function createBepusdt(config: Record<string, any>, input: GatewayCreateIn
     name: input.subject || input.orderNo,
     trade_type: tradeType,
     notify_url: str(config.notify_url) || input.notifyUrl,
-    redirect_url: str(config.return_url) || input.returnUrl,
+    redirect_url: input.returnUrlOverride || str(config.return_url) || input.returnUrl,
   };
   if (str(config.address)) params.address = str(config.address);
   const sign = await md5Hex(sortedQuery(Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)]))) + str(config.auth_token));
@@ -255,7 +256,7 @@ async function createEpusdt(config: Record<string, any>, input: GatewayCreateInp
     currency: str(config.currency) || input.currency,
     name: input.subject || input.orderNo,
     notify_url: str(config.notify_url) || input.notifyUrl,
-    return_url: str(config.return_url) || input.returnUrl,
+    return_url: input.returnUrlOverride || str(config.return_url) || input.returnUrl,
   };
   if (str(config.token)) params.token = str(config.token);
   if (str(config.network)) params.network = str(config.network);
@@ -283,7 +284,7 @@ async function createOkpay(config: Record<string, any>, input: GatewayCreateInpu
   const payload: Record<string, string> = {
     unique_id: input.gatewayOrderNo,
     amount: input.amount,
-    return_url: str(config.return_url) || input.returnUrl,
+    return_url: input.returnUrlOverride || str(config.return_url) || input.returnUrl,
     callback_url: str(config.callback_url) || input.notifyUrl,
     coin,
   };
@@ -314,7 +315,7 @@ async function createTokenpay(config: Record<string, any>, input: GatewayCreateI
     Currency: str(config.currency) || input.currency,
   };
   const notifyUrl = str(config.notify_url) || input.notifyUrl;
-  const redirectUrl = str(config.redirect_url) || input.returnUrl;
+  const redirectUrl = input.returnUrlOverride || str(config.redirect_url) || input.returnUrl;
   if (notifyUrl) payload.NotifyUrl = notifyUrl;
   if (redirectUrl) payload.RedirectUrl = redirectUrl;
   const signSource = sortedQuery({
@@ -350,8 +351,8 @@ async function createDujiaopay(config: Record<string, any>, input: GatewayCreate
     fiat_currency: str(config.fiat_currency) || input.currency,
     chain: str(config.chain) || undefined,
     token_id: str(config.token_id) || undefined,
-    success_url: str(config.success_url) || input.returnUrl,
-    cancel_url: str(config.cancel_url) || input.returnUrl,
+    success_url: input.returnUrlOverride || str(config.success_url) || input.returnUrl,
+    cancel_url: input.returnUrlOverride || str(config.cancel_url) || input.returnUrl,
     metadata: { order_no: input.orderNo },
   });
   const timestamp = String(Math.floor(Date.now() / 1000));
@@ -386,8 +387,8 @@ async function hmacSha256Raw(secret: string, message: string): Promise<Uint8Arra
 async function createStripe(config: Record<string, any>, input: GatewayCreateInput): Promise<GatewayCreateResult> {
   requireConfig(config, ['secret_key']);
   const apiBase = trimSlash(str(config.api_base_url) || 'https://api.stripe.com');
-  const successUrl = str(config.success_url) || input.returnUrl;
-  const cancelUrl = str(config.cancel_url) || input.returnUrl;
+  const successUrl = input.returnUrlOverride || str(config.success_url) || input.returnUrl;
+  const cancelUrl = input.returnUrlOverride || str(config.cancel_url) || input.returnUrl;
   const form: Record<string, string> = {
     mode: 'payment',
     success_url: successUrl,
@@ -436,8 +437,8 @@ async function createPaypal(config: Record<string, any>, input: GatewayCreateInp
   const tokenJson: any = await tokenRes.json();
   const accessToken = str(tokenJson?.access_token);
   if (!accessToken) throw new ApiError(400, 'error.payment_gateway_response_invalid');
-  const returnUrl = str(config.return_url) || input.returnUrl;
-  const cancelUrl = str(config.cancel_url) || input.returnUrl;
+  const returnUrl = input.returnUrlOverride || str(config.return_url) || input.returnUrl;
+  const cancelUrl = input.returnUrlOverride || str(config.cancel_url) || input.returnUrl;
   const raw = await postJson(
     `${baseUrl}/v2/checkout/orders`,
     {
@@ -474,7 +475,7 @@ async function createAlipay(config: Record<string, any>, input: GatewayCreateInp
   requireConfig(config, ['app_id', 'private_key']);
   const gatewayUrl = str(config.gateway_url) || 'https://openapi.alipay.com/gateway.do';
   const notifyUrl = str(config.notify_url) || input.notifyUrl;
-  const returnUrl = str(config.return_url) || input.returnUrl;
+  const returnUrl = input.returnUrlOverride || str(config.return_url) || input.returnUrl;
   const bizContent = JSON.stringify({
     out_trade_no: input.gatewayOrderNo,
     total_amount: input.amount,
