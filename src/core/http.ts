@@ -92,6 +92,9 @@ export type Handler = (c: Ctx) => Promise<Response | void> | Response | void;
 export type Middleware = (c: Ctx, next: () => Promise<Response>) => Promise<Response>;
 
 export class ApiError extends Error {
+  retryAfter = 0;
+  headers?: Record<string, string>;
+
   constructor(
     public readonly statusCode: number,
     public readonly message: string,
@@ -160,23 +163,38 @@ export function okPage(c: Ctx, data: unknown, pagination: Pagination): Response 
   return jsonResponse({ status_code: 0, msg: 'success', data: data ?? null, pagination });
 }
 
-export function fail(c: Ctx, statusCode: number, message: string, httpStatus = 200, data?: unknown): Response {
+export function fail(
+  c: Ctx,
+  statusCode: number,
+  message: string,
+  httpStatus = 200,
+  data?: unknown,
+  headers: Record<string, string> = {},
+): Response {
   const payload: Record<string, unknown> = {
     status_code: statusCode,
     msg: message,
     data: data !== undefined ? data : { request_id: c.requestId },
   };
-  return jsonResponse(payload, httpStatus);
+  return jsonResponse(payload, httpStatus, headers);
 }
 
 export function channelOk(c: Ctx, data: unknown): Response {
   return jsonResponse({ status_code: 0, msg: 'success', data: data ?? undefined, request_id: c.requestId });
 }
 
-export function channelFail(c: Ctx, httpStatus: number, statusCode: number, message: string, errorCode = ''): Response {
+export function channelFail(
+  c: Ctx,
+  httpStatus: number,
+  statusCode: number,
+  message: string,
+  errorCode = '',
+  headers: Record<string, string> = {},
+): Response {
   return jsonResponse(
     { status_code: statusCode, msg: message, error_code: errorCode || undefined, request_id: c.requestId },
     httpStatus,
+    headers,
   );
 }
 
@@ -379,8 +397,13 @@ export class Router {
 
 export function errorToResponse(c: Ctx, err: unknown): Response {
   if (err instanceof ApiError) {
-    const msg = err.message.startsWith('error.') || err.message.includes('.') ? t(c.locale, err.message) : err.message;
-    return fail(c, err.statusCode, msg, err.httpStatus, err.data);
+    let msg = err.message.startsWith('error.') || err.message.includes('.') ? t(c.locale, err.message) : err.message;
+    const headers: Record<string, string> = { ...(err.headers || {}) };
+    if (err.retryAfter > 0) {
+      msg = `${msg} (${err.retryAfter}s)`;
+      headers['Retry-After'] = String(err.retryAfter);
+    }
+    return fail(c, err.statusCode, msg, err.httpStatus, err.data, headers);
   }
   const message = err instanceof Error ? err.message : String(err);
   console.error('[unhandled]', c.requestId, c.method, c.url.pathname, message, err instanceof Error ? err.stack : '');

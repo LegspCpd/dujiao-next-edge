@@ -86,6 +86,12 @@ function buildOrderItems(body: ChannelOrderBody): Array<{ productId: number; sku
 }
 
 const ORDER_CREATE_ERROR_RULES: Record<string, [number, number, string, string]> = {
+  'error.risk_ip_blacklisted': [403, 403, 'risk_blocked', 'error.risk_ip_blacklisted'],
+  'error.risk_client_ip_unavailable': [403, 403, 'risk_blocked', 'error.risk_client_ip_unavailable'],
+  'error.risk_too_many_pending_orders': [429, 429, 'risk_blocked', 'error.risk_too_many_pending_orders'],
+  'error.risk_product_quantity_limit': [400, 400, 'quantity_limit_exceeded', 'error.risk_product_quantity_limit'],
+  'error.risk_pending_product_quantity_limit': [429, 429, 'risk_blocked', 'error.risk_pending_product_quantity_limit'],
+  'error.risk_order_rate_limited': [429, 429, 'risk_blocked', 'error.risk_order_rate_limited'],
   'error.order_item_invalid': [400, 400, 'validation_error', 'error.order_item_invalid'],
   'error.order_amount_invalid': [400, 400, 'validation_error', 'error.order_amount_invalid'],
   'error.product_purchase_not_allowed': [400, 400, 'product_unavailable', 'error.product_purchase_not_allowed'],
@@ -121,7 +127,10 @@ const ORDER_CREATE_ERROR_RULES: Record<string, [number, number, string, string]>
 function respondOrderCreateError(c: Ctx, err: unknown, fallbackErrorCode: string): Response {
   if (err instanceof ApiError) {
     const rule = ORDER_CREATE_ERROR_RULES[err.message];
-    if (rule) return channelFail(c, rule[0], rule[1], t(c.locale, rule[3]), rule[2]);
+    if (rule) {
+      const headers: Record<string, string> = err.retryAfter > 0 ? { 'Retry-After': String(err.retryAfter) } : {};
+      return channelFail(c, rule[0], rule[1], t(c.locale, rule[3]), rule[2], headers);
+    }
   }
   console.error('[channel] order create error', err);
   return channelFail(c, 400, 400, t(c.locale, 'error.order_create_failed'), fallbackErrorCode);
@@ -274,6 +283,8 @@ export async function channelPreviewOrder(c: Ctx): Promise<Response> {
       items,
       couponCode: str(body.coupon_code),
       clientIp: clientIp(c),
+      cache: c.cache,
+      skipIpRiskControl: true,
       manualFormData,
       affiliateCode: str(body.affiliate_code),
       affiliateVisitorKey: str(body.affiliate_visitor_key),
@@ -341,6 +352,8 @@ export async function channelCreateOrder(c: Ctx): Promise<Response> {
       items,
       couponCode: str(body.coupon_code),
       clientIp: clientIp(c),
+      cache: c.cache,
+      skipIpRiskControl: true,
       manualFormData,
       affiliateCode: str(body.affiliate_code),
       affiliateVisitorKey: str(body.affiliate_visitor_key),

@@ -11,6 +11,7 @@ import {
   setSetting,
   type SettingMap,
 } from '../../core/settings';
+import { decodeOrderRiskControlConfig, defaultOrderRiskControlConfig } from '../orderrisk/service';
 
 const LOCALES = ['zh-CN', 'zh-TW', 'en-US'] as const;
 
@@ -289,82 +290,7 @@ export function normalizePaymentConfig(value: SettingMap): SettingMap {
 }
 
 export function normalizeOrderRiskControl(value: SettingMap): SettingMap {
-  const src = isObj(value) ? value : {};
-  const defaults = {
-    enabled: false,
-    common: { ip_blacklist: [] as string[] },
-    guest: {
-      enabled: true,
-      max_pending_orders_per_ip: 2,
-      max_quantity_per_product_per_order: 1,
-      max_pending_quantity_per_ip_product: 2,
-      payment_expire_minutes: 10,
-      rate_limit: { enabled: true, window_seconds: 60, max_requests: 3, block_seconds: 120 },
-    },
-    member: {
-      enabled: true,
-      max_pending_orders_per_user: 5,
-      max_pending_orders_per_ip: 0,
-      max_quantity_per_product_per_order: 0,
-      rate_limit: { enabled: false, window_seconds: 60, max_requests: 10, block_seconds: 120 },
-    },
-  };
-  const limit = (v: unknown, max: number, fallback: number): number => {
-    const n = intOr(v, fallback);
-    if (n < 0 || n > max) return fallback;
-    return n;
-  };
-  const rateLimit = (raw: unknown, fallback: { enabled: boolean; window_seconds: number; max_requests: number; block_seconds: number }) => {
-    const r = isObj(raw) ? raw : {};
-    return {
-      enabled: parseBool(r.enabled, fallback.enabled),
-      window_seconds: clampInt(r.window_seconds, 10, 3600, fallback.window_seconds),
-      max_requests: clampInt(r.max_requests, 1, 100, fallback.max_requests),
-      block_seconds: clampInt(r.block_seconds, 0, 86400, fallback.block_seconds),
-    };
-  };
-  const common = isObj(src.common) ? src.common : {};
-  const guest = isObj(src.guest) ? src.guest : {};
-  const member = isObj(src.member) ? src.member : {};
-  const ipBlacklist: string[] = [];
-  if (Array.isArray(common.ip_blacklist)) {
-    for (const raw of common.ip_blacklist) {
-      const entry = str(raw);
-      if (!entry || !isValidIpOrCidr(entry) || ipBlacklist.includes(entry)) continue;
-      ipBlacklist.push(entry);
-    }
-  }
-  return {
-    version: 2,
-    enabled: parseBool(src.enabled, defaults.enabled),
-    common: { ip_blacklist: ipBlacklist },
-    guest: {
-      enabled: parseBool(guest.enabled, defaults.guest.enabled),
-      max_pending_orders_per_ip: limit(guest.max_pending_orders_per_ip, 100, defaults.guest.max_pending_orders_per_ip),
-      max_quantity_per_product_per_order: limit(guest.max_quantity_per_product_per_order, 100000, defaults.guest.max_quantity_per_product_per_order),
-      max_pending_quantity_per_ip_product: limit(guest.max_pending_quantity_per_ip_product, 100000, defaults.guest.max_pending_quantity_per_ip_product),
-      payment_expire_minutes: limit(guest.payment_expire_minutes, 10080, defaults.guest.payment_expire_minutes),
-      rate_limit: rateLimit(guest.rate_limit, defaults.guest.rate_limit),
-    },
-    member: {
-      enabled: parseBool(member.enabled, defaults.member.enabled),
-      max_pending_orders_per_user: limit(member.max_pending_orders_per_user, 100, defaults.member.max_pending_orders_per_user),
-      max_pending_orders_per_ip: limit(member.max_pending_orders_per_ip, 100, defaults.member.max_pending_orders_per_ip),
-      max_quantity_per_product_per_order: limit(member.max_quantity_per_product_per_order, 100000, defaults.member.max_quantity_per_product_per_order),
-      rate_limit: rateLimit(member.rate_limit, defaults.member.rate_limit),
-    },
-  };
-}
-
-function isValidIpOrCidr(value: string): boolean {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
-    return value.split('.').every((p) => Number(p) >= 0 && Number(p) <= 255);
-  }
-  if (/^\d{1,3}(\.\d{1,3}){3}\/\d{1,2}$/.test(value)) {
-    const [ip, mask] = value.split('/');
-    return Number(mask) <= 32 && ip.split('.').every((p) => Number(p) >= 0 && Number(p) <= 255);
-  }
-  return /^[0-9a-fA-F:]+(\/\d{1,3})?$/.test(value) && value.includes(':');
+  return decodeOrderRiskControlConfig(value, defaultOrderRiskControlConfig()) as unknown as SettingMap;
 }
 
 // ---------- Generic settings ----------

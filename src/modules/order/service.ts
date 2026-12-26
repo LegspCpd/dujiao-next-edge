@@ -1,3 +1,4 @@
+import type { Cache } from '../../core/cache';
 import { hmacSha256Hex } from '../../core/crypto';
 import {
   jsonParam,
@@ -16,6 +17,13 @@ import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import { getOrderConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderCanceled, resolveOrderAffiliateSnapshot } from '../affiliate/service';
+import {
+  checkOrderAllowed,
+  checkPendingOrderAllowed,
+  defaultOrderRiskControlConfig,
+  normalizeRiskIp,
+  type RiskCheckResult,
+} from '../orderrisk/service';
 import {
   applyPromotion,
   decodePaymentChannelIds,
@@ -331,6 +339,9 @@ export interface BuildOrderParams {
   affiliateCode?: string;
   affiliateVisitorKey?: string;
   tenant?: TenantContext;
+  cache?: Cache;
+  skipRiskControl?: boolean;
+  skipIpRiskControl?: boolean;
 }
 
 interface OrderItemDraft {
@@ -662,9 +673,40 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
   return result;
 }
 
+// ---------- Risk control ----------
+
+async function resolveOrderRisk(db: Db, input: BuildOrderParams, consumeRateLimit: boolean): Promise<RiskCheckResult> {
+  const clientIp = (input.clientIp || '').trim();
+  if (input.skipRiskControl) {
+    return { riskIp: normalizeRiskIp(clientIp), paymentExpireMinutes: 0, config: defaultOrderRiskControlConfig() };
+  }
+  return checkOrderAllowed(db, {
+    userId: input.isGuest ? 0 : input.userId,
+    clientIp,
+    isGuest: input.isGuest,
+    skipIpCheck: Boolean(input.skipIpRiskControl),
+    consumeRateLimit,
+    items: input.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+    cache: input.cache,
+  });
+}
+
+function buildRiskInput(input: BuildOrderParams, risk: RiskCheckResult) {
+  return {
+    userId: input.isGuest ? 0 : input.userId,
+    clientIp: (input.clientIp || '').trim(),
+    riskIp: risk.riskIp,
+    isGuest: input.isGuest,
+    skipIpCheck: Boolean(input.skipIpRiskControl),
+    consumeRateLimit: false,
+    items: input.items.map((item) => ({ productId: item.productId, quantity: item.quantity })),
+  };
+}
+
 // ---------- Preview ----------
 
 export async function previewOrder(db: Db, input: BuildOrderParams): Promise<Record<string, unknown>> {
+  await resolveOrderRisk(db, input, false);
   const result = await buildOrderResult(db, { ...input, skipManualFormCheck: true });
   return {
     currency: result.currency,
@@ -727,6 +769,7 @@ export async function createOrder(
     input.guestPassword = validateGuestPassword(input.guestPassword);
   }
 
+  const risk = await resolveOrderRisk(db, input, true);
   const result = await buildOrderResult(db, input);
   const resellerPricing = result.resellerPricing ?? null;
 
@@ -738,7 +781,7 @@ export async function createOrder(
   }
 
   const orderCfg = await getOrderConfig(db);
-  const expireMinutes = orderCfg.payment_expire_minutes > 0 ? orderCfg.payment_expire_minutes : 15;
+  const expireMinutes = risk.paymentExpireMinutes > 0 ? risk.paymentExpireMinutes : orderCfg.payment_expire_minutes > 0 ? orderCfg.payment_expire_minutes : 15;
   const now = new Date();
   const nowIso = now.toISOString();
   const expiresAt = new Date(now.getTime() + expireMinutes * 60000).toISOString();
@@ -795,13 +838,16 @@ export async function createOrder(
     : await resolveOrderAffiliateSnapshot(db, userId, input.affiliateCode, input.affiliateVisitorKey);
 
   await db.tx(async (tx: Tx) => {
+    if (!input.skipRiskControl) {
+      await checkPendingOrderAllowed(tx, buildRiskInput(input, risk), risk);
+    }
     await tx.run(
       `INSERT INTO orders (id, order_no, parent_id, user_id, guest_email, guest_password, guest_locale, status, currency,
         original_amount, discount_amount, member_discount_amount, promotion_discount_amount, wholesale_discount_amount,
         total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
         affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
         expires_at, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         parentId,
         orderNo,
@@ -829,6 +875,7 @@ export async function createOrder(
         resellerPricing ? resellerPricing.domain : '',
         resellerPricing ? formatMoney(resellerPricing.effectiveProfit) : '0.00',
         (input.clientIp || '').trim(),
+        risk.riskIp,
         expiresAt,
         nowIso,
         nowIso,
@@ -845,7 +892,7 @@ export async function createOrder(
           total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
           affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
           expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, '', ?, ?, ?, ?, '', ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           childId,
           buildChildOrderNo(orderNo, i + 1),
@@ -871,6 +918,7 @@ export async function createOrder(
           resellerPricing ? resellerPricing.domain : '',
           resellerPricing && resellerPricing.profitEligible ? formatMoney(resellerPricing.items[i]?.profitAmount ?? 0n) : '0.00',
           (input.clientIp || '').trim(),
+          risk.riskIp,
           expiresAt,
           nowIso,
           nowIso,

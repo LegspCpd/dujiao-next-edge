@@ -190,6 +190,7 @@ export async function upstreamCreateOrder(c: Ctx): Promise<Response> {
       isGuest: false,
       items: [{ productId, skuId, quantity }],
       clientIp: clientIp(c),
+      skipRiskControl: true,
       manualFormData,
     });
   } catch (err) {
