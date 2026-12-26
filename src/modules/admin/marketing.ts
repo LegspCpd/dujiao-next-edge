@@ -176,8 +176,8 @@ export async function adminListCoupons(c: Ctx): Promise<Response> {
     params.push(`%${scopeRefId}%`);
   }
   const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = 1');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = 0');
+  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
+  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM coupons WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -354,8 +354,8 @@ export async function adminListPromotions(c: Ctx): Promise<Response> {
     params.push(scopeRefId);
   }
   const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = 1');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = 0');
+  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
+  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM promotions WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -440,8 +440,8 @@ export async function adminListMemberLevels(c: Ctx): Promise<Response> {
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
   const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = 1');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = 0');
+  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
+  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM member_levels WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -476,7 +476,7 @@ function parseMemberLevelBody(body: any): Record<string, unknown> {
 async function ensureSortOrderAvailable(db: Db, sortOrder: number, excludeId: number, isActive: boolean): Promise<void> {
   if (!isActive) return;
   const row = await db.get(
-    'SELECT id FROM member_levels WHERE sort_order = ? AND is_active = 1 AND deleted_at IS NULL AND id <> ?',
+    'SELECT id FROM member_levels WHERE sort_order = ? AND is_active = TRUE AND deleted_at IS NULL AND id <> ?',
     [sortOrder, excludeId],
   );
   if (row) throw new ApiError(400, 'error.member_level_sort_order_used');
@@ -492,7 +492,7 @@ export async function adminCreateMemberLevel(c: Ctx): Promise<Response> {
   const now = new Date().toISOString();
   const id = await c.db.nextId('member_levels');
   if (input.is_default) {
-    await c.db.run('UPDATE member_levels SET is_default = 0 WHERE deleted_at IS NULL');
+    await c.db.run('UPDATE member_levels SET is_default = FALSE WHERE deleted_at IS NULL');
   }
   await c.db.run(
     `INSERT INTO member_levels (id, name_json, slug, icon, discount_rate, recharge_threshold, spend_threshold, is_default, sort_order, is_active, created_at, updated_at)
@@ -527,7 +527,7 @@ export async function adminUpdateMemberLevel(c: Ctx): Promise<Response> {
   const isActive = input.is_active === undefined ? rowBool(existing.is_active) : Boolean(input.is_active);
   await ensureSortOrderAvailable(c.db, Number(input.sort_order), id, isActive);
   if (input.is_default) {
-    await c.db.run('UPDATE member_levels SET is_default = 0 WHERE id <> ? AND deleted_at IS NULL', [id]);
+    await c.db.run('UPDATE member_levels SET is_default = FALSE WHERE id <> ? AND deleted_at IS NULL', [id]);
   }
   await c.db.run(
     `UPDATE member_levels SET name_json = ?, slug = ?, icon = ?, discount_rate = ?, recharge_threshold = ?, spend_threshold = ?,
@@ -745,7 +745,7 @@ export async function adminDeleteUserPrice(c: Ctx): Promise<Response> {
 
 export async function adminBackfillMemberLevels(c: Ctx): Promise<Response> {
   const def = await c.db.get<Record<string, unknown>>(
-    'SELECT id FROM member_levels WHERE is_default = 1 AND deleted_at IS NULL ORDER BY id ASC',
+    'SELECT id FROM member_levels WHERE is_default = TRUE AND deleted_at IS NULL ORDER BY id ASC',
   );
   if (!def) throw new ApiError(404, 'error.member_level_not_found');
   const defaultId = rowInt(def.id);
@@ -759,7 +759,7 @@ export async function adminBackfillMemberLevels(c: Ctx): Promise<Response> {
 
 export async function publicListMemberLevels(c: Ctx): Promise<Response> {
   const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM member_levels WHERE is_active = 1 AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
+    'SELECT * FROM member_levels WHERE is_active = TRUE AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
   );
   return ok(
     c,

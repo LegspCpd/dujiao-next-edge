@@ -479,7 +479,7 @@ export async function channelListMemberLevels(c: Ctx): Promise<Response> {
   const locale = q(c, 'locale', 'zh-CN') || 'zh-CN';
   try {
     const rows = await c.db.all<Record<string, unknown>>(
-      'SELECT * FROM member_levels WHERE is_active = 1 AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
+      'SELECT * FROM member_levels WHERE is_active = TRUE AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
     );
     const items = rows.map((row) => ({
       id: rowInt(row.id),

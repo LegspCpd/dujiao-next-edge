@@ -159,7 +159,7 @@ export async function adminUpdatePaymentChannel(c: Ctx): Promise<Response> {
 
 export async function adminDeletePaymentChannel(c: Ctx): Promise<Response> {
   const id = Number(c.params.id ?? 0) || 0;
-  await c.db.run('UPDATE payment_channels SET deleted_at = ?, is_active = 0 WHERE id = ? AND deleted_at IS NULL', [
+  await c.db.run('UPDATE payment_channels SET deleted_at = ?, is_active = FALSE WHERE id = ? AND deleted_at IS NULL', [
     new Date().toISOString(),
     id,
   ]);
@@ -175,7 +175,7 @@ export async function adminSetCheckoutDefault(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const channelId = Number(body.default_payment_channel_id ?? body.channel_id ?? 0) || 0;
   if (channelId > 0) {
-    const ch = await c.db.get('SELECT id FROM payment_channels WHERE id = ? AND deleted_at IS NULL AND is_active = 1', [channelId]);
+    const ch = await c.db.get('SELECT id FROM payment_channels WHERE id = ? AND deleted_at IS NULL AND is_active = TRUE', [channelId]);
     if (!ch) throw new ApiError(400, 'error.payment_channel_not_found');
   }
   const current = (await getSetting(c.db, SETTING_KEYS.checkoutConfig)) ?? {};

@@ -279,7 +279,7 @@ async function loadProductWithSKUs(db: Db | Tx, productId: number, onlyActiveSKU
   const row = await db.get('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL LIMIT 1', [productId]);
   if (!row) return null;
   const skuSql = onlyActiveSKUs
-    ? 'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = 1 ORDER BY sort_order DESC, id ASC'
+    ? 'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = TRUE ORDER BY sort_order DESC, id ASC'
     : 'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC';
   const skuRows = await db.all(skuSql, [productId]);
   return toProduct(row, skuRows.map(toSKU));
@@ -424,7 +424,7 @@ export async function listUserProductSettings(
   input: ProductSettingUserListInput,
 ): Promise<{ rows: Array<Record<string, unknown>>; total: number }> {
   const profile = await requireActiveProfileByUser(c, userId);
-  const where = ['products.deleted_at IS NULL', 'products.is_active = 1', 'EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = 1 AND c.deleted_at IS NULL)'];
+  const where = ['products.deleted_at IS NULL', 'products.is_active = TRUE', 'EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = TRUE AND c.deleted_at IS NULL)'];
   const params: unknown[] = [];
   if (input.categoryId && input.categoryId > 0) {
     where.push('products.category_id = ?');
@@ -473,7 +473,7 @@ export async function listUserProductSettings(
   for (const row of productRows) {
     const productId = rowInt(row.id);
     const skuRows = await c.db.all(
-      'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = 1 ORDER BY sort_order DESC, id ASC',
+      'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = TRUE ORDER BY sort_order DESC, id ASC',
       [productId],
     );
     const product = toProduct(row, skuRows.map(toSKU));

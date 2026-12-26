@@ -12,7 +12,7 @@ export async function ensureDefaultAdmin(db: Db, env: Record<string, unknown>): 
     if (count > 0) {
       const existing = await db.get<Record<string, unknown>>('SELECT id, is_super FROM admins WHERE username = ? AND deleted_at IS NULL', [username]);
       if (existing && !rowInt(existing.is_super)) {
-        await db.run('UPDATE admins SET is_super = 1 WHERE id = ?', [rowInt(existing.id)]);
+        await db.run('UPDATE admins SET is_super = TRUE WHERE id = ?', [rowInt(existing.id)]);
       }
       return;
     }

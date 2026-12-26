@@ -367,7 +367,7 @@ export async function deleteMapping(c: Ctx, id: number): Promise<void> {
         isActive = false;
       }
       await c.db.run(
-        'UPDATE products SET is_mapped = 0, fulfillment_type = ?, is_active = ?, updated_at = ? WHERE id = ?',
+        'UPDATE products SET is_mapped = FALSE, fulfillment_type = ?, is_active = ?, updated_at = ? WHERE id = ?',
         [fulfillmentType, isActive ? 1 : 0, now, mapping.local_product_id],
       );
     }
@@ -448,7 +448,7 @@ async function findOrCreateLocalCategory(
   if (deleted) {
     const now = nowIso();
     await c.db.run(
-      'UPDATE categories SET parent_id = ?, name_json = ?, is_active = 1, deleted_at = NULL WHERE id = ?',
+      'UPDATE categories SET parent_id = ?, name_json = ?, is_active = TRUE, deleted_at = NULL WHERE id = ?',
       [parentId, JSON.stringify(nameJson), rowInt(deleted.id)],
     );
     return { id: rowInt(deleted.id), slug, name: nameJson };
@@ -1100,19 +1100,19 @@ async function markUpstreamUnavailable(c: Ctx, mapping: MappingRow, status: stri
     mapping.local_product_id,
   ]);
   if (product && rowBool(product.is_active)) {
-    await c.db.run('UPDATE products SET is_active = 0, updated_at = ? WHERE id = ?', [now, mapping.local_product_id]);
+    await c.db.run('UPDATE products SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, mapping.local_product_id]);
   }
   const skuMappings = await listSkuMappings(c.db, mapping.id);
   for (const sm of skuMappings) {
     await c.db.run(
-      'UPDATE sku_mappings SET upstream_is_active = 0, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
+      'UPDATE sku_mappings SET upstream_is_active = FALSE, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
       [now, now, sm.id],
     );
     const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
       sm.local_sku_id,
     ]);
     if (localSku && rowBool(localSku.is_active)) {
-      await c.db.run('UPDATE product_skus SET is_active = 0, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
+      await c.db.run('UPDATE product_skus SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
     }
   }
   const isActive = status === UPSTREAM_STATUS.deleted ? 0 : mapping.is_active ? 1 : 0;
@@ -1124,7 +1124,7 @@ async function markUpstreamUnavailable(c: Ctx, mapping: MappingRow, status: stri
 
 async function recalcProductPrice(c: Ctx, productId: number, now: string): Promise<void> {
   const skus = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM product_skus WHERE deleted_at IS NULL AND product_id = ? AND is_active = 1 ORDER BY sort_order ASC, id ASC',
+    'SELECT * FROM product_skus WHERE deleted_at IS NULL AND product_id = ? AND is_active = TRUE ORDER BY sort_order ASC, id ASC',
     [productId],
   );
   if (!skus.length) return;
@@ -1222,14 +1222,14 @@ async function syncProductFromData(
     const upSku = upstreamSkuMap.get(sm.upstream_sku_id);
     if (!upSku) {
       await c.db.run(
-        'UPDATE sku_mappings SET upstream_is_active = 0, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
+        'UPDATE sku_mappings SET upstream_is_active = FALSE, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
         [now, now, sm.id],
       );
       const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
         sm.local_sku_id,
       ]);
       if (localSku && rowBool(localSku.is_active)) {
-        await c.db.run('UPDATE product_skus SET is_active = 0, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
+        await c.db.run('UPDATE product_skus SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
       }
       continue;
     }
@@ -1375,7 +1375,7 @@ async function reapplyMarkupPrices(
   categoryParents: Map<number, number> | null,
 ): Promise<number> {
   const rows = await c.db.all(
-    'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND connection_id = ? AND is_active = 1',
+    'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND connection_id = ? AND is_active = TRUE',
     [conn.id],
   );
   const mappings = rows.map(toMapping);
@@ -1431,7 +1431,7 @@ export async function reapplyMarkup(c: Ctx, connectionId: number): Promise<numbe
   if (conn.category_markups && Object.keys(conn.category_markups).length) {
     const adapter = await getAdapterForConnection(c, conn);
     const rows = await c.db.all(
-      'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND connection_id = ? AND is_active = 1',
+      'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND connection_id = ? AND is_active = TRUE',
       [connectionId],
     );
     const mappings = rows.map(toMapping);

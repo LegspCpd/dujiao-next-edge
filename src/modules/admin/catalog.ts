@@ -243,8 +243,8 @@ export async function adminListProducts(c: Ctx): Promise<Response> {
     params.push(fulfillmentType);
   }
   const isActive = q(c, 'is_active').trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(isActive)) where.push('is_active = 1');
-  else if (['0', 'false', 'no', 'off'].includes(isActive)) where.push('is_active = 0');
+  if (['1', 'true', 'yes', 'on'].includes(isActive)) where.push('is_active = TRUE');
+  else if (['0', 'false', 'no', 'off'].includes(isActive)) where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM products WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -458,13 +458,13 @@ async function syncSkus(db: Db, productId: number, skus: SkuInput[], defaultPric
   for (const row of existingRows) {
     const id = rowInt(row.id);
     if (keptIds.includes(id)) continue;
-    await db.run('UPDATE product_skus SET deleted_at = ?, is_active = 0 WHERE id = ?', [now, id]);
+    await db.run('UPDATE product_skus SET deleted_at = ?, is_active = FALSE WHERE id = ?', [now, id]);
   }
 }
 
 async function recomputeProductPrice(db: Db, productId: number, now: string): Promise<void> {
   const rows = await db.all<Record<string, unknown>>(
-    'SELECT price_amount, cost_price_amount FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = 1',
+    'SELECT price_amount, cost_price_amount FROM product_skus WHERE product_id = ? AND deleted_at IS NULL AND is_active = TRUE',
     [productId],
   );
   if (!rows.length) return;
@@ -653,7 +653,7 @@ export async function adminUpdateWholesalePrices(c: Ctx): Promise<Response> {
 export async function adminDeleteProduct(c: Ctx): Promise<Response> {
   const id = Number(c.params.id ?? 0) || 0;
   const now = new Date().toISOString();
-  await c.db.run('UPDATE products SET deleted_at = ?, is_active = 0 WHERE id = ? AND deleted_at IS NULL', [now, id]);
+  await c.db.run('UPDATE products SET deleted_at = ?, is_active = FALSE WHERE id = ? AND deleted_at IS NULL', [now, id]);
   await c.db.run('UPDATE product_skus SET deleted_at = ? WHERE product_id = ? AND deleted_at IS NULL', [now, id]);
   return ok(c, null);
 }
@@ -727,7 +727,7 @@ export async function adminBatchDeleteProducts(c: Ctx): Promise<Response> {
   const ids = parseIds(body);
   const now = new Date().toISOString();
   for (const id of ids) {
-    await c.db.run('UPDATE products SET deleted_at = ?, is_active = 0 WHERE id = ? AND deleted_at IS NULL', [now, id]);
+    await c.db.run('UPDATE products SET deleted_at = ?, is_active = FALSE WHERE id = ? AND deleted_at IS NULL', [now, id]);
     await c.db.run('UPDATE product_skus SET deleted_at = ? WHERE product_id = ? AND deleted_at IS NULL', [now, id]);
   }
   return ok(c, { deleted: ids.length });
