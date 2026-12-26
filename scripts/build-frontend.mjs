@@ -29,13 +29,13 @@ function runPnpm(args, cwd, extraEnv = {}) {
 function ensureDeps(dir, name) {
   if (existsSync(join(dir, 'node_modules'))) return;
   console.log(`[build-frontend] installing ${name} dependencies...`);
-  runPnpm(['install', '--frozen-lockfile'], dir);
+  runPnpm(['install', '--frozen-lockfile', '--ignore-workspace'], dir);
 }
 
 function buildSpa(dir, name, extraEnv = {}) {
   ensureDeps(dir, name);
   console.log(`[build-frontend] building ${name}...`);
-  runPnpm(['exec', 'vite', 'build'], dir, extraEnv);
+  runPnpm(['--ignore-workspace', 'exec', 'vite', 'build'], dir, extraEnv);
   const out = join(dir, 'dist');
   if (!existsSync(join(out, 'index.html'))) {
     console.error(`[build-frontend] ${name} build did not produce dist/index.html`);

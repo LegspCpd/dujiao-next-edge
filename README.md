@@ -188,6 +188,27 @@ ADMIN_PATH=/dj-mgmt pnpm run build:frontend
 
 同时把运行时的 `ADMIN_PATH` 设为相同值（Cloudflare 在 `wrangler.jsonc` 的 `vars`，EdgeOne 在环境变量；EdgeOne 还需同步修改 `edgeone.json` 的 `/admin` 相关 rewrites）。
 
+## CI / 自动构建（GitHub Actions）
+
+仓库自带 `.github/workflows/ci.yml`：每次 push / PR 在 GitHub 托管 runner 上执行 `pnpm install`、`pnpm run typecheck`、`node scripts/build.mjs`（Cloudflare / EdgeOne / Node 三个目标）与 `node scripts/build-frontend.mjs`（原版 user + admin 前端），并把 `dist/`、`dist-worker/`、`cloud-functions/` 作为构建产物上传，本地无需等待完整构建。
+
+- `.github/workflows/deploy-cloudflare.yml`：在仓库 Secrets 配置 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID` 后，push 到 `main` 或手动触发即可自动执行 D1 迁移并 `wrangler deploy`；未配置密钥时自动跳过。
+- EdgeOne Makers 直接连接 GitHub 仓库，由平台按 `edgeone.json` 的构建命令在线构建部署，无需额外 workflow。
+
+## 功能覆盖
+
+后端按原版 Go 的 431 条路由逐条移植（`src/app.ts` 装配，路由对比脚本可核对），包含：
+
+- 公开配置、商品目录（分类 / 商品 / SKU / 会员价 / 专属价 / 批发价 / 促销 / 卡密自动库存）、购物车、订单（预览 / 下单 / 取消 / 退款 / 游客订单 / 发货下载）
+- 支付渠道与 11 种网关适配器、支付回调、钱包余额与充值、礼品卡
+- 用户认证（邮箱 / 注册验证码 / 找回密码 / 2FA / 会话）、Google 与 Telegram 登录绑定、邮箱换绑、邀请注册
+- 推广返利（点击归因、佣金结算、提现审核）、API 凭证申请审核、广告代理、上传与媒体
+- 上游站点连接与商品映射、采购单（支付后自动下单 / 轮询 / 定时补投）、对账任务与差异处理
+- Telegram 广播与渠道 Bot 配置心跳、分销商（reseller）管理与分销财务
+- 渠道 API（`/api/v1/channel/*`：Telegram 身份、目录、订单、支付、钱包、礼品卡、推广、会员等级）
+- 上游开放 API（`/api/v1/upstream/*`：ping / 分类 / 商品 / 下单 / 查询 / 取消）与回调接收（`/api/v1/upstream/callback`）
+- 管理后台全部接口（RBAC 策略与 `internal/authz/bootstrap.go` 对齐）
+
 ## 与原版的关系
 
 - 前端：`frontend/user`、`frontend/admin` 直接复制自 dujiao-next，未修改源码。
@@ -200,3 +221,5 @@ ADMIN_PATH=/dj-mgmt pnpm run build:frontend
 - 系统自更新 / 进程重启在 Serverless 上不可用，相关接口返回 `update_not_supported` / `restart_not_supported`。
 - EdgeOne 定时任务最小间隔为一天，Cloudflare Cron 默认每 5 分钟。
 - 支付网关适配器按原版协议实现，但上线前请用沙箱/小额真实订单逐一验证签名与回调。
+- 无 Redis 环境下，上游下单幂等由 `downstream_order_refs (api_credential_id, downstream_order_no)` 唯一索引保证（替代原版 Redis 锁）。
+- 分销商（reseller）租户域名解析与分销订单利润入账尚未接入下单/支付主流程，分销站白标模式需后续补齐。
