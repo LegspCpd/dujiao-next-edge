@@ -136,3 +136,48 @@ export function serverConfig(env: AppEnv): ServerConfig {
     siteUrl: String(env.SITE_URL || ''),
   };
 }
+
+// ---------- Reseller configuration (env vars with config.yml defaults) ----------
+
+export interface ResellerConfig {
+  enabled: boolean;
+  mainHosts: string[];
+  trustedForwardedHost: boolean;
+  subdomainBase: string;
+  selfApplyEnabled: boolean;
+  settlementConfirmDays: number;
+}
+
+function envBool(env: AppEnv, key: string, fallback: boolean): boolean {
+  const raw = env[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'boolean') return raw;
+  const s = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  return fallback;
+}
+
+export function resellerConfig(env: AppEnv): ResellerConfig {
+  const rawHosts = env.RESELLER_MAIN_HOSTS;
+  let mainHosts = ['localhost', '127.0.0.1', '::1'];
+  if (Array.isArray(rawHosts)) {
+    mainHosts = rawHosts.map((x) => String(x));
+  } else if (typeof rawHosts === 'string' && rawHosts.trim()) {
+    mainHosts = rawHosts
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+  }
+  let confirmDays = envInt(env, 'RESELLER_SETTLEMENT_CONFIRM_DAYS', 7);
+  if (confirmDays < 0) confirmDays = 0;
+  if (confirmDays > 3650) confirmDays = 3650;
+  return {
+    enabled: envBool(env, 'RESELLER_ENABLED', false),
+    mainHosts,
+    trustedForwardedHost: envBool(env, 'RESELLER_TRUSTED_FORWARDED_HOST', false),
+    subdomainBase: String(env.RESELLER_SUBDOMAIN_BASE || ''),
+    selfApplyEnabled: envBool(env, 'RESELLER_SELF_APPLY_ENABLED', true),
+    settlementConfirmDays: confirmDays,
+  };
+}

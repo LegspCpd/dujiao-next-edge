@@ -34,26 +34,21 @@ function extensionOf(filename: string): string {
   return filename.slice(idx + 1).toLowerCase();
 }
 
-export async function uploadFile(c: Ctx): Promise<Response> {
-  const contentType = c.request.headers.get('Content-Type') || '';
-  if (!contentType.toLowerCase().includes('multipart/form-data')) {
-    throw badRequest('error.file_missing');
-  }
-  let form: FormData;
-  try {
-    form = await c.request.formData();
-  } catch {
-    throw badRequest('error.file_missing');
-  }
-  const file = form.get('file');
-  if (!file || typeof file === 'string') throw badRequest('error.file_missing');
-  const scene = sanitizeScene(String(form.get('scene') ?? 'common'));
-  const originalName = (file as File).name || 'file';
+export interface StoredUpload {
+  url: string;
+  filename: string;
+  size: number;
+  mediaId: number;
+}
+
+export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): Promise<StoredUpload> {
+  const scene = sanitizeScene(sceneRaw);
+  const originalName = file.name || 'file';
   const ext = extensionOf(originalName);
   if (!ext || !ALLOWED_EXTENSIONS[ext]) {
     throw new ApiError(400, 'error.file_type_not_allowed');
   }
-  const bytes = new Uint8Array(await (file as File).arrayBuffer());
+  const bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes.length <= 0) throw badRequest('error.file_missing');
   if (bytes.length > MAX_UPLOAD_BYTES) {
     throw new ApiError(400, 'error.file_too_large');
@@ -78,7 +73,24 @@ export async function uploadFile(c: Ctx): Promise<Response> {
     console.error('[upload] record media failed', err);
     mediaId = 0;
   }
-  return ok(c, { url, filename: originalName, size: bytes.length, media_id: mediaId });
+  return { url, filename: originalName, size: bytes.length, mediaId };
+}
+
+export async function uploadFile(c: Ctx): Promise<Response> {
+  const contentType = c.request.headers.get('Content-Type') || '';
+  if (!contentType.toLowerCase().includes('multipart/form-data')) {
+    throw badRequest('error.file_missing');
+  }
+  let form: FormData;
+  try {
+    form = await c.request.formData();
+  } catch {
+    throw badRequest('error.file_missing');
+  }
+  const file = form.get('file');
+  if (!file || typeof file === 'string') throw badRequest('error.file_missing');
+  const stored = await storeUploadedFile(c, file as File, String(form.get('scene') ?? 'common'));
+  return ok(c, { url: stored.url, filename: stored.filename, size: stored.size, media_id: stored.mediaId });
 }
 
 export async function serveUpload(c: Ctx): Promise<Response> {
