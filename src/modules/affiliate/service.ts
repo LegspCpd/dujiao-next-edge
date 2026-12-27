@@ -1,6 +1,6 @@
 import { randomBytes } from '../../core/crypto';
 import { isTxGuardError, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Queryable } from '../../core/db';
-import { ApiError, badRequest, forbidden, notFound } from '../../core/http';
+import { ApiError, badRequest, notFound } from '../../core/http';
 import { cmpMoney, formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getAffiliateConfig, parseBool, parseStringArray } from '../../core/settings';
 
@@ -122,7 +122,7 @@ export async function getProfileByCode(db: Db, code: string): Promise<AffiliateP
 export async function openAffiliate(db: Db, userId: number): Promise<AffiliateProfileRow> {
   if (!userId) throw new ApiError(401, 'error.user_disabled');
   const setting = await getAffiliateSetting(db);
-  if (!setting.enabled) throw forbidden('error.forbidden');
+  if (!setting.enabled) throw new ApiError(400, 'error.forbidden');
   const user = await db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [userId]);
   if (!user) throw notFound('error.user_not_found');
   if (rowString(user.status).toLowerCase() === 'disabled') throw new ApiError(401, 'error.user_disabled');
@@ -332,7 +332,7 @@ export async function getUserDashboard(db: Db, userId: number): Promise<Record<s
 export async function getProductRates(db: Db, userId: number, productId: number): Promise<Record<string, unknown>> {
   if (!userId || !productId) throw badRequest('error.bad_request');
   const setting = await getAffiliateSetting(db);
-  if (!setting.enabled) throw forbidden('error.forbidden');
+  if (!setting.enabled) throw new ApiError(400, 'error.forbidden');
   const profile = await getProfileByUserId(db, userId);
   if (!profile || profile.status !== AFFILIATE_PROFILE_STATUS.active) throw badRequest('error.bad_request');
   const product = await db.get<Record<string, unknown>>('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL', [productId]);
@@ -683,7 +683,7 @@ export async function applyWithdraw(
 ): Promise<WithdrawRow> {
   if (!userId) throw new AffiliateWithdrawError('not_opened');
   const setting = await getAffiliateSetting(db);
-  if (!setting.enabled) throw forbidden('error.forbidden');
+  if (!setting.enabled) throw new ApiError(400, 'error.forbidden');
   const amount = parseMoney(input.amount);
   if (amount <= 0n) throw new AffiliateWithdrawError('withdraw_amount_invalid');
   const minAmount = parseMoney(setting.min_withdraw_amount);

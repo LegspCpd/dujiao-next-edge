@@ -145,7 +145,8 @@ export async function sendVerifyCode(c: Ctx, email: string, purpose: string, loc
   const vc = smtp.verify_code ?? {};
   const expireMinutes = Number(vc.expire_minutes ?? 10) || 10;
   const intervalSeconds = Number(vc.send_interval_seconds ?? 60) || 60;
-  const length = Math.min(Math.max(Number(vc.length ?? 6) || 6, 4), 10);
+  const rawLength = Number(vc.length ?? 6) || 6;
+  const length = rawLength >= 4 && rawLength <= 10 ? rawLength : 6;
 
   const latest = await c.db.get<Record<string, unknown>>(
     `SELECT * FROM email_verify_codes WHERE email = ? AND purpose = ? AND deleted_at IS NULL ORDER BY sent_at DESC, id DESC LIMIT 1`,
