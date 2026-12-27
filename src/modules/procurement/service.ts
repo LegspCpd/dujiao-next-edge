@@ -8,6 +8,9 @@ export { syncParentStatus };
 import { connectionPresenter, getAdapterForConnection, getConnectionByID, type SiteConnection } from '../siteconnection/service';
 import { isUpstreamCancelNotAllowed, type UpstreamFulfillment, type UpstreamOrderDetail } from '../upstream/adapter';
 import { enqueueNotificationEvent } from '../notification/service';
+import { sendOrderStatusEmailForOrder } from '../order/email';
+import { notifyBotOrderFulfilled } from '../botnotify/service';
+import { enqueueDownstreamCallback } from '../downstreamcallback/service';
 
 export const PROCUREMENT_STATUS = {
   pending: 'pending',
@@ -503,7 +506,19 @@ export async function handleUpstreamCallback(
       procOrder.local_order_id,
     ]);
     const parentId = localOrder ? rowIntOrNull(localOrder.parent_id) : null;
-    if (parentId) await syncParentStatus(c, parentId, now);
+    if (parentId) {
+      const parentStatus = await syncParentStatus(c, parentId, now);
+      const status = parentStatus || ORDER_STATUS.delivered;
+      if (status !== ORDER_STATUS.canceled) await sendOrderStatusEmailForOrder(c, parentId, status);
+    } else if (localOrder) {
+      await sendOrderStatusEmailForOrder(c, rowInt(localOrder.id), ORDER_STATUS.delivered);
+    }
+    await enqueueDownstreamCallback(c.db, procOrder.local_order_id);
+    if (parentId) await enqueueDownstreamCallback(c.db, parentId);
+    if (localOrder) {
+      const notifyOrderId = parentId ?? rowInt(localOrder.id);
+      await notifyBotOrderFulfilled(c, { id: notifyOrderId, user_id: rowInt(localOrder.user_id) });
+    }
     return;
   }
 

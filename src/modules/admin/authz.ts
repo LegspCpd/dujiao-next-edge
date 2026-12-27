@@ -6,6 +6,8 @@ import { getSetting, setSetting } from '../../core/settings';
 import { BUILTIN_ROLE_SEEDS } from '../../core/rbac-seeds';
 import { sendOrderStatusEmailForOrder } from '../order/email';
 import { getOrderById, syncParentStatus } from '../order/service';
+import { notifyBotOrderFulfilled } from '../botnotify/service';
+import { enqueueDownstreamCallback } from '../downstreamcallback/service';
 
 function isObj(v: unknown): v is Record<string, any> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -838,6 +840,9 @@ export async function adminCreateFulfillment(c: Ctx): Promise<Response> {
   } else {
     await sendOrderStatusEmailForOrder(c, orderId, 'delivered');
   }
+  const notifyOrderId = order.parent_id !== null ? order.parent_id : orderId;
+  await notifyBotOrderFulfilled(c, { id: notifyOrderId, user_id: order.user_id });
+  await enqueueDownstreamCallback(c.db, orderId);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM fulfillments WHERE id = ?', [id]);
   return ok(c, {
     id: rowInt(row!.id),

@@ -1,10 +1,95 @@
 import { rowBool, rowInt, rowJson, rowString, rowTime } from '../../core/db';
-import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
+import {
+  ApiError,
+  badRequest,
+  buildPagination,
+  fail,
+  ok,
+  okPage,
+  pageParams,
+  q,
+  readJson,
+  type Ctx,
+} from '../../core/http';
+import { t } from '../../core/i18n';
 import { formatMoney, parseMoney } from '../../core/money';
 import { getCheckoutConfig, getSetting, setSetting, SETTING_KEYS } from '../../core/settings';
-import { mapChannel } from '../payment/channels';
-import { testWechatPayPublicKey } from '../payment/gateway';
-import { applyPaymentSuccess, getPaymentById, mapPayment } from '../payment/service';
+import { mapChannel, type PaymentChannel } from '../payment/channels';
+import { testWechatPayPublicKey, validateGatewayConfig } from '../payment/gateway';
+import {
+  getPaymentById,
+  manualConfirmPayment,
+  mapPayment,
+  redactAdminPayment,
+  type PaymentRow,
+} from '../payment/service';
+
+const REDACTED_CONFIG_VALUE = '••••••••';
+const SENSITIVE_CONFIG_KEYS = new Set([
+  'api_secret',
+  'api_v3_key',
+  'auth_token',
+  'client_secret',
+  'merchant_key',
+  'merchant_private_key',
+  'merchant_token',
+  'notify_secret',
+  'private_key',
+  'secret_key',
+  'webhook_secret',
+]);
+const AMOUNT_OVERFLOW_CENTS = 100000000000000000000n;
+
+function isSensitiveConfigKey(key: string): boolean {
+  return SENSITIVE_CONFIG_KEYS.has(key.trim().toLowerCase());
+}
+
+function asConfigString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function redactChannelConfig(config: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!config || typeof config !== 'object') return out;
+  for (const [key, value] of Object.entries(config)) {
+    if (isSensitiveConfigKey(key)) {
+      if (asConfigString(value).trim() !== '') out[key] = REDACTED_CONFIG_VALUE;
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+function mergeChannelConfig(
+  existing: Record<string, unknown> | null | undefined,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  const explicitlyCleared = new Set<string>();
+  for (const [key, value] of Object.entries(incoming)) {
+    if (isSensitiveConfigKey(key)) {
+      if (value === null || value === undefined) {
+        explicitlyCleared.add(key);
+        continue;
+      }
+      const trimmed = asConfigString(value).trim();
+      if (trimmed === '' || trimmed === REDACTED_CONFIG_VALUE) {
+        if (existing && Object.prototype.hasOwnProperty.call(existing, key)) merged[key] = existing[key];
+        continue;
+      }
+    }
+    merged[key] = value;
+  }
+  if (existing) {
+    for (const [key, value] of Object.entries(existing)) {
+      if (!isSensitiveConfigKey(key)) continue;
+      if (explicitlyCleared.has(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(merged, key)) merged[key] = value;
+    }
+  }
+  return merged;
+}
 
 function channelResp(row: Record<string, unknown>): Record<string, unknown> {
   const ch = mapChannel(row);
@@ -23,7 +108,7 @@ function channelResp(row: Record<string, unknown>): Record<string, unknown> {
     payment_roles: ch.payment_roles,
     member_levels: ch.member_levels,
     payment_types: ch.payment_types,
-    config_json: ch.config_json,
+    config_json: redactChannelConfig(ch.config_json),
     is_active: ch.is_active,
     sort_order: ch.sort_order,
     created_at: rowTime(row.created_at),
@@ -31,65 +116,175 @@ function channelResp(row: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
+function checkoutEligible(channel: PaymentChannel | null): boolean {
+  if (!channel || !channel.is_active) return false;
+  return channel.payment_types.length === 0 || channel.payment_types.includes('order');
+}
+
+function parseChannelIdParam(c: Ctx): number {
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw new ApiError(400, 'error.payment_channel_invalid');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ApiError(400, 'error.payment_channel_invalid');
+  return id;
+}
+
+function parseOptionalMoney(value: unknown, fallback: string): string {
+  if (value === undefined || value === null || value === '') return fallback;
+  return formatMoney(parseMoney(value));
+}
+
+function parseStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => String(item ?? ''));
+}
+
+function parseNumberArray(value: unknown): number[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => Number(item) || 0).filter((n) => n > 0);
+}
+
+function parseConfigObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return value as Record<string, unknown>;
+}
+
+async function validateChannel(channel: PaymentChannel): Promise<void> {
+  const feeRate = parseMoney(channel.fee_rate);
+  if (feeRate < 0n || feeRate > 10000n) throw new ApiError(400, 'error.payment_channel_config_invalid');
+  const fixedFee = parseMoney(channel.fixed_fee);
+  if (fixedFee < 0n || fixedFee >= 1000000n) throw new ApiError(400, 'error.payment_channel_config_invalid');
+  const minAmount = parseMoney(channel.min_amount);
+  const maxAmount = parseMoney(channel.max_amount);
+  if (
+    minAmount < 0n ||
+    minAmount >= AMOUNT_OVERFLOW_CENTS ||
+    maxAmount < 0n ||
+    maxAmount >= AMOUNT_OVERFLOW_CENTS
+  ) {
+    throw new ApiError(400, 'error.payment_channel_config_invalid');
+  }
+  if (maxAmount > 0n && minAmount > maxAmount) throw new ApiError(400, 'error.payment_channel_config_invalid');
+
+  const providerType = channel.provider_type.trim().toLowerCase();
+  const channelType = channel.channel_type.trim().toLowerCase();
+  if (!providerType) throw new ApiError(400, 'error.payment_channel_config_invalid');
+  if (providerType === 'wallet') return;
+
+  if (providerType !== 'official') {
+    const mode = channel.interaction_mode.trim().toLowerCase();
+    if (mode !== 'qr' && mode !== 'redirect') throw new ApiError(400, 'error.payment_channel_config_invalid');
+    if (providerType === 'bepusdt' && mode === 'qr') {
+      const orderMode = String(channel.config_json?.order_mode ?? '').trim().toLowerCase();
+      if (orderMode === 'cashier') throw new ApiError(400, 'error.payment_channel_config_invalid');
+    }
+  }
+
+  const validateParam = providerType === 'official' ? channel.interaction_mode.trim().toLowerCase() : channelType;
+  try {
+    await validateGatewayConfig(providerType, channelType, channel.config_json, validateParam);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.message === 'error.payment_provider_not_supported') {
+        throw new ApiError(400, 'error.payment_provider_not_supported');
+      }
+      if (err.message === 'error.payment_channel_config_invalid') {
+        throw new ApiError(400, 'error.payment_channel_config_invalid');
+      }
+    }
+    throw new ApiError(400, 'error.payment_channel_invalid');
+  }
+}
+
 export async function adminListPaymentChannels(c: Ctx): Promise<Response> {
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
+  const where = ['deleted_at IS NULL'];
+  const params: unknown[] = [];
+  const providerType = q(c, 'provider_type').trim();
+  if (providerType) {
+    where.push('provider_type = ?');
+    params.push(providerType);
+  }
+  const channelType = q(c, 'channel_type').trim();
+  if (channelType) {
+    where.push('channel_type = ?');
+    params.push(channelType);
+  }
+  const activeOnlyRaw = q(c, 'active_only').trim();
+  if (activeOnlyRaw !== '') {
+    const lower = activeOnlyRaw.toLowerCase();
+    if (['1', 't', 'true'].includes(lower)) {
+      where.push('is_active = TRUE');
+    } else if (!['0', 'f', 'false'].includes(lower)) {
+      throw badRequest('error.bad_request');
+    }
+  }
+  const whereSql = where.join(' AND ');
+  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM payment_channels WHERE ${whereSql}`, params);
+  const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM payment_channels WHERE deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
+    `SELECT * FROM payment_channels WHERE ${whereSql} ORDER BY sort_order DESC, id ASC LIMIT ? OFFSET ?`,
+    [...params, pageSize, offset],
   );
-  return ok(c, rows.map(channelResp));
+  return okPage(c, rows.map(channelResp), buildPagination(page, pageSize, total));
 }
 
 export async function adminGetPaymentChannel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseChannelIdParam(c);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.payment_channel_not_found');
   return ok(c, channelResp(row));
 }
 
 export async function adminTestWechatPayPublicKey(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
-  if (!id) throw new ApiError(400, 'error.payment_channel_invalid');
+  const id = parseChannelIdParam(c);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.payment_channel_not_found');
   const ch = mapChannel(row);
   if (ch.provider_type.trim().toLowerCase() !== 'official' || ch.channel_type.trim().toLowerCase() !== 'wechat') {
     throw new ApiError(400, 'error.wechatpay_key_test_unsupported');
   }
-  const result = await testWechatPayPublicKey(ch.config_json);
-  return ok(c, result);
+  try {
+    const result = await testWechatPayPublicKey(ch.config_json);
+    return ok(c, result);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      if (err.message === 'error.wechatpay_key_test_config_invalid') throw err;
+      if (err.message === 'error.wechatpay_key_test_request_failed') throw err;
+      if (err.message === 'error.wechatpay_key_test_response_invalid') throw err;
+      if (err.message === 'error.wechatpay_key_test_unsupported') throw err;
+    }
+    throw new ApiError(500, 'error.wechatpay_key_test_failed');
+  }
 }
 
-function parseChannelBody(body: any, isCreate: boolean): Record<string, unknown> {
+export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
+  const body = await readJson<any>(c);
   const name = String(body.name ?? '').trim();
   const providerType = String(body.provider_type ?? '').trim();
   const channelType = String(body.channel_type ?? '').trim();
   const interactionMode = String(body.interaction_mode ?? '').trim();
-  if (isCreate && (!name || !providerType || !channelType || !interactionMode)) throw badRequest('error.bad_request');
-  const roles = Array.isArray(body.payment_roles) ? body.payment_roles.map(String) : [];
-  const levels = Array.isArray(body.member_levels) ? body.member_levels.map((x: any) => Number(x) || 0).filter((n: number) => n > 0) : [];
-  const types = Array.isArray(body.payment_types) ? body.payment_types.map(String) : [];
-  return {
+  if (!name || !providerType || !channelType || !interactionMode) throw badRequest('error.bad_request');
+  const channel: PaymentChannel = {
+    id: 0,
     name,
     icon: body.icon === undefined || body.icon === null ? '' : String(body.icon),
     provider_type: providerType,
     channel_type: channelType,
     interaction_mode: interactionMode,
-    fee_rate: body.fee_rate === undefined || body.fee_rate === null ? '0.00' : formatMoney(parseMoney(body.fee_rate)),
-    fixed_fee: body.fixed_fee === undefined || body.fixed_fee === null ? '0.00' : formatMoney(parseMoney(body.fixed_fee)),
-    min_amount: body.min_amount === undefined || body.min_amount === null ? '0.00' : formatMoney(parseMoney(body.min_amount)),
-    max_amount: body.max_amount === undefined || body.max_amount === null ? '0.00' : formatMoney(parseMoney(body.max_amount)),
+    fee_rate: parseOptionalMoney(body.fee_rate, '0.00'),
+    fixed_fee: parseOptionalMoney(body.fixed_fee, '0.00'),
+    min_amount: parseOptionalMoney(body.min_amount, '0.00'),
+    max_amount: parseOptionalMoney(body.max_amount, '0.00'),
     hide_amount_out_range: Boolean(body.hide_amount_out_range),
-    payment_roles: JSON.stringify(roles),
-    member_levels: JSON.stringify(levels),
-    payment_types: JSON.stringify(types),
-    config_json: JSON.stringify(body.config_json && typeof body.config_json === 'object' ? body.config_json : {}),
-    is_active: body.is_active === undefined ? true : Boolean(body.is_active),
+    payment_roles: parseStringArray(body.payment_roles),
+    member_levels: parseNumberArray(body.member_levels),
+    payment_types: parseStringArray(body.payment_types),
+    config_json: parseConfigObject(body.config_json),
+    is_active: body.is_active === undefined || body.is_active === null ? true : Boolean(body.is_active),
     sort_order: Number(body.sort_order ?? 0) || 0,
   };
-}
-
-export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
-  const body = await readJson<any>(c);
-  const input = parseChannelBody(body, true);
+  await validateChannel(channel);
   const now = new Date().toISOString();
   const id = await c.db.nextId('payment_channels');
   await c.db.run(
@@ -98,22 +293,22 @@ export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
-      input.name,
-      input.icon,
-      input.provider_type,
-      input.channel_type,
-      input.interaction_mode,
-      input.fee_rate,
-      input.fixed_fee,
-      input.min_amount,
-      input.max_amount,
-      input.hide_amount_out_range,
-      input.payment_roles,
-      input.member_levels,
-      input.payment_types,
-      input.config_json,
-      input.is_active,
-      input.sort_order,
+      channel.name,
+      channel.icon,
+      channel.provider_type,
+      channel.channel_type,
+      channel.interaction_mode,
+      channel.fee_rate,
+      channel.fixed_fee,
+      channel.min_amount,
+      channel.max_amount,
+      channel.hide_amount_out_range,
+      JSON.stringify(channel.payment_roles),
+      JSON.stringify(channel.member_levels),
+      JSON.stringify(channel.payment_types),
+      JSON.stringify(channel.config_json),
+      channel.is_active,
+      channel.sort_order,
       now,
       now,
     ],
@@ -123,227 +318,385 @@ export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdatePaymentChannel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseChannelIdParam(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.payment_channel_not_found');
   const body = await readJson<any>(c);
-  const input = parseChannelBody(body, false);
+  const channel = mapChannel(existing);
+  if (typeof body.name === 'string' && body.name !== '') channel.name = body.name;
+  if (body.icon !== undefined && body.icon !== null) channel.icon = String(body.icon);
+  if (typeof body.provider_type === 'string' && body.provider_type !== '') channel.provider_type = body.provider_type;
+  if (typeof body.channel_type === 'string' && body.channel_type !== '') channel.channel_type = body.channel_type;
+  if (typeof body.interaction_mode === 'string' && body.interaction_mode !== '') channel.interaction_mode = body.interaction_mode;
+  if (body.fee_rate !== undefined && body.fee_rate !== null) channel.fee_rate = formatMoney(parseMoney(body.fee_rate));
+  if (body.fixed_fee !== undefined && body.fixed_fee !== null) channel.fixed_fee = formatMoney(parseMoney(body.fixed_fee));
+  if (body.min_amount !== undefined && body.min_amount !== null) channel.min_amount = formatMoney(parseMoney(body.min_amount));
+  if (body.max_amount !== undefined && body.max_amount !== null) channel.max_amount = formatMoney(parseMoney(body.max_amount));
+  if (Array.isArray(body.payment_roles)) channel.payment_roles = parseStringArray(body.payment_roles);
+  if (Array.isArray(body.member_levels)) channel.member_levels = parseNumberArray(body.member_levels);
+  if (Array.isArray(body.payment_types)) channel.payment_types = parseStringArray(body.payment_types);
+  if (body.config_json !== undefined && body.config_json !== null && typeof body.config_json === 'object' && !Array.isArray(body.config_json)) {
+    channel.config_json = mergeChannelConfig(channel.config_json, body.config_json as Record<string, unknown>);
+  }
+  if (body.is_active !== undefined && body.is_active !== null) channel.is_active = Boolean(body.is_active);
+  if (body.hide_amount_out_range !== undefined && body.hide_amount_out_range !== null) {
+    channel.hide_amount_out_range = Boolean(body.hide_amount_out_range);
+  }
+  if (body.sort_order !== undefined && body.sort_order !== null) channel.sort_order = Number(body.sort_order) || 0;
+
+  await validateChannel(channel);
+  const now = new Date().toISOString();
   await c.db.run(
     `UPDATE payment_channels SET name = ?, icon = ?, provider_type = ?, channel_type = ?, interaction_mode = ?, fee_rate = ?,
       fixed_fee = ?, min_amount = ?, max_amount = ?, hide_amount_out_range = ?, payment_roles = ?, member_levels = ?,
       payment_types = ?, config_json = ?, is_active = ?, sort_order = ?, updated_at = ? WHERE id = ?`,
     [
-      input.name || rowString(existing.name),
-      body.icon === undefined ? rowString(existing.icon) : input.icon,
-      input.provider_type || rowString(existing.provider_type),
-      input.channel_type || rowString(existing.channel_type),
-      input.interaction_mode || rowString(existing.interaction_mode),
-      body.fee_rate === undefined ? formatMoney(parseMoney(existing.fee_rate)) : input.fee_rate,
-      body.fixed_fee === undefined ? formatMoney(parseMoney(existing.fixed_fee)) : input.fixed_fee,
-      body.min_amount === undefined ? formatMoney(parseMoney(existing.min_amount)) : input.min_amount,
-      body.max_amount === undefined ? formatMoney(parseMoney(existing.max_amount)) : input.max_amount,
-      body.hide_amount_out_range === undefined ? rowBool(existing.hide_amount_out_range) : input.hide_amount_out_range,
-      body.payment_roles === undefined ? rowString(existing.payment_roles) : input.payment_roles,
-      body.member_levels === undefined ? rowString(existing.member_levels) : input.member_levels,
-      body.payment_types === undefined ? rowString(existing.payment_types) : input.payment_types,
-      body.config_json === undefined ? rowString(existing.config_json) : input.config_json,
-      body.is_active === undefined ? rowBool(existing.is_active) : input.is_active,
-      body.sort_order === undefined ? rowInt(existing.sort_order) : input.sort_order,
-      new Date().toISOString(),
+      channel.name,
+      channel.icon,
+      channel.provider_type,
+      channel.channel_type,
+      channel.interaction_mode,
+      channel.fee_rate,
+      channel.fixed_fee,
+      channel.min_amount,
+      channel.max_amount,
+      channel.hide_amount_out_range,
+      JSON.stringify(channel.payment_roles),
+      JSON.stringify(channel.member_levels),
+      JSON.stringify(channel.payment_types),
+      JSON.stringify(channel.config_json),
+      channel.is_active,
+      channel.sort_order,
+      now,
       id,
     ],
   );
+  if (!checkoutEligible(channel)) await clearCheckoutDefault(c, id);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ?', [id]);
   return ok(c, channelResp(row!));
 }
 
+async function clearCheckoutDefault(c: Ctx, id: number): Promise<void> {
+  const cfg = await getCheckoutConfig(c.db);
+  if (cfg.default_payment_channel_id !== id) return;
+  const current = (await getSetting(c.db, SETTING_KEYS.checkoutConfig)) ?? {};
+  await setSetting(c.db, SETTING_KEYS.checkoutConfig, { ...current, default_payment_channel_id: 0 });
+}
+
 export async function adminDeletePaymentChannel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
-  await c.db.run('UPDATE payment_channels SET deleted_at = ?, is_active = FALSE WHERE id = ? AND deleted_at IS NULL', [
-    new Date().toISOString(),
-    id,
-  ]);
-  return ok(c, null);
+  const id = parseChannelIdParam(c);
+  const now = new Date().toISOString();
+  await c.db.run('UPDATE payment_channels SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [now, now, id]);
+  await clearCheckoutDefault(c, id);
+  return ok(c, { deleted: true });
 }
 
 export async function adminGetCheckoutDefault(c: Ctx): Promise<Response> {
+  const rows = await c.db.all<Record<string, unknown>>(
+    'SELECT * FROM payment_channels WHERE deleted_at IS NULL AND is_active = TRUE ORDER BY sort_order DESC, id ASC',
+  );
   const cfg = await getCheckoutConfig(c.db);
-  return ok(c, { default_payment_channel_id: cfg.default_payment_channel_id });
+  const options: Array<{ id: number; name: string }> = [];
+  let selected = 0;
+  for (const row of rows) {
+    const ch = mapChannel(row);
+    if (!checkoutEligible(ch)) continue;
+    options.push({ id: ch.id, name: ch.name });
+    if (ch.id === cfg.default_payment_channel_id) selected = ch.id;
+  }
+  return ok(c, { default_payment_channel_id: selected, channels: options });
 }
 
 export async function adminSetCheckoutDefault(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const channelId = Number(body.default_payment_channel_id ?? body.channel_id ?? 0) || 0;
-  if (channelId > 0) {
-    const ch = await c.db.get('SELECT id FROM payment_channels WHERE id = ? AND deleted_at IS NULL AND is_active = TRUE', [channelId]);
-    if (!ch) throw new ApiError(400, 'error.payment_channel_not_found');
+  if (body.default_payment_channel_id === undefined || body.default_payment_channel_id === null) {
+    throw badRequest('error.bad_request');
+  }
+  const id = Number(body.default_payment_channel_id);
+  if (!Number.isSafeInteger(id) || id < 0) throw badRequest('error.bad_request');
+  if (id !== 0) {
+    const row = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
+    if (!row || !checkoutEligible(mapChannel(row))) throw new ApiError(400, 'error.payment_channel_invalid');
   }
   const current = (await getSetting(c.db, SETTING_KEYS.checkoutConfig)) ?? {};
-  await setSetting(c.db, SETTING_KEYS.checkoutConfig, { ...current, default_payment_channel_id: channelId });
-  return ok(c, { default_payment_channel_id: channelId });
+  await setSetting(c.db, SETTING_KEYS.checkoutConfig, { ...current, default_payment_channel_id: id });
+  return ok(c, { default_payment_channel_id: id });
+}
+
+// ---------- Payments ----------
+
+function parseQueryUint(c: Ctx, key: string): number {
+  const raw = q(c, key).trim();
+  if (!raw) return 0;
+  if (!/^\d+$/.test(raw)) throw badRequest('error.bad_request');
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw badRequest('error.bad_request');
+  return n;
+}
+
+function parseQueryTime(c: Ctx, key: string): string {
+  const raw = q(c, key).trim();
+  if (!raw) return '';
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(raw)) {
+    throw badRequest('error.bad_request');
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) throw badRequest('error.bad_request');
+  return d.toISOString();
+}
+
+interface AdminPaymentFilter {
+  page: number;
+  pageSize: number;
+  userId: number;
+  orderId: number;
+  channelId: number;
+  providerType: string;
+  channelType: string;
+  status: string;
+  createdFrom: string;
+  createdTo: string;
+}
+
+function buildAdminPaymentFilter(c: Ctx, page: number, pageSize: number): AdminPaymentFilter {
+  return {
+    page,
+    pageSize,
+    userId: parseQueryUint(c, 'user_id'),
+    orderId: parseQueryUint(c, 'order_id'),
+    channelId: parseQueryUint(c, 'channel_id'),
+    providerType: q(c, 'provider_type').trim(),
+    channelType: q(c, 'channel_type').trim(),
+    status: q(c, 'status').trim(),
+    createdFrom: parseQueryTime(c, 'created_from'),
+    createdTo: parseQueryTime(c, 'created_to'),
+  };
+}
+
+function buildAdminPaymentWhere(filter: AdminPaymentFilter): { whereSql: string; params: unknown[] } {
+  const where = ['p.deleted_at IS NULL'];
+  const params: unknown[] = [];
+  if (filter.userId !== 0) {
+    where.push('(o.user_id = ? OR wr.user_id = ?)');
+    params.push(filter.userId, filter.userId);
+  }
+  if (filter.orderId !== 0) {
+    where.push('p.order_id = ?');
+    params.push(filter.orderId);
+  }
+  if (filter.channelId !== 0) {
+    where.push('p.channel_id = ?');
+    params.push(filter.channelId);
+  }
+  if (filter.providerType) {
+    where.push('p.provider_type = ?');
+    params.push(filter.providerType);
+  }
+  if (filter.channelType) {
+    where.push('p.channel_type = ?');
+    params.push(filter.channelType);
+  }
+  if (filter.status) {
+    where.push('p.status = ?');
+    params.push(filter.status);
+  }
+  if (filter.createdFrom) {
+    where.push('p.created_at >= ?');
+    params.push(filter.createdFrom);
+  }
+  if (filter.createdTo) {
+    where.push('p.created_at <= ?');
+    params.push(filter.createdTo);
+  }
+  return { whereSql: where.join(' AND '), params };
+}
+
+const ADMIN_PAYMENT_FROM = `FROM payments p
+  LEFT JOIN orders o ON o.id = p.order_id AND o.deleted_at IS NULL
+  LEFT JOIN payment_channels ch ON ch.id = p.channel_id
+  LEFT JOIN wallet_recharge_orders wr ON wr.payment_id = p.id AND wr.deleted_at IS NULL`;
+
+function paymentDisplayChannelType(p: PaymentRow): string {
+  return String(p.provider_payload?.display_channel_type ?? '').trim();
+}
+
+function adminPaymentItem(row: Record<string, unknown>): Record<string, unknown> {
+  const p = mapPayment(row);
+  const displayChannelType = paymentDisplayChannelType(p);
+  const rechargeNo = rowString(row.recharge_no).trim();
+  const rechargeStatus = rowString(row.recharge_status).trim();
+  const rechargeUserId = rowInt(row.recharge_user_id);
+  const orderNo = rowString(row.order_no).trim();
+  const item: Record<string, unknown> = {
+    ...redactAdminPayment(p),
+    channel_name: rowString(row.channel_name),
+  };
+  if (displayChannelType) item.display_channel_type = displayChannelType;
+  if (orderNo) item.order_no = orderNo;
+  if (rechargeNo) item.recharge_no = rechargeNo;
+  if (rechargeStatus) item.recharge_status = rechargeStatus;
+  if (rechargeUserId) item.recharge_user_id = rechargeUserId;
+  return item;
 }
 
 export async function adminListPayments(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
-  const where = ['p.deleted_at IS NULL'];
-  const params: unknown[] = [];
-  const status = q(c, 'status').trim();
-  if (status) {
-    where.push('p.status = ?');
-    params.push(status);
-  }
-  const channelId = q(c, 'channel_id').trim();
-  if (channelId && Number(channelId) > 0) {
-    where.push('p.channel_id = ?');
-    params.push(Number(channelId));
-  }
-  const providerType = q(c, 'provider_type').trim();
-  if (providerType) {
-    where.push('p.provider_type = ?');
-    params.push(providerType);
-  }
-  const orderNo = q(c, 'order_no').trim();
-  if (orderNo) {
-    where.push('o.order_no LIKE ?');
-    params.push(`%${orderNo}%`);
-  }
-  const whereSql = where.join(' AND ');
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
+  const filter = buildAdminPaymentFilter(c, page, pageSize);
+  const { whereSql, params } = buildAdminPaymentWhere(filter);
   const countRow = await c.db.get<{ total: unknown }>(
-    `SELECT COUNT(*) AS total FROM payments p LEFT JOIN orders o ON o.id = p.order_id WHERE ${whereSql}`,
+    `SELECT COUNT(*) AS total ${ADMIN_PAYMENT_FROM} WHERE ${whereSql}`,
     params,
   );
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT p.*, o.order_no AS order_no, ch.name AS channel_name FROM payments p
-     LEFT JOIN orders o ON o.id = p.order_id
-     LEFT JOIN payment_channels ch ON ch.id = p.channel_id
+    `SELECT p.*, o.order_no AS order_no, ch.name AS channel_name, wr.recharge_no AS recharge_no,
+      wr.status AS recharge_status, wr.user_id AS recharge_user_id
+     ${ADMIN_PAYMENT_FROM}
      WHERE ${whereSql} ORDER BY p.id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
-  const items = rows.map((r) => {
-    const p = mapPayment(r);
-    return {
-      id: p.id,
-      order_id: p.order_id,
-      order_no: rowString(r.order_no),
-      channel_id: p.channel_id,
-      channel_name: rowString(r.channel_name),
-      provider_type: p.provider_type,
-      channel_type: p.channel_type,
-      interaction_mode: p.interaction_mode,
-      amount: p.amount,
-      fee_rate: p.fee_rate,
-      fixed_fee: p.fixed_fee,
-      fee_amount: p.fee_amount,
-      fee_policy: p.fee_policy,
-      currency: p.currency,
-      status: p.status,
-      provider_ref: p.provider_ref,
-      gateway_order_no: p.gateway_order_no,
-      pay_url: p.pay_url,
-      qr_code: p.qr_code,
-      created_at: p.created_at,
-      updated_at: p.updated_at,
-      paid_at: p.paid_at,
-      expired_at: p.expired_at,
-    };
-  });
-  return okPage(c, items, buildPagination(page, pageSize, total));
+  return okPage(c, rows.map(adminPaymentItem), buildPagination(page, pageSize, total));
 }
 
 export async function adminGetPayment(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw new ApiError(400, 'error.payment_invalid');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ApiError(400, 'error.payment_invalid');
   const row = await c.db.get<Record<string, unknown>>(
-    `SELECT p.*, o.order_no AS order_no, ch.name AS channel_name FROM payments p
-     LEFT JOIN orders o ON o.id = p.order_id LEFT JOIN payment_channels ch ON ch.id = p.channel_id
+    `SELECT p.*, o.order_no AS order_no, ch.name AS channel_name, wr.recharge_no AS recharge_no,
+      wr.status AS recharge_status, wr.user_id AS recharge_user_id
+     ${ADMIN_PAYMENT_FROM}
      WHERE p.id = ? AND p.deleted_at IS NULL`,
     [id],
   );
   if (!row) throw new ApiError(404, 'error.payment_not_found');
-  const p = mapPayment(row);
-  return ok(c, {
-    id: p.id,
-    order_id: p.order_id,
-    order_no: rowString(row.order_no),
-    channel_id: p.channel_id,
-    channel_name: rowString(row.channel_name),
-    provider_type: p.provider_type,
-    channel_type: p.channel_type,
-    interaction_mode: p.interaction_mode,
-    amount: p.amount,
-    fee_rate: p.fee_rate,
-    fixed_fee: p.fixed_fee,
-    fee_amount: p.fee_amount,
-    fee_policy: p.fee_policy,
-    currency: p.currency,
-    status: p.status,
-    exception_code: p.exception_code,
-    provider_ref: p.provider_ref,
-    gateway_order_no: p.gateway_order_no,
-    provider_payload: p.provider_payload,
-    pay_url: p.pay_url,
-    qr_code: p.qr_code,
-    created_at: p.created_at,
-    updated_at: p.updated_at,
-    paid_at: p.paid_at,
-    expired_at: p.expired_at,
-    callback_at: p.callback_at,
-  });
+  return ok(c, adminPaymentItem(row));
 }
 
+const ADMIN_MANUAL_CONFIRM_ERROR_RULES: Array<{ key: string; status: number }> = [
+  { key: 'error.payment_invalid', status: 400 },
+  { key: 'error.payment_not_found', status: 404 },
+  { key: 'error.order_not_found', status: 404 },
+  { key: 'error.order_status_invalid', status: 400 },
+  { key: 'error.payment_amount_mismatch', status: 400 },
+  { key: 'error.payment_currency_mismatch', status: 400 },
+  { key: 'error.card_secret_insufficient', status: 400 },
+  { key: 'error.manual_stock_insufficient', status: 400 },
+  { key: 'error.payment_underpaid_credited', status: 400 },
+  { key: 'error.payment_canceled_order_underpaid', status: 400 },
+];
+
 export async function adminManualConfirmPayment(c: Ctx): Promise<Response> {
-  const orderId = Number(c.params.id ?? 0) || 0;
+  const rawOrderId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawOrderId)) throw new ApiError(400, 'error.order_item_invalid');
+  const orderId = Number(rawOrderId);
+  if (!Number.isSafeInteger(orderId) || orderId <= 0) throw new ApiError(400, 'error.order_item_invalid');
   const body = await readJson<any>(c);
   const paymentId = Number(body.payment_id ?? 0) || 0;
-  if (!paymentId) throw badRequest('error.bad_request');
-  const payment = await getPaymentById(c.db, paymentId);
-  if (!payment) throw new ApiError(404, 'error.payment_not_found');
-  if (payment.order_id !== orderId) throw new ApiError(400, 'error.payment_invalid');
-  if (payment.status === 'success') {
-    return ok(c, { payment_id: payment.id, status: payment.status });
-  }
+  if (paymentId <= 0) throw badRequest('error.bad_request');
   const providerRef = String(body.provider_ref ?? '').trim();
-  if (providerRef) {
-    await c.db.run('UPDATE payments SET provider_ref = ? WHERE id = ?', [providerRef, paymentId]);
+  const remark = String(body.remark ?? '').trim();
+  if (providerRef.length > 255 || remark.length > 500) throw badRequest('error.bad_request');
+  try {
+    const payment = await manualConfirmPayment(
+      c.db,
+      {
+        orderId,
+        paymentId,
+        adminId: c.admin?.adminId ?? 0,
+        providerRef,
+        remark,
+      },
+      c,
+    );
+    return ok(c, redactAdminPayment(payment));
+  } catch (err) {
+    if (err instanceof ApiError) {
+      const rule = ADMIN_MANUAL_CONFIRM_ERROR_RULES.find((r) => r.key === err.message);
+      if (rule) return fail(c, rule.status, t(c.locale, rule.key), 200);
+    }
+    return fail(c, 500, t(c.locale, 'error.payment_callback_failed'), 200);
   }
-  await applyPaymentSuccess(c.db, payment, payment.amount, c);
-  const updated = await getPaymentById(c.db, paymentId);
-  return ok(c, { payment_id: paymentId, status: updated?.status ?? 'success' });
+}
+
+function csvEscape(value: string): string {
+  if (/[",\r\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`;
+  return value;
+}
+
+function formatLocalTimestamp(now: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 }
 
 export async function adminExportPayments(c: Ctx): Promise<Response> {
-  const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT p.*, o.order_no AS order_no, ch.name AS channel_name FROM payments p
-     LEFT JOIN orders o ON o.id = p.order_id LEFT JOIN payment_channels ch ON ch.id = p.channel_id
-     WHERE p.deleted_at IS NULL ORDER BY p.id DESC LIMIT 5000`,
-  );
-  const header = ['id', 'order_no', 'channel_name', 'provider_type', 'channel_type', 'amount', 'fee_amount', 'currency', 'status', 'created_at', 'paid_at'];
-  const lines = [header.join(',')];
-  for (const r of rows) {
-    const p = mapPayment(r);
-    lines.push(
-      [
-        p.id,
-        rowString(r.order_no),
-        rowString(r.channel_name),
-        p.provider_type,
-        p.channel_type,
-        p.amount,
-        p.fee_amount,
-        p.currency,
-        p.status,
-        p.created_at ?? '',
-        p.paid_at ?? '',
-      ]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-        .join(','),
+  const filter = buildAdminPaymentFilter(c, 1, 500);
+  const { whereSql, params } = buildAdminPaymentWhere(filter);
+  const header = [
+    'id',
+    'order_id',
+    'recharge_no',
+    'recharge_status',
+    'recharge_user_id',
+    'channel_id',
+    'provider_type',
+    'channel_type',
+    'display_channel_type',
+    'status',
+    'amount',
+    'currency',
+    'created_at',
+    'paid_at',
+    'expired_at',
+    'provider_ref',
+  ];
+  const lines: string[] = [header.join(',')];
+  let page = 1;
+  for (;;) {
+    const rows = await c.db.all<Record<string, unknown>>(
+      `SELECT p.*, wr.recharge_no AS recharge_no, wr.status AS recharge_status, wr.user_id AS recharge_user_id
+       ${ADMIN_PAYMENT_FROM}
+       WHERE ${whereSql} ORDER BY p.id DESC LIMIT ? OFFSET ?`,
+      [...params, 500, (page - 1) * 500],
     );
+    for (const row of rows) {
+      const p = mapPayment(row);
+      const rechargeNo = rowString(row.recharge_no).trim();
+      const rechargeStatus = rowString(row.recharge_status).trim();
+      const rechargeUserId = rowInt(row.recharge_user_id);
+      lines.push(
+        [
+          String(p.id),
+          String(p.order_id),
+          rechargeNo,
+          rechargeStatus,
+          String(rechargeUserId),
+          String(p.channel_id),
+          p.provider_type,
+          p.channel_type,
+          paymentDisplayChannelType(p),
+          p.status,
+          p.amount,
+          p.currency,
+          p.created_at ?? '',
+          p.paid_at ?? '',
+          p.expired_at ?? '',
+          p.provider_ref,
+        ]
+          .map((v) => csvEscape(String(v)))
+          .join(','),
+      );
+    }
+    if (rows.length < 500) break;
+    page++;
   }
-  return new Response('\uFEFF' + lines.join('\n'), {
+  const filename = `payments_${formatLocalTimestamp(new Date())}.csv`;
+  return new Response(lines.join('\n') + '\n', {
     status: 200,
     headers: {
       'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': 'attachment; filename="payments.csv"',
+      'Content-Disposition': `attachment; filename="${filename}"`,
     },
   });
 }

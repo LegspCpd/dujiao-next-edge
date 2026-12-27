@@ -7,20 +7,46 @@ import { processPendingBroadcasts } from '../modules/telegram/service';
 import { confirmDueLedgerEntries } from '../modules/reseller/accounting';
 import { confirmDueCommissions } from '../modules/affiliate/service';
 import { dispatchNotificationEvent } from '../modules/notification/service';
+import { expireWalletRechargePayment } from '../modules/payment/service';
+import { getUpstreamSyncConfig, syncAllStock } from '../modules/catalog/mapping/service';
+import { retryPendingDownstreamCallbacks } from '../modules/downstreamcallback/service';
 
 export interface ScheduledResult {
   expiredOrders: number;
   expiredPayments: number;
+  expiredRecharges: number;
   confirmedLedgerEntries: number;
+  downstreamCallbacks: number;
 }
 
 export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<ScheduledResult> {
   const now = new Date().toISOString();
-  const result: ScheduledResult = { expiredOrders: 0, expiredPayments: 0, confirmedLedgerEntries: 0 };
+  const result: ScheduledResult = {
+    expiredOrders: 0,
+    expiredPayments: 0,
+    expiredRecharges: 0,
+    confirmedLedgerEntries: 0,
+    downstreamCallbacks: 0,
+  };
+
+  const expiredRechargeRows = await db.all<Record<string, unknown>>(
+    `SELECT id FROM payments WHERE deleted_at IS NULL AND order_id = 0 AND status IN ('initiated', 'pending')
+      AND expired_at IS NOT NULL AND expired_at < ? ORDER BY id ASC LIMIT 200`,
+    [now],
+  );
+  for (const row of expiredRechargeRows) {
+    try {
+      await expireWalletRechargePayment(db, rowInt(row.id));
+      result.expiredRecharges += 1;
+    } catch (err) {
+      console.error('[jobs] expire wallet recharge payment failed', rowInt(row.id), err);
+    }
+  }
 
   const expiredPayments = await db.run(
-    `UPDATE payments SET status = 'expired', updated_at = ? WHERE status = 'pending' AND expired_at IS NOT NULL AND expired_at < ? AND deleted_at IS NULL`,
-    [now, now],
+    `UPDATE payments SET status = 'expired', expired_at = ?, updated_at = ?
+      WHERE order_id <> 0 AND status IN ('initiated', 'pending') AND expired_at IS NOT NULL AND expired_at < ? AND deleted_at IS NULL`,
+    [now, now, now],
   );
   result.expiredPayments = expiredPayments.changes;
 
@@ -48,7 +74,18 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
   } catch (err) {
     console.error('[jobs] affiliate confirm commissions failed', err);
   }
+  try {
+    result.downstreamCallbacks = await retryPendingDownstreamCallbacks(db, new Date(now));
+  } catch (err) {
+    console.error('[jobs] downstream callback retry failed', err);
+  }
   if (c) {
+    try {
+      const syncCfg = await getUpstreamSyncConfig(db);
+      await syncAllStock(c, syncCfg);
+    } catch (err) {
+      console.error('[jobs] upstream sync stock failed', err);
+    }
     try {
       await syncAcceptedProcurementOrders(c);
     } catch (err) {

@@ -14,7 +14,7 @@ import {
 } from '../order/service';
 import { sendOrderStatusEmailForOrder } from '../order/email';
 import { checkAndDowngrade, qualifiedRefundLevel } from '../memberlevel/service';
-import { getPaymentById, mapPayment } from '../payment/service';
+import { extractPayerIPCheck, getPaymentById, mapPayment } from '../payment/service';
 import { creditWalletInTx, ensureWalletAccount } from '../wallet/helpers';
 import { handleOrderRefunded } from '../affiliate/service';
 import { handleRefundDeduct } from '../reseller/accounting';
@@ -221,6 +221,8 @@ export async function adminGetOrder(c: Ctx): Promise<Response> {
       const ch = await c.db.get<Record<string, unknown>>('SELECT name FROM payment_channels WHERE id = ?', [p.channel_id]);
       channelName = ch ? rowString(ch.name) : '';
     }
+    const payerIpCheck = extractPayerIPCheck(p.provider_payload);
+    const displayChannelType = String(p.provider_payload?.display_channel_type ?? '').trim();
     payments.push({
       id: p.id,
       order_id: p.order_id,
@@ -236,15 +238,21 @@ export async function adminGetOrder(c: Ctx): Promise<Response> {
       currency: p.currency,
       status: p.status,
       ...(p.exception_code ? { exception_code: p.exception_code } : {}),
-      ...(p.provider_ref ? { provider_ref: p.provider_ref } : {}),
-      ...(p.gateway_order_no ? { gateway_order_no: p.gateway_order_no } : {}),
-      ...(p.pay_url ? { pay_url: p.pay_url } : {}),
-      ...(p.qr_code ? { qr_code: p.qr_code } : {}),
+      provider_ref: p.provider_ref,
+      gateway_order_no: p.gateway_order_no,
+      provider_payload: p.provider_payload,
+      pay_url: p.pay_url,
+      qr_code: p.qr_code,
       created_at: p.created_at,
       updated_at: p.updated_at,
       paid_at: p.paid_at,
       expired_at: p.expired_at,
+      ...(p.superseded_at ? { superseded_at: p.superseded_at } : {}),
+      ...(p.superseded_by_payment_id !== null ? { superseded_by_payment_id: p.superseded_by_payment_id } : {}),
+      callback_at: p.callback_at,
       channel_name: channelName,
+      ...(displayChannelType ? { display_channel_type: displayChannelType } : {}),
+      ...(payerIpCheck ? { payer_ip_check: payerIpCheck } : {}),
     });
   }
   if (payments.length) out.payments = payments;

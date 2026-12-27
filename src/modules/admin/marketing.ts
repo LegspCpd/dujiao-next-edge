@@ -1218,7 +1218,7 @@ export async function adminExportAvailableCardSecrets(c: Ctx): Promise<Response>
         ...ids,
       ]);
     }
-    await tx.guard(`(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.map(() => '?').join(',')}) AND deleted_at IS NULL AND status = 'used') = ${deleteAfter ? 0 : ids.length}`);
+    await tx.guard(`(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND deleted_at IS NULL AND status = 'used') = ${deleteAfter ? 0 : ids.length}`);
   });
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
   return new Response(content, {

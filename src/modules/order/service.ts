@@ -59,6 +59,8 @@ import {
   type ResellerPricingContext,
 } from '../reseller/pricing';
 import { isResellerTenant, type TenantContext } from '../reseller/tenant';
+import { releaseOrderWalletBalanceInTx } from '../wallet/helpers';
+import { ensureUpstreamStockForOrder } from '../catalog/mapping/service';
 
 export const ORDER_STATUS = {
   pendingPayment: 'pending_payment',
@@ -340,6 +342,7 @@ export interface BuildOrderParams {
   affiliateVisitorKey?: string;
   tenant?: TenantContext;
   cache?: Cache;
+  ctx?: Ctx;
   skipRiskControl?: boolean;
   skipIpRiskControl?: boolean;
 }
@@ -544,6 +547,11 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     }
     if (fulfillmentType === 'manual' && shouldEnforceManualSkuStock(product, sku) && manualSkuAvailable(sku) < item.quantity) {
       throw new ApiError(400, 'error.manual_stock_insufficient');
+    }
+    if (fulfillmentType === 'upstream' && input.ctx) {
+      await ensureUpstreamStockForOrder(input.ctx, sku.id, item.quantity);
+      const refreshed = await loadProductById(db, product.id);
+      if (refreshed) product.manual_form_schema = refreshed.manual_form_schema ?? {};
     }
 
     let manualSchemaSnapshot: Record<string, unknown> = {};
@@ -1108,6 +1116,8 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
   const couponUsages = rollbackCoupon
     ? await db.all<Record<string, unknown>>('SELECT * FROM coupon_usages WHERE order_id = ? AND deleted_at IS NULL', [order.id])
     : [];
+  const walletTxnId =
+    order.user_id > 0 && parseMoney(order.wallet_paid_amount) > 0n ? await db.nextId('wallet_transactions') : 0;
 
   await db.tx(async (tx: Tx) => {
     await tx.run(
@@ -1155,6 +1165,9 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
       `UPDATE payments SET status = 'expired', updated_at = ? WHERE order_id IN (${orderIds.map(() => '?').join(',')}) AND status IN ('initiated', 'pending') AND deleted_at IS NULL`,
       [nowIso, ...orderIds],
     );
+    if (walletTxnId) {
+      await releaseOrderWalletBalanceInTx(tx, order, 'order_refund', '订单取消退回余额', nowIso, walletTxnId);
+    }
   });
 
   await handleOrderCanceled(db, order.id, reason).catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));

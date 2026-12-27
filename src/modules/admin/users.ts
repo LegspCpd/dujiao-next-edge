@@ -2,7 +2,7 @@ import { hashPassword } from '../../core/crypto';
 import { rowBool, rowInt, rowIntOrNull, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
-import { applyPaymentSuccess, getPaymentById, redactAdminPayment } from '../payment/service';
+import { getPaymentById, manualConfirmWalletRecharge, redactAdminPayment } from '../payment/service';
 import { creditWalletDirect, debitWalletDirect, ensureWalletAccount, listWalletTransactions } from '../wallet/service';
 import { creditWalletInTx, debitWalletInTx, findWalletTransactionByReference } from '../wallet/helpers';
 import { getOrderConfig } from '../../core/settings';
@@ -92,7 +92,7 @@ export async function adminGetUser(c: Ctx): Promise<Response> {
   if (!row) throw new ApiError(404, 'error.user_not_found');
   const account = await ensureWalletAccount(c.db, id);
   const oauthRows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM user_oauth_identities WHERE user_id = ? AND deleted_at IS NULL',
+    'SELECT * FROM user_oauth_identities WHERE user_id = ? ORDER BY id ASC',
     [id],
   );
   const out = adminUser(row, account.balance);
@@ -195,11 +195,7 @@ export async function adminUnbindUserOAuth(c: Ctx): Promise<Response> {
   const id = Number(c.params.id ?? 0) || 0;
   const provider = (c.params.provider || '').toLowerCase();
   if (!['telegram', 'google'].includes(provider)) throw badRequest('error.bad_request');
-  await c.db.run('UPDATE user_oauth_identities SET deleted_at = ? WHERE user_id = ? AND provider = ? AND deleted_at IS NULL', [
-    new Date().toISOString(),
-    id,
-    provider,
-  ]);
+  await c.db.run('DELETE FROM user_oauth_identities WHERE user_id = ? AND provider = ?', [id, provider]);
   return ok(c, null);
 }
 
@@ -489,45 +485,34 @@ export async function adminGetWalletRecharge(c: Ctx): Promise<Response> {
 }
 
 export async function adminConfirmRecharge(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId)) throw badRequest('error.bad_request');
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
   const paymentId = Number(body.payment_id ?? 0) || 0;
-  if (!id || !paymentId) throw badRequest('error.bad_request');
+  if (paymentId <= 0) throw badRequest('error.bad_request');
   const providerRef = String(body.provider_ref ?? '').trim();
   const remark = String(body.remark ?? '').trim();
-  if (providerRef.length > 255) throw badRequest('error.bad_request');
-  if (remark.length > 500) throw badRequest('error.bad_request');
-  const row = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_recharge_orders WHERE id = ? AND deleted_at IS NULL', [id]);
-  if (!row) throw new ApiError(400, 'error.payment_update_failed');
-  const payment = await getPaymentById(c.db, paymentId);
-  if (!payment || payment.order_id !== 0 || payment.id !== paymentId) throw new ApiError(400, 'error.payment_invalid');
-  if (payment.currency.toLowerCase() !== rowString(row.currency).toLowerCase()) {
-    throw new ApiError(400, 'error.payment_currency_mismatch');
+  if (providerRef.length > 255 || remark.length > 500) throw badRequest('error.bad_request');
+  try {
+    await manualConfirmWalletRecharge(
+      c.db,
+      {
+        rechargeId: id,
+        paymentId,
+        adminId: c.admin?.adminId ?? 0,
+        providerRef,
+        remark,
+      },
+      c,
+    );
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'error.payment_currency_mismatch') {
+      throw new ApiError(400, 'error.payment_currency_mismatch');
+    }
+    throw new ApiError(400, 'error.payment_update_failed');
   }
-  const callbackRef = payment.provider_ref.trim() === '' ? providerRef : '';
-  const payload = {
-    manual_confirm: {
-      admin_id: c.admin?.adminId ?? 0,
-      remark,
-      provider_ref: providerRef,
-      confirmed_at: new Date().toISOString(),
-    },
-  };
-  if (payment.status !== 'success') {
-    await applyPaymentSuccess(c.db, payment, payment.amount, c);
-  }
-  const now = new Date().toISOString();
-  const updates: string[] = [];
-  const params: unknown[] = [];
-  if (callbackRef) {
-    updates.push('provider_ref = ?');
-    params.push(callbackRef);
-  }
-  updates.push('provider_payload = ?');
-  params.push(JSON.stringify({ ...(payment.provider_payload ?? {}), ...payload }));
-  updates.push('callback_at = ?', 'updated_at = ?');
-  params.push(now, now);
-  await c.db.run(`UPDATE payments SET ${updates.join(', ')} WHERE id = ?`, [...params, paymentId]);
   return ok(c, null);
 }
 

@@ -192,6 +192,7 @@ export async function upstreamCreateOrder(c: Ctx): Promise<Response> {
       clientIp: clientIp(c),
       skipRiskControl: true,
       manualFormData,
+      ctx: c,
     });
   } catch (err) {
     return mapOrderErrorToResponse(c, err);

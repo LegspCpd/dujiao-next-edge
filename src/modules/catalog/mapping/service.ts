@@ -2,6 +2,7 @@ import { randomHex } from '../../../core/crypto';
 import { nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../../core/db';
 import { ApiError, type Ctx } from '../../../core/http';
 import { formatMoney, parseMoney } from '../../../core/money';
+import { getSetting, parseBool, SETTING_KEYS } from '../../../core/settings';
 import { adminProduct, adminSku } from '../../admin/catalog';
 import {
   categoryMarkupsEqual,
@@ -1463,6 +1464,8 @@ export async function reapplyMarkup(c: Ctx, connectionId: number): Promise<numbe
 
 export async function ensureUpstreamStockForOrder(c: Ctx, localSkuId: number, requiredQty: number): Promise<void> {
   if (!localSkuId || requiredQty <= 0) return;
+  const cfg = await getUpstreamSyncConfig(c.db);
+  if (!cfg.preOrderStockCheckEnabled) return;
   const skuMapping = await c.db.get<Record<string, unknown>>(
     'SELECT * FROM sku_mappings WHERE deleted_at IS NULL AND local_sku_id = ? LIMIT 1',
     [localSkuId],
@@ -1483,6 +1486,215 @@ export async function ensureUpstreamStockForOrder(c: Ctx, localSkuId: number, re
   const newStock = rowInt(refreshed.upstream_stock);
   if (newStock < 0 || newStock >= requiredQty) return;
   throw new ApiError(400, 'error.upstream_stock_insufficient');
+}
+
+// ---------- scheduled stock sync ----------
+
+export interface UpstreamSyncConfig {
+  intervalMinutes: number;
+  preOrderStockCheckEnabled: boolean;
+  syncPageSize: number;
+  syncMaxPages: number;
+  syncConnConcurrency: number;
+}
+
+function clampSyncInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const t = Math.trunc(n);
+  if (t < min) return fallback;
+  if (t > max) return max;
+  return t;
+}
+
+export function normalizeUpstreamSyncConfig(raw: Record<string, unknown> | null | undefined): UpstreamSyncConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    intervalMinutes: clampSyncInt(src.interval_minutes, 5, 1440, 5),
+    preOrderStockCheckEnabled:
+      src.pre_order_stock_check_enabled === undefined ? true : parseBool(src.pre_order_stock_check_enabled, true),
+    syncPageSize: clampSyncInt(src.sync_page_size, 10, 200, 50),
+    syncMaxPages: clampSyncInt(src.sync_max_pages, 10, 500, 200),
+    syncConnConcurrency: clampSyncInt(src.sync_conn_concurrency, 1, 10, 3),
+  };
+}
+
+export async function getUpstreamSyncConfig(db: Db): Promise<UpstreamSyncConfig> {
+  const stored = await getSetting(db, SETTING_KEYS.upstreamSyncConfig);
+  return normalizeUpstreamSyncConfig(stored);
+}
+
+const FULL_SYNC_INTERVAL_FLOOR_MS = 24 * 60 * 60 * 1000;
+const FULL_SYNC_INTERVAL_MULTIPLIER = 3;
+
+function computeFullSyncIntervalMs(cfg: UpstreamSyncConfig): number {
+  const scaled = cfg.intervalMinutes * 60 * 1000 * FULL_SYNC_INTERVAL_MULTIPLIER;
+  return scaled > FULL_SYNC_INTERVAL_FLOOR_MS ? scaled : FULL_SYNC_INTERVAL_FLOOR_MS;
+}
+
+async function syncConnectionStock(
+  c: Ctx,
+  connectionId: number,
+  connMappings: MappingRow[],
+  pageSize: number,
+  maxPages: number,
+  fullSyncIntervalMs: number,
+): Promise<void> {
+  const conn = await getConnectionByID(c.db, connectionId);
+  if (!conn) throw new Error(`get connection ${connectionId}: not found`);
+  const adapter = await getAdapterForConnection(c, conn);
+
+  const lastSyncKey = `upstream:last_sync:${connectionId}`;
+  const lastFullSyncKey = `upstream:last_full_sync:${connectionId}`;
+  let updatedAfter: string | null = null;
+  const lastSyncRaw = await c.cache.get(lastSyncKey);
+  if (lastSyncRaw) {
+    const parsed = new Date(lastSyncRaw);
+    if (!Number.isNaN(parsed.getTime())) {
+      updatedAfter = new Date(parsed.getTime() - 60 * 1000).toISOString();
+    }
+  }
+  if (updatedAfter !== null) {
+    const lastFullRaw = await c.cache.get(lastFullSyncKey);
+    if (lastFullRaw) {
+      const parsedFull = new Date(lastFullRaw);
+      if (!Number.isNaN(parsedFull.getTime())) {
+        if (Date.now() - parsedFull.getTime() >= fullSyncIntervalMs) updatedAfter = null;
+      } else {
+        updatedAfter = null;
+      }
+    } else {
+      updatedAfter = null;
+    }
+  }
+
+  const syncStartTime = new Date().toISOString();
+  const upstreamProducts = new Map<number, UpstreamProduct>();
+  let includesInactive = false;
+  let fetchComplete = false;
+  let expectedTotal = 0;
+  let page = 1;
+  for (;;) {
+    let result;
+    try {
+      result = await adapter.listProducts({
+        page,
+        pageSize,
+        updatedAfter: updatedAfter ?? undefined,
+        includeInactive: true,
+      });
+    } catch (err) {
+      if (updatedAfter !== null) {
+        console.warn('[mapping] incremental sync failed, fallback to full', connectionId, err);
+        updatedAfter = null;
+        page = 1;
+        upstreamProducts.clear();
+        expectedTotal = 0;
+        continue;
+      }
+      throw new Error(`list upstream products page ${page}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (page === 1) {
+      includesInactive = Boolean(result.includes_inactive);
+      expectedTotal = rowInt(result.total);
+    }
+    for (const p of result.items ?? []) upstreamProducts.set(rowInt(p.id), p);
+    if (upstreamProducts.size >= rowInt(result.total)) {
+      fetchComplete = true;
+      break;
+    }
+    if (!result.items || result.items.length === 0) break;
+    page++;
+    if (page > maxPages) break;
+  }
+
+  if (updatedAfter !== null && upstreamProducts.size === 0) {
+    await c.cache.set(lastSyncKey, syncStartTime, 48 * 3600);
+    return;
+  }
+
+  const now = nowIso();
+  const isFullSync = updatedAfter === null;
+  const catRes = await upstreamCategoryParents(adapter, conn);
+  if (!catRes.ok) console.warn('[mapping] sync skip price recalc: category tree unavailable', connectionId);
+  for (const mapping of connMappings) {
+    const upProduct = upstreamProducts.get(mapping.upstream_product_id);
+    if (!upProduct) {
+      if (!isFullSync) continue;
+      if (includesInactive && fetchComplete) {
+        await markUpstreamUnavailable(c, mapping, UPSTREAM_STATUS.deleted, now);
+        continue;
+      }
+      console.warn(
+        '[mapping] sync upstream product missing skipped',
+        connectionId,
+        mapping.upstream_product_id,
+        includesInactive,
+        fetchComplete,
+      );
+      continue;
+    }
+    if (!upProduct.is_active) {
+      await markUpstreamUnavailable(c, mapping, UPSTREAM_STATUS.inactive, now);
+      continue;
+    }
+    await syncProductFromData(c, mapping, conn, upProduct, now, catRes.parents, catRes.ok);
+  }
+
+  await c.cache.set(lastSyncKey, syncStartTime, 48 * 3600);
+  if (isFullSync) await c.cache.set(lastFullSyncKey, syncStartTime, 7 * 24 * 3600);
+  console.log(
+    '[mapping] sync connection stock done',
+    connectionId,
+    'mappings=' + connMappings.length,
+    'upstream_fetched=' + upstreamProducts.size,
+    'incremental=' + !isFullSync,
+    'expected_total=' + expectedTotal,
+  );
+}
+
+export async function syncAllStock(c: Ctx, cfg: UpstreamSyncConfig): Promise<void> {
+  const lockKey = 'upstream:sync_stock_running';
+  const existingLock = await c.cache.get(lockKey);
+  if (existingLock) return;
+  await c.cache.set(lockKey, '1', 30 * 60);
+  try {
+    const rows = await c.db.all<Record<string, unknown>>(
+      'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND is_active = TRUE ORDER BY id ASC',
+    );
+    const mappings = rows.map(toMapping);
+    if (!mappings.length) return;
+    const byConn = new Map<number, MappingRow[]>();
+    for (const m of mappings) {
+      const list = byConn.get(m.connection_id) ?? [];
+      list.push(m);
+      byConn.set(m.connection_id, list);
+    }
+    const fullSyncIntervalMs = computeFullSyncIntervalMs(cfg);
+    const entries = [...byConn.entries()];
+    const concurrency = Math.max(1, cfg.syncConnConcurrency);
+    let cursor = 0;
+    const workers: Promise<void>[] = [];
+    for (let i = 0; i < Math.min(concurrency, entries.length); i++) {
+      workers.push(
+        (async () => {
+          for (;;) {
+            const idx = cursor++;
+            if (idx >= entries.length) return;
+            const [connId, connMappings] = entries[idx];
+            try {
+              await syncConnectionStock(c, connId, connMappings, cfg.syncPageSize, cfg.syncMaxPages, fullSyncIntervalMs);
+            } catch (err) {
+              console.warn('[mapping] sync connection stock failed', connId, err);
+            }
+          }
+        })(),
+      );
+    }
+    await Promise.all(workers);
+  } finally {
+    await c.cache.delete(lockKey).catch(() => undefined);
+  }
 }
 
 export { categoryMarkupsEqual, randomHex };
