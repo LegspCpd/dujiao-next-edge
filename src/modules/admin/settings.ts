@@ -1,6 +1,6 @@
 import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
-import { sendMail, type SmtpConfig } from '../../core/mailer';
+import { isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/mailer';
 import {
   getSetting,
   invalidatePublicConfigCache,
@@ -24,6 +24,8 @@ import {
   buildNotificationTestVariables,
   loadNotificationCenterSetting,
   maskNotificationCenterSetting,
+  normalizeNotificationLocale,
+  pickNotificationMessage,
   recordNotificationLog,
   renderNotificationTemplate,
   sendNotificationEmail,
@@ -150,8 +152,12 @@ export function normalizeSiteConfig(value: SettingMap): SettingMap {
 
 export function normalizeOrderConfig(value: SettingMap): SettingMap {
   const src = isObj(value) ? value : {};
-  const expire = clampInt(src.payment_expire_minutes, 1, 10080, 15);
-  const refund = clampInt(src.max_refund_days, 0, 3650, 30);
+  let expire = intOr(src.payment_expire_minutes, 15);
+  if (expire < 1) expire = 15;
+  if (expire > 10080) expire = 10080;
+  let refund = intOr(src.max_refund_days, 30);
+  if (refund < 0) refund = 30;
+  if (refund > 3650) refund = 3650;
   return { ...src, payment_expire_minutes: expire, max_refund_days: refund };
 }
 
@@ -259,14 +265,21 @@ export function normalizeHomeAnnouncement(value: SettingMap): SettingMap {
   };
 }
 
+function clampFloorCeil(value: unknown, min: number, max: number, fallback: number): number {
+  let n = intOr(value, fallback);
+  if (n < min) n = fallback;
+  if (n > max) n = max;
+  return n;
+}
+
 export function normalizeUpstreamSync(value: SettingMap): SettingMap {
   const src = isObj(value) ? value : {};
   return {
-    interval_minutes: clampInt(src.interval_minutes, 5, 1440, 5),
+    interval_minutes: clampFloorCeil(src.interval_minutes, 5, 1440, 5),
     pre_order_stock_check_enabled: src.pre_order_stock_check_enabled === undefined ? true : parseBool(src.pre_order_stock_check_enabled, true),
-    sync_page_size: clampInt(src.sync_page_size, 10, 200, 50),
-    sync_max_pages: clampInt(src.sync_max_pages, 10, 500, 200),
-    sync_conn_concurrency: clampInt(src.sync_conn_concurrency, 1, 10, 3),
+    sync_page_size: clampFloorCeil(src.sync_page_size, 10, 200, 50),
+    sync_max_pages: clampFloorCeil(src.sync_max_pages, 10, 500, 200),
+    sync_conn_concurrency: clampFloorCeil(src.sync_conn_concurrency, 1, 10, 3),
   };
 }
 
@@ -340,18 +353,32 @@ export async function adminGetSetting(c: Ctx): Promise<Response> {
   return ok(c, value ?? {});
 }
 
+function validateSiteContact(value: SettingMap): void {
+  const contact = isObj(value.contact) ? value.contact : {};
+  const telegram = typeof contact.telegram === 'string' ? contact.telegram : '';
+  if (telegram && !/^(https:\/\/telegram\.me\/|https:\/\/t\.me\/|tg:\/\/)/.test(telegram)) {
+    throw new ApiError(400, 'error.reseller_support_telegram_invalid');
+  }
+  const whatsapp = typeof contact.whatsapp === 'string' ? contact.whatsapp : '';
+  if (whatsapp && !/^(https:\/\/wa\.me\/|https:\/\/api\.whatsapp\.com\/)/.test(whatsapp)) {
+    throw new ApiError(400, 'error.reseller_support_whatsapp_invalid');
+  }
+}
+
 export async function adminUpdateSetting(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const key = str(body.key);
+  const key = str(body?.key);
   if (!key) throw badRequest('error.bad_request');
+  if (!isObj(body?.value)) throw badRequest('error.bad_request');
   if (DEDICATED_SETTING_ENDPOINTS[key]) {
     throw new ApiError(400, `${key} must be updated through ${DEDICATED_SETTING_ENDPOINTS[key]}`);
   }
-  const rawValue = isObj(body.value) ? body.value : {};
+  const rawValue = body.value;
   let value: SettingMap = rawValue;
   switch (key) {
     case SETTING_KEYS.siteConfig:
       value = normalizeSiteConfig(rawValue);
+      validateSiteContact(value);
       break;
     case SETTING_KEYS.orderConfig:
       value = normalizeOrderConfig(rawValue);
@@ -463,20 +490,24 @@ export async function adminUpdateSmtp(c: Ctx): Promise<Response> {
   const patch = isObj(body) ? body : {};
   const next: SettingMap = { ...current };
   for (const key of ['enabled', 'host', 'port', 'username', 'from', 'from_name', 'use_tls', 'use_ssl', 'order_notification_enabled', 'provider']) {
-    if (patch[key] !== undefined) next[key] = patch[key];
+    if (patch[key] !== undefined && patch[key] !== null) next[key] = patch[key];
   }
-  if (patch.password !== undefined && String(patch.password).trim() !== '') next.password = String(patch.password);
-  if (patch.resend_api_key !== undefined && String(patch.resend_api_key).trim() !== '') next.resend_api_key = String(patch.resend_api_key);
-  if (patch.api_key !== undefined && String(patch.api_key).trim() !== '') next.api_key = String(patch.api_key);
+  if (patch.password !== undefined && patch.password !== null && String(patch.password).trim() !== '') next.password = String(patch.password);
+  if (patch.resend_api_key !== undefined && patch.resend_api_key !== null && String(patch.resend_api_key).trim() !== '') next.resend_api_key = String(patch.resend_api_key);
+  if (patch.api_key !== undefined && patch.api_key !== null && String(patch.api_key).trim() !== '') next.api_key = String(patch.api_key);
   if (isObj(patch.verify_code)) {
-    next.verify_code = { ...(current.verify_code as SettingMap), ...patch.verify_code };
+    const verifyPatch: SettingMap = {};
+    for (const [key, value] of Object.entries(patch.verify_code)) {
+      if (value !== undefined && value !== null) verifyPatch[key] = value;
+    }
+    next.verify_code = { ...(current.verify_code as SettingMap), ...verifyPatch };
   }
   const normalized = normalizeSmtpSetting(next);
   if (normalized.use_tls && normalized.use_ssl) throw new ApiError(400, 'smtp config invalid: TLS 与 SSL 不能同时开启');
   if (normalized.enabled) {
     if (!normalized.host) throw new ApiError(400, 'smtp config invalid: SMTP 主机不能为空');
     if (!normalized.from) throw new ApiError(400, 'smtp config invalid: 发件人邮箱不能为空');
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(normalized.from))) {
+    if (!isValidEmailAddress(String(normalized.from))) {
       throw new ApiError(400, 'smtp config invalid: 发件人邮箱格式无效');
     }
   }
@@ -487,25 +518,32 @@ export async function adminUpdateSmtp(c: Ctx): Promise<Response> {
 
 export async function adminTestSmtp(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  if (typeof body?.to_email !== 'string' || body.to_email === '') throw badRequest('error.bad_request');
   const toEmail = str(body.to_email);
-  if (!toEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(toEmail)) throw new ApiError(400, 'error.email_invalid');
+  if (!toEmail) throw new ApiError(400, 'error.email_invalid');
   const setting = await loadSmtpSetting(c.db);
-  if (!setting.enabled && !setting.resend_api_key && !setting.api_key) {
-    throw new ApiError(400, 'error.email_service_not_configured');
-  }
-  const subject = str(body.subject) || 'SMTP Test';
-  const text = str(body.body) || 'This is a test email from Dujiao-Next.';
+  const apiKey = String(setting.resend_api_key || setting.api_key || c.env.RESEND_API_KEY || '').trim();
+  const devMode = String(c.env.MAIL_DEV_MODE || '') === '1' || String(c.env.MAIL_DEV_MODE || '').toLowerCase() === 'true';
+  const from = String(setting.from || c.env.MAIL_FROM || '').trim();
+  const smtpReady = Boolean(str(setting.host) && Number(setting.port) && str(setting.from));
+  const resendReady = Boolean(apiKey && from);
+  if (!smtpReady && !resendReady && !devMode) throw new ApiError(400, 'error.email_service_not_configured');
+  if (!isValidEmailAddress(toEmail)) throw new ApiError(400, 'error.email_invalid');
+  const subject = str(body.subject) || 'SMTP 配置测试邮件';
+  const text = str(body.body) || '这是一封来自 Dujiao-Next 的 SMTP 测试邮件，说明当前配置可正常发送。';
   try {
-    await sendMail(c.env, setting as SmtpConfig, { to: toEmail, subject, html: `<p>${escapeHtml(text)}</p>`, text });
+    await sendMail(c.env, { ...(setting as SmtpConfig), enabled: true }, { to: toEmail, subject, text });
   } catch (err) {
     console.error('[smtp:test]', err);
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === 'invalid email') throw new ApiError(400, 'error.email_invalid');
+    if (message === 'email recipient rejected') throw new ApiError(400, 'error.email_recipient_not_found');
+    if (message === 'email service disabled' || message === 'email service not configured') {
+      throw new ApiError(400, 'error.email_service_not_configured');
+    }
     throw new ApiError(500, 'error.send_verify_code_failed');
   }
   return ok(c, { sent: true });
-}
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] || ch);
 }
 
 // ---------- Captcha ----------
@@ -605,6 +643,13 @@ export async function adminUpdateCaptcha(c: Ctx): Promise<Response> {
   if (normalized.provider === 'turnstile' && !turnstile.site_key) {
     throw new ApiError(400, 'captcha config invalid: Turnstile Site Key 不能为空');
   }
+  if (normalized.provider === 'turnstile' && !turnstile.secret_key) {
+    throw new ApiError(400, 'captcha config invalid: Turnstile Secret Key 不能为空');
+  }
+  const timeout = Number(turnstile.timeout_ms);
+  if (!Number.isFinite(timeout) || timeout < 500 || timeout > 10000) {
+    throw new ApiError(400, 'captcha config invalid: Turnstile 超时时间需在 500-10000ms');
+  }
   await setSetting(c.db, SETTING_KEYS.captchaConfig, normalized);
   await invalidatePublicConfigCache(c.cache);
   return ok(c, maskCaptcha(normalized));
@@ -686,10 +731,13 @@ export async function adminUpdateTelegramAuth(c: Ctx): Promise<Response> {
   const patch = isObj(body) ? body : {};
   const next: SettingMap = { ...current };
   for (const key of ['enabled', 'bot_username', 'mini_app_url', 'login_expire_seconds', 'replay_ttl_seconds', 'oidc_redirect_uri']) {
-    if (patch[key] !== undefined) next[key] = patch[key];
+    if (patch[key] !== undefined && patch[key] !== null) next[key] = patch[key];
   }
-  if (patch.bot_token !== undefined && String(patch.bot_token).trim() !== '') next.bot_token = String(patch.bot_token);
-  if (patch.client_secret !== undefined && String(patch.client_secret).trim() !== '') next.client_secret = String(patch.client_secret);
+  if (patch.bot_token !== undefined && patch.bot_token !== null && String(patch.bot_token).trim() !== '') next.bot_token = String(patch.bot_token);
+  if (patch.client_secret !== undefined && patch.client_secret !== null && String(patch.client_secret).trim() !== '') next.client_secret = String(patch.client_secret);
+  if (patch.oidc_redirect_uri !== undefined && patch.oidc_redirect_uri !== null && str(patch.oidc_redirect_uri) === '') {
+    next.client_secret = '';
+  }
   const normalized = normalizeTelegramAuth(next);
   if (normalized.enabled) {
     if (!normalized.bot_username) throw new ApiError(400, 'telegram auth config invalid: Bot 用户名不能为空');
@@ -727,8 +775,8 @@ export async function adminUpdateGoogleAuth(c: Ctx): Promise<Response> {
   const current = await loadGoogleAuth(c.db);
   const patch = isObj(body) ? body : {};
   const next = {
-    enabled: patch.enabled === undefined ? current.enabled : parseBool(patch.enabled, false),
-    client_id: patch.client_id === undefined ? current.client_id : str(patch.client_id),
+    enabled: patch.enabled === undefined || patch.enabled === null ? current.enabled : parseBool(patch.enabled, false),
+    client_id: patch.client_id === undefined || patch.client_id === null ? current.client_id : str(patch.client_id),
   };
   if (next.enabled && !next.client_id) throw new ApiError(400, 'google auth config invalid: Client ID 不能为空');
   await setSetting(c.db, SETTING_KEYS.googleAuthConfig, next);
@@ -1104,22 +1152,37 @@ export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
 
 export async function adminTestNotificationCenter(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const channel = str(body.channel).toLowerCase();
-  const target = str(body.target);
-  if (!['email', 'telegram', 'feishu'].includes(channel) || !target) throw badRequest('error.bad_request');
+  const rawChannel = body.channel;
+  const rawTarget = body.target;
+  if (typeof rawChannel !== 'string' || rawChannel.trim() === '' || typeof rawTarget !== 'string' || rawTarget === '') {
+    throw badRequest('error.bad_request');
+  }
+  const channel = rawChannel.trim().toLowerCase();
+  if (!['email', 'telegram', 'feishu'].includes(channel)) throw badRequest('error.bad_request');
+  if (body.variables !== undefined && body.variables !== null && !isObj(body.variables)) {
+    throw badRequest('error.bad_request');
+  }
+  const target = rawTarget.trim();
+  if (!target) throw new ApiError(400, 'notification config invalid');
   const setting = await loadNotificationCenterSetting(c.db);
   const scene = str(body.scene).toLowerCase() || 'exception_alert';
-  const locale = ['zh-CN', 'zh-TW', 'en-US'].includes(str(body.locale)) ? str(body.locale) : setting.default_locale;
+  const locale = normalizeNotificationLocale(str(body.locale) || setting.default_locale);
   const sceneTemplate = setting.templates[scene] ?? setting.templates.exception_alert;
   const lt = sceneTemplate[locale] ?? sceneTemplate['zh-CN'];
-  const variables: Record<string, unknown> = { ...buildNotificationTestVariables(scene, locale), ...(isObj(body.variables) ? body.variables : {}) };
+  const variables: Record<string, unknown> = isObj(body.variables) ? { ...body.variables } : {};
+  const defaults = buildNotificationTestVariables(scene, locale);
+  for (const [key, value] of Object.entries(defaults)) {
+    if (!Object.prototype.hasOwnProperty.call(variables, key)) variables[key] = value;
+  }
   variables.event_type = scene;
-  let title = renderNotificationTemplate(lt?.title ?? '', variables) || 'Notification Test';
-  let text = renderNotificationTemplate(lt?.body ?? '', variables) || title;
+  variables.message = pickNotificationMessage(variables.message, 'test message');
+  let title = renderNotificationTemplate(lt?.title ?? '', variables);
+  let text = renderNotificationTemplate(lt?.body ?? '', variables);
+  if (!text.trim()) text = title;
+  if (!title.trim()) title = 'Notification Test';
   let sendError: unknown = null;
   try {
     if (channel === 'email') {
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(target)) throw new ApiError(400, 'error.email_invalid');
       await sendNotificationEmail(c, target, title, text);
     } else if (channel === 'telegram') {
       await sendNotificationTelegram(c, target, title, text);
@@ -1141,12 +1204,8 @@ export async function adminTestNotificationCenter(c: Ctx): Promise<Response> {
     variables,
   });
   if (sendError) {
-    if (sendError instanceof ApiError) throw sendError;
     const message = sendError instanceof Error ? sendError.message : String(sendError);
-    if (message.includes('invalid email')) throw new ApiError(400, 'error.email_invalid');
-    if (message.includes('email service disabled') || message.includes('email service not configured') || message.includes('telegram bot token not configured')) {
-      throw new ApiError(400, 'error.email_service_not_configured');
-    }
+    if (message === 'notification config invalid') throw new ApiError(400, message);
     throw new ApiError(500, 'error.notification_send_failed');
   }
   return ok(c, { sent: true });

@@ -8,7 +8,7 @@ export interface MailAttachment {
 export interface MailMessage {
   to: string;
   subject: string;
-  html: string;
+  html?: string;
   text?: string;
   attachments?: MailAttachment[];
   fromName?: string;
@@ -19,6 +19,74 @@ export function isPlaceholderEmail(email: string): boolean {
   const normalized = String(email ?? '').trim().toLowerCase();
   if (!normalized) return false;
   return normalized.startsWith('telegram_') && normalized.endsWith('@login.local');
+}
+
+const MAIL_ATEXT_RE = /^[A-Za-z0-9!#$%&'*+\-/=?^_`{|}~]+$/;
+
+function isMailDotAtom(value: string): boolean {
+  if (!value) return false;
+  for (const part of value.split('.')) {
+    if (!part || !MAIL_ATEXT_RE.test(part)) return false;
+  }
+  return true;
+}
+
+function isMailQuotedString(value: string): boolean {
+  if (value.length < 2 || value[0] !== '"' || value[value.length - 1] !== '"') return false;
+  let escaped = false;
+  for (let i = 1; i < value.length - 1; i++) {
+    const ch = value[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') return false;
+    const code = ch.charCodeAt(0);
+    if (code < 32 || code === 127) return false;
+  }
+  return !escaped;
+}
+
+function isMailAddrSpec(value: string): boolean {
+  const at = value.lastIndexOf('@');
+  if (at <= 0 || at === value.length - 1) return false;
+  const local = value.slice(0, at);
+  const domain = value.slice(at + 1);
+  const localOk = local.startsWith('"') ? isMailQuotedString(local) : isMailDotAtom(local);
+  if (!localOk) return false;
+  if (domain.startsWith('[') && domain.endsWith(']')) {
+    const inner = domain.slice(1, -1);
+    return inner.length > 0 && !/[\s[\]\\]/.test(inner);
+  }
+  return isMailDotAtom(domain);
+}
+
+// 等价于 Go net/mail.ParseAddress 的收件人校验（支持 "Name <a@b>" 与 <a@b> 形式）。
+export function isValidEmailAddress(raw: string): boolean {
+  const value = String(raw ?? '').trim();
+  if (!value) return false;
+  const lt = value.lastIndexOf('<');
+  if (lt >= 0) {
+    if (!value.endsWith('>')) return false;
+    const addr = value.slice(lt + 1, -1).trim();
+    const display = value.slice(0, lt).trim();
+    if (!isMailAddrSpec(addr)) return false;
+    if (!display) return true;
+    if (display.startsWith('"')) return isMailQuotedString(display);
+    return !/[<>@]/.test(display);
+  }
+  return isMailAddrSpec(value);
+}
+
+// 仅接受裸 addr-spec（不含显示名），等价于 Go 中 parsed.Address == normalized 的校验。
+export function isValidBareEmailAddress(raw: string): boolean {
+  const value = String(raw ?? '').trim();
+  if (!value) return false;
+  return isMailAddrSpec(value);
 }
 
 function base64EncodeUtf8(input: string): string {
@@ -72,9 +140,9 @@ export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): 
       from: fromHeader,
       to: [msg.to],
       subject: msg.subject,
-      html: msg.html,
-      text: msg.text,
     };
+    if (msg.html) payload.html = msg.html;
+    if (msg.text) payload.text = msg.text;
     if (msg.replyTo) payload.reply_to = msg.replyTo;
     if (attachments.length) {
       payload.attachments = attachments.map((a) => ({ filename: a.filename, content: base64EncodeUtf8(a.content) }));
@@ -87,6 +155,7 @@ export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): 
     });
     if (!res.ok) {
       const body = await res.text().catch(() => '');
+      if (isEmailRecipientRejected(body)) throw new Error('email recipient rejected');
       throw new Error(`resend send failed: ${res.status} ${body.slice(0, 200)}`);
     }
     return;
@@ -120,7 +189,7 @@ export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): 
       from: fromHeader || cfg.username,
       to: msg.to,
       subject: msg.subject,
-      html: msg.html,
+      html: msg.html || undefined,
       text: msg.text,
       ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
       ...(attachments.length ? { attachments: attachments.map((a) => ({ filename: a.filename, content: a.content })) } : {}),
@@ -130,8 +199,36 @@ export async function sendMail(env: AppEnv, cfg: SmtpConfig, msg: MailMessage): 
     if (err && err.code === 'ERR_MODULE_NOT_FOUND') {
       throw new Error('SMTP is not available in this runtime; configure Resend (resend_api_key) or deploy on EdgeOne Cloud Functions');
     }
+    if (isEmailRecipientRejected(err instanceof Error ? err.message : String(err))) {
+      throw new Error('email recipient rejected');
+    }
     throw err;
   }
+}
+
+function isEmailRecipientRejected(message: string): boolean {
+  const normalized = String(message ?? '').trim().toLowerCase();
+  if (!normalized) return false;
+  const directKeywords = [
+    'no such recipient',
+    'no such user',
+    'recipient not found',
+    'recipient address rejected',
+    'invalid recipient',
+    'user unknown',
+    'unknown user',
+    'unknown mailbox',
+    'mailbox unavailable',
+  ];
+  for (const keyword of directKeywords) {
+    if (normalized.includes(keyword)) return true;
+  }
+  if (normalized.includes('550')) {
+    for (const hint of ['recipient', 'user', 'mailbox', 'address', 'rcpt']) {
+      if (normalized.includes(hint)) return true;
+    }
+  }
+  return false;
 }
 
 export function verifyCodeEmailHtml(brandName: string, code: string, purpose: string): { subject: string; html: string; text: string } {

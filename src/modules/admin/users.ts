@@ -1,14 +1,93 @@
 import { hashPassword } from '../../core/crypto';
-import { isTxGuardError, rowBool, rowInt, rowIntOrNull, rowString, rowTime } from '../../core/db';
+import { isTxGuardError, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
+import { isValidEmailAddress } from '../../core/mailer';
 import { formatMoney, parseMoney } from '../../core/money';
 import { getPaymentById, manualConfirmWalletRecharge, redactAdminPayment } from '../payment/service';
 import { creditWalletDirect, debitWalletDirect, ensureWalletAccount } from '../wallet/service';
 import { findWalletTransactionByReference } from '../wallet/helpers';
 import { parseRfc3339Strict } from '../../core/reporting';
-import { getOrderConfig, getSiteConfig } from '../../core/settings';
+import { getOrderConfig, getSetting, getSiteConfig, parseBool, SETTING_KEYS } from '../../core/settings';
 import { sendWalletRechargeRefundEmail } from '../order/email';
 import { checkAndDowngrade, qualifiedRefundLevel } from '../memberlevel/service';
+
+function parseAdminParamId(c: Ctx, key = 'id'): number {
+  const raw = String(c.params[key] ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw badRequest('error.user_id_invalid');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.user_id_invalid');
+  return id;
+}
+
+function parseUserQueryUint(raw: string, zeroInvalid: boolean): { ok: boolean; value: number } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: 0 };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, value: 0 };
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) return { ok: false, value: 0 };
+  if (zeroInvalid && parsed === 0) return { ok: false, value: 0 };
+  return { ok: true, value: parsed };
+}
+
+function parseUserQueryTime(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = parseRfc3339Strict(trimmed);
+  if (!parsed) throw badRequest('error.bad_request');
+  return parsed;
+}
+
+function normalizeAdminEmail(raw: unknown): string {
+  const email = String(raw ?? '').trim().toLowerCase();
+  if (!email || !isValidEmailAddress(email)) throw badRequest('error.email_invalid');
+  return email;
+}
+
+function validAdminDisplayName(name: string): boolean {
+  if (!name || Array.from(name).length > 32) return false;
+  return !/[<>"'`\u0000-\u001f\u007f]/.test(name);
+}
+
+function hasUsableLocalPassword(user: Record<string, unknown>): boolean {
+  if (rowBool(user.password_setup_required)) return false;
+  return /^\$2[aby]\$\d{2}\$/.test(rowString(user.password_hash));
+}
+
+async function isUsableExternalIdentity(db: Ctx['db'], identity: Record<string, unknown>): Promise<boolean> {
+  const provider = rowString(identity.provider).toLowerCase();
+  if (provider === 'google') {
+    const raw = (await getSetting(db, SETTING_KEYS.googleAuthConfig)) ?? {};
+    return parseBool(raw.enabled, false) && String(raw.client_id ?? '').trim() !== '';
+  }
+  if (provider === 'telegram') {
+    const raw = (await getSetting(db, SETTING_KEYS.telegramAuthConfig)) ?? {};
+    const enabled = parseBool(raw.enabled, false);
+    const botUsername = String(raw.bot_username ?? '').trim().replace(/^@+/, '');
+    const botToken = String(raw.bot_token ?? '').trim();
+    const clientSecret = String(raw.client_secret ?? '').trim();
+    const oidcRedirect = String(raw.oidc_redirect_uri ?? '').trim().replace(/\/+$/, '');
+    const botId = botToken.indexOf(':') > 0 && /^\d+$/.test(botToken.slice(0, botToken.indexOf(':')));
+    let mode = '';
+    if (enabled) {
+      if (clientSecret && oidcRedirect && botId) mode = 'oidc';
+      else if (botToken) mode = 'widget';
+    }
+    return enabled && botUsername !== '' && (mode === 'widget' || mode === 'oidc');
+  }
+  return false;
+}
+
+async function canUnbindIdentity(db: Ctx['db'], user: Record<string, unknown>, identity: Record<string, unknown>): Promise<boolean> {
+  if (hasUsableLocalPassword(user)) return true;
+  const identities = await db.all<Record<string, unknown>>(
+    'SELECT * FROM user_oauth_identities WHERE user_id = ? ORDER BY id ASC',
+    [rowInt(user.id)],
+  );
+  for (const other of identities) {
+    if (rowInt(other.id) !== rowInt(identity.id) && (await isUsableExternalIdentity(db, other))) return true;
+  }
+  return false;
+}
 
 export function adminUser(row: Record<string, unknown>, balance?: string): Record<string, unknown> {
   const out: Record<string, unknown> = {
@@ -36,37 +115,41 @@ export async function adminListUsers(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['u.deleted_at IS NULL'];
   const params: unknown[] = [];
-  const userId = q(c, 'user_id').trim();
-  if (userId && Number(userId) > 0) {
+  const userIdParsed = parseUserQueryUint(q(c, 'user_id'), true);
+  if (!userIdParsed.ok) throw badRequest('error.user_id_invalid');
+  if (userIdParsed.value > 0) {
     where.push('u.id = ?');
-    params.push(Number(userId));
+    params.push(userIdParsed.value);
   }
   const keyword = q(c, 'keyword').trim();
   if (keyword) {
-    where.push('(u.email LIKE ? OR u.display_name LIKE ?)');
-    params.push(`%${keyword}%`, `%${keyword}%`);
+    const like = `%${keyword}%`;
+    where.push(
+      '(u.email LIKE ? OR u.display_name LIKE ? OR EXISTS (SELECT 1 FROM user_oauth_identities WHERE user_oauth_identities.user_id = u.id AND (user_oauth_identities.provider LIKE ? OR user_oauth_identities.provider_user_id LIKE ? OR user_oauth_identities.username LIKE ?)))',
+    );
+    params.push(like, like, like, like, like);
   }
   const status = q(c, 'status').trim();
   if (status) {
     where.push('u.status = ?');
     params.push(status);
   }
-  const createdFrom = q(c, 'created_from').trim();
+  const createdFrom = parseUserQueryTime(q(c, 'created_from'));
   if (createdFrom) {
     where.push('u.created_at >= ?');
     params.push(createdFrom);
   }
-  const createdTo = q(c, 'created_to').trim();
+  const createdTo = parseUserQueryTime(q(c, 'created_to'));
   if (createdTo) {
     where.push('u.created_at <= ?');
     params.push(createdTo);
   }
-  const lastLoginFrom = q(c, 'last_login_from').trim();
+  const lastLoginFrom = parseUserQueryTime(q(c, 'last_login_from'));
   if (lastLoginFrom) {
     where.push('u.last_login_at >= ?');
     params.push(lastLoginFrom);
   }
-  const lastLoginTo = q(c, 'last_login_to').trim();
+  const lastLoginTo = parseUserQueryTime(q(c, 'last_login_to'));
   if (lastLoginTo) {
     where.push('u.last_login_at <= ?');
     params.push(lastLoginTo);
@@ -74,13 +157,16 @@ export async function adminListUsers(c: Ctx): Promise<Response> {
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM users u WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
-  const sortByRaw = q(c, 'sort_by').trim().toLowerCase();
+  const sortByRaw = q(c, 'sort_by').trim();
   const sortOrder = q(c, 'sort_order').trim().toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-  const sortCol = ['created_at', 'last_login_at', 'total_spent', 'total_recharged'].includes(sortByRaw) ? sortByRaw : 'id';
+  let orderBy = 'u.id DESC';
+  if (sortByRaw === 'created_at') orderBy = `u.created_at ${sortOrder}, u.id DESC`;
+  else if (sortByRaw === 'last_login_at') orderBy = `(u.last_login_at IS NULL) ASC, u.last_login_at ${sortOrder}, u.id DESC`;
+  else if (sortByRaw === 'wallet_balance') orderBy = `COALESCE(w.balance, 0) ${sortOrder}, u.id DESC`;
   const rows = await c.db.all<Record<string, unknown>>(
     `SELECT u.*, COALESCE(w.balance, 0) AS wallet_balance FROM users u
      LEFT JOIN wallet_accounts w ON w.user_id = u.id AND w.deleted_at IS NULL
-     WHERE ${whereSql} ORDER BY u.${sortCol} ${sortOrder} LIMIT ? OFFSET ?`,
+     WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
   const items = rows.map((r) => adminUser(r, formatMoney(parseMoney(r.wallet_balance))));
@@ -88,7 +174,7 @@ export async function adminListUsers(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetUser(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseAdminParamId(c);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.user_not_found');
   const account = await ensureWalletAccount(c.db, id);
@@ -110,126 +196,265 @@ export async function adminGetUser(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdateUser(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseAdminParamId(c);
+  const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  for (const key of ['nickname', 'locale', 'status', 'email', 'password', 'admin_note']) {
+    if (body[key] !== undefined && body[key] !== null && typeof body[key] !== 'string') throw badRequest('error.bad_request');
+  }
+  if (body.email_verified !== undefined && body.email_verified !== null && typeof body.email_verified !== 'boolean') {
+    throw badRequest('error.bad_request');
+  }
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.user_not_found');
-  const body = await readJson<any>(c);
   const sets: string[] = [];
   const params: unknown[] = [];
-  if (body.nickname !== undefined || body.display_name !== undefined) {
-    sets.push('display_name = ?');
-    params.push(String(body.nickname ?? body.display_name ?? '').trim());
-  }
-  if (body.locale !== undefined) {
-    sets.push('locale = ?');
-    params.push(String(body.locale ?? 'zh-CN'));
-  }
-  if (body.status !== undefined) {
-    const status = String(body.status ?? '').trim();
-    if (!['active', 'disabled'].includes(status)) throw badRequest('error.bad_request');
-    sets.push('status = ?');
-    params.push(status);
-  }
-  if (body.email !== undefined) {
-    const email = String(body.email ?? '').trim().toLowerCase();
-    if (!email) throw badRequest('error.email_invalid');
+  let updated = false;
+  let revokeToken = false;
+  if (body.email !== undefined && body.email !== null) {
+    const email = normalizeAdminEmail(body.email);
     const dup = await c.db.get('SELECT id FROM users WHERE email = ? AND id <> ? AND deleted_at IS NULL', [email, id]);
     if (dup) throw new ApiError(400, 'error.email_exists');
-    sets.push('email = ?');
-    params.push(email);
+    if (email !== rowString(existing.email)) {
+      sets.push('email = ?');
+      params.push(email);
+      updated = true;
+    }
   }
-  if (body.password !== undefined && String(body.password ?? '') !== '') {
-    const hash = await hashPassword(String(body.password));
-    sets.push('password_hash = ?', 'token_version = token_version + 1');
-    params.push(hash);
+  if (body.nickname !== undefined && body.nickname !== null) {
+    const trimmed = String(body.nickname).trim();
+    if (trimmed !== '') {
+      if (!validAdminDisplayName(trimmed)) throw badRequest('error.nickname_invalid');
+      sets.push('display_name = ?');
+      params.push(trimmed);
+      updated = true;
+    }
   }
-  if (body.admin_note !== undefined) {
+  if (body.password !== undefined && body.password !== null) {
+    const trimmed = String(body.password).trim();
+    if (trimmed !== '') {
+      const hash = await hashPassword(trimmed);
+      sets.push('password_hash = ?');
+      params.push(hash);
+      updated = true;
+      revokeToken = true;
+    }
+  }
+  if (body.locale !== undefined && body.locale !== null) {
+    const trimmed = String(body.locale).trim();
+    if (trimmed !== '') {
+      sets.push('locale = ?');
+      params.push(trimmed);
+      updated = true;
+    }
+  }
+  if (body.status !== undefined && body.status !== null) {
+    const status = String(body.status).trim().toLowerCase();
+    if (status === 'active' || status === 'disabled') {
+      if (rowString(existing.status) !== status) {
+        sets.push('status = ?');
+        params.push(status);
+        updated = true;
+      }
+      if (status === 'disabled') revokeToken = true;
+    }
+  }
+  if (body.admin_note !== undefined && body.admin_note !== null) {
     sets.push('admin_note = ?');
-    params.push(String(body.admin_note ?? ''));
+    params.push(String(body.admin_note));
+    updated = true;
   }
-  if (body.email_verified !== undefined) {
-    sets.push('email_verified_at = ?');
-    params.push(body.email_verified ? new Date().toISOString() : null);
+  if (body.email_verified !== undefined && body.email_verified !== null) {
+    const verified = Boolean(body.email_verified);
+    const currentVerified = existing.email_verified_at;
+    if (verified) {
+      if (!currentVerified) {
+        sets.push('email_verified_at = ?');
+        params.push(new Date().toISOString());
+        updated = true;
+      }
+    } else if (currentVerified) {
+      sets.push('email_verified_at = ?');
+      params.push(null);
+      updated = true;
+    }
   }
-  if (sets.length) {
-    sets.push('updated_at = ?');
-    params.push(new Date().toISOString());
-    params.push(id);
-    await c.db.run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, params);
+  if (!updated) throw badRequest('error.bad_request');
+  const now = new Date().toISOString();
+  sets.push('updated_at = ?');
+  params.push(now);
+  if (revokeToken) {
+    sets.push('token_version = token_version + 1', 'token_invalid_before = ?');
+    params.push(now);
   }
+  params.push(id);
+  await c.db.run(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, params);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [id]);
-  const account = await ensureWalletAccount(c.db, id);
-  return ok(c, adminUser(row!, account.balance));
+  return ok(c, adminUser(row!));
 }
 
 export async function adminBatchUpdateUserStatus(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const ids: number[] = Array.isArray(body.user_ids) ? body.user_ids.map((x: any) => Number(x) || 0).filter((n: number) => n > 0) : [];
-  const status = String(body.status ?? '').trim();
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (!Array.isArray(body.user_ids) || typeof body.status !== 'string') throw badRequest('error.bad_request');
+  const ids: number[] = [];
+  for (const raw of body.user_ids) {
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || !Number.isSafeInteger(raw)) {
+      throw badRequest('error.bad_request');
+    }
+    ids.push(raw);
+  }
+  const status = body.status.trim().toLowerCase();
   if (!ids.length || !['active', 'disabled'].includes(status)) throw badRequest('error.bad_request');
   const now = new Date().toISOString();
-  for (const id of ids) {
-    await c.db.run('UPDATE users SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [status, now, id]);
+  const placeholders = ids.map(() => '?').join(', ');
+  if (status === 'disabled') {
+    await c.db.run(
+      `UPDATE users SET status = ?, updated_at = ?, token_invalid_before = ?, token_version = token_version + 1 WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      [status, now, now, ...ids],
+    );
+  } else {
+    await c.db.run(`UPDATE users SET status = ?, updated_at = ? WHERE id IN (${placeholders}) AND deleted_at IS NULL`, [status, now, ...ids]);
   }
   return ok(c, { updated: ids.length });
 }
 
 export async function adminSetUserMemberLevel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId) || Number(rawId) <= 0 || !Number.isSafeInteger(Number(rawId))) throw badRequest('error.bad_request');
+  const id = Number(rawId);
   const body = await readJson<any>(c);
-  const levelId = Number(body.member_level_id ?? 0) || 0;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  const rawLevel = body.member_level_id === undefined || body.member_level_id === null ? 0 : body.member_level_id;
+  if (typeof rawLevel !== 'number' || !Number.isInteger(rawLevel) || rawLevel < 0 || !Number.isSafeInteger(rawLevel)) {
+    throw badRequest('error.bad_request');
+  }
+  const levelId = rawLevel;
+  const user = await c.db.get<Record<string, unknown>>('SELECT id FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!user) throw new ApiError(500, 'error.user_member_level_update_failed');
   if (levelId > 0) {
     const level = await c.db.get('SELECT id FROM member_levels WHERE id = ? AND deleted_at IS NULL', [levelId]);
-    if (!level) throw new ApiError(400, 'error.member_level_not_found');
+    if (!level) throw new ApiError(404, 'error.member_level_not_found');
   }
   await c.db.run('UPDATE users SET member_level_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [
     levelId,
     new Date().toISOString(),
     id,
   ]);
-  const row = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [id]);
-  if (!row) throw new ApiError(404, 'error.user_not_found');
-  return ok(c, adminUser(row));
+  return ok(c, { updated: true });
 }
 
 export async function adminUnbindUserOAuth(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseAdminParamId(c);
   const provider = (c.params.provider || '').toLowerCase();
   if (!['telegram', 'google'].includes(provider)) throw badRequest('error.bad_request');
-  await c.db.run('DELETE FROM user_oauth_identities WHERE user_id = ? AND provider = ?', [id, provider]);
-  return ok(c, null);
+  const user = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!user) throw new ApiError(404, 'error.user_not_found');
+  if (rowString(user.status).toLowerCase() !== 'active') throw new ApiError(400, 'error.user_disabled');
+  const identity = await c.db.get<Record<string, unknown>>(
+    'SELECT * FROM user_oauth_identities WHERE user_id = ? AND provider = ?',
+    [id, provider],
+  );
+  if (!identity) throw new ApiError(400, provider === 'telegram' ? 'error.telegram_not_bound' : 'error.google_not_bound');
+  if (!(await canUnbindIdentity(c.db, user, identity))) {
+    throw new ApiError(400, provider === 'telegram' ? 'error.telegram_unbind_requires_email' : 'error.google_unbind_locked');
+  }
+  await c.db.run('DELETE FROM user_oauth_identities WHERE id = ?', [rowInt(identity.id)]);
+  return ok(c, { unbound: true });
 }
 
 export async function adminResetUser2FA(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseAdminParamId(c);
+  const user = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!user) throw new ApiError(404, 'error.user_not_found');
+  if (!user.totp_enabled_at) throw new ApiError(400, 'error.totp_not_enabled');
+  const now = new Date().toISOString();
   await c.db.run(
-    `UPDATE users SET totp_secret = '', totp_enabled_at = NULL, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = '', updated_at = ? WHERE id = ?`,
-    [new Date().toISOString(), id],
+    `UPDATE users SET totp_secret = '', totp_enabled_at = NULL, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = '', token_version = token_version + 1, token_invalid_before = ?, updated_at = ? WHERE id = ?`,
+    [now, now, id],
   );
   return ok(c, null);
 }
 
+function decodeScopeRefIds(raw: unknown): number[] | null {
+  const text = rowString(raw).trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return null;
+    const ids: number[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'number' || !Number.isInteger(item) || item < 0) return null;
+      ids.push(item);
+    }
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
 export async function adminGetUserCouponUsages(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
-  const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT cu.*, c.code AS coupon_code, c.type AS coupon_type, c.value AS coupon_value
-     FROM coupon_usages cu LEFT JOIN coupons c ON c.id = cu.coupon_id
-     WHERE cu.user_id = ? AND cu.deleted_at IS NULL ORDER BY cu.id DESC LIMIT 200`,
+  const id = parseAdminParamId(c);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
+  const countRow = await c.db.get<{ total: unknown }>(
+    'SELECT COUNT(*) AS total FROM coupon_usages WHERE deleted_at IS NULL AND user_id = ?',
     [id],
   );
-  return ok(
-    c,
-    rows.map((r) => ({
-      id: rowInt(r.id),
-      coupon_id: rowInt(r.coupon_id),
-      coupon_code: rowString(r.coupon_code),
-      coupon_type: rowString(r.coupon_type),
-      coupon_value: formatMoney(parseMoney(r.coupon_value)),
-      order_id: rowInt(r.order_id),
-      discount_amount: formatMoney(parseMoney(r.discount_amount)),
-      created_at: rowTime(r.created_at),
-    })),
+  const total = rowInt(countRow?.total);
+  const usages = await c.db.all<Record<string, unknown>>(
+    'SELECT * FROM coupon_usages WHERE deleted_at IS NULL AND user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
+    [id, pageSize, offset],
   );
+  const couponIds = Array.from(new Set(usages.map((u) => rowInt(u.coupon_id)).filter((cid) => cid > 0)));
+  const coupons = new Map<number, Record<string, unknown>>();
+  if (couponIds.length) {
+    const rows = await c.db.all<Record<string, unknown>>(
+      `SELECT * FROM coupons WHERE deleted_at IS NULL AND id IN (${couponIds.map(() => '?').join(', ')})`,
+      couponIds,
+    );
+    for (const row of rows) coupons.set(rowInt(row.id), row);
+  }
+  const couponScopeIds = new Map<number, number[] | null>();
+  const productIds = new Set<number>();
+  for (const [couponId, coupon] of coupons) {
+    const scopeIds = decodeScopeRefIds(coupon.scope_ref_ids);
+    couponScopeIds.set(couponId, scopeIds);
+    if (scopeIds) for (const pid of scopeIds) productIds.add(pid);
+  }
+  const scopeProducts = new Map<number, { id: number; title: unknown }>();
+  if (productIds.size) {
+    const ids = Array.from(productIds);
+    const rows = await c.db.all<Record<string, unknown>>(
+      `SELECT id, title_json FROM products WHERE deleted_at IS NULL AND id IN (${ids.map(() => '?').join(', ')})`,
+      ids,
+    );
+    for (const row of rows) scopeProducts.set(rowInt(row.id), { id: rowInt(row.id), title: rowJson(row.title_json, {}) });
+  }
+  const items = usages.map((usage) => {
+    const couponId = rowInt(usage.coupon_id);
+    const coupon = coupons.get(couponId);
+    const scopeIds = coupon ? couponScopeIds.get(couponId) ?? null : null;
+    let products: Array<{ id: number; title: unknown }> | null = null;
+    if (scopeIds && scopeIds.length > 0) {
+      products = [];
+      for (const pid of scopeIds) {
+        const product = scopeProducts.get(pid);
+        if (product) products.push(product);
+      }
+    }
+    return {
+      id: rowInt(usage.id),
+      coupon_id: couponId,
+      coupon_code: coupon ? rowString(coupon.code) : '',
+      coupon_type: coupon ? rowString(coupon.type) : '',
+      order_id: rowInt(usage.order_id),
+      discount_amount: formatMoney(parseMoney(usage.discount_amount)),
+      created_at: rowTime(usage.created_at),
+      scope_ref_ids: scopeIds,
+      scope_products: products,
+    };
+  });
+  return okPage(c, items, buildPagination(page, pageSize, total));
 }
 
 // ---------- Wallet admin ----------
@@ -825,28 +1050,49 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
 
 export async function adminListUserLoginLogs(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
-  const where = ['deleted_at IS NULL'];
+  const where: string[] = [];
   const params: unknown[] = [];
-  const userId = q(c, 'user_id').trim();
-  if (userId && Number(userId) > 0) {
+  const userIdParsed = parseUserQueryUint(q(c, 'user_id'), false);
+  if (!userIdParsed.ok) throw badRequest('error.bad_request');
+  if (userIdParsed.value > 0) {
     where.push('user_id = ?');
-    params.push(Number(userId));
+    params.push(userIdParsed.value);
   }
   const email = q(c, 'email').trim();
   if (email) {
-    where.push('email LIKE ?');
-    params.push(`%${email}%`);
+    where.push('email = ?');
+    params.push(email);
   }
   const status = q(c, 'status').trim();
   if (status) {
     where.push('status = ?');
     params.push(status);
   }
-  const whereSql = where.join(' AND ');
-  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM user_login_logs WHERE ${whereSql}`, params);
+  const failReason = q(c, 'fail_reason').trim();
+  if (failReason) {
+    where.push('fail_reason = ?');
+    params.push(failReason);
+  }
+  const clientIp = q(c, 'client_ip').trim();
+  if (clientIp) {
+    where.push('client_ip = ?');
+    params.push(clientIp);
+  }
+  const createdFrom = parseUserQueryTime(q(c, 'created_from'));
+  if (createdFrom) {
+    where.push('created_at >= ?');
+    params.push(createdFrom);
+  }
+  const createdTo = parseUserQueryTime(q(c, 'created_to'));
+  if (createdTo) {
+    where.push('created_at <= ?');
+    params.push(createdTo);
+  }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM user_login_logs ${whereSql}`, params);
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT * FROM user_login_logs WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    `SELECT * FROM user_login_logs ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
   return okPage(
@@ -860,6 +1106,7 @@ export async function adminListUserLoginLogs(c: Ctx): Promise<Response> {
       client_ip: rowString(r.client_ip),
       user_agent: rowString(r.user_agent),
       login_source: rowString(r.login_source),
+      request_id: rowString(r.request_id),
       created_at: rowTime(r.created_at),
     })),
     buildPagination(page, pageSize, total),

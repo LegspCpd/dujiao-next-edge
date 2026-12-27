@@ -396,9 +396,10 @@ export class Router {
 }
 
 export function errorToResponse(c: Ctx, err: unknown): Response {
+  const baseHeaders: Record<string, string> = c.admin?.viaApiToken ? { 'Cache-Control': 'no-store' } : {};
   if (err instanceof ApiError) {
     let msg = err.message.startsWith('error.') || err.message.includes('.') ? t(c.locale, err.message) : err.message;
-    const headers: Record<string, string> = { ...(err.headers || {}) };
+    const headers: Record<string, string> = { ...baseHeaders, ...(err.headers || {}) };
     if (err.retryAfter > 0) {
       msg = `${msg} (${err.retryAfter}s)`;
       headers['Retry-After'] = String(err.retryAfter);
@@ -407,7 +408,7 @@ export function errorToResponse(c: Ctx, err: unknown): Response {
   }
   const message = err instanceof Error ? err.message : String(err);
   console.error('[unhandled]', c.requestId, c.method, c.url.pathname, message, err instanceof Error ? err.stack : '');
-  return fail(c, 500, t(c.locale, 'error.internal_error'));
+  return fail(c, 500, t(c.locale, 'error.internal_error'), 200, undefined, baseHeaders);
 }
 
 export function createBaseCtx(opts: {

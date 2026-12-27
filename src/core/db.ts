@@ -87,6 +87,44 @@ export function jsonParam(value: unknown): string {
   return JSON.stringify(value ?? null);
 }
 
+export const SEARCH_LOCALES = ['zh-CN', 'zh-TW', 'en-US'];
+
+export function jsonTextExpr(dialect: Dialect, column: string, key: string): string {
+  if (dialect === 'postgres') return `(${column}::jsonb ->> '${key}')`;
+  return `json_extract(${column}, '$."${key}"')`;
+}
+
+export function jsonArrayLengthExpr(dialect: Dialect, column: string): string {
+  if (dialect === 'postgres') return `jsonb_array_length(COALESCE(${column}::jsonb, '[]'::jsonb))`;
+  return `json_array_length(COALESCE(${column}, '[]'))`;
+}
+
+export function localizedLikeCondition(
+  dialect: Dialect,
+  plainColumns: string[],
+  jsonColumns: string[],
+  like: string,
+): { sql: string; params: unknown[] } {
+  const op = dialect === 'postgres' ? 'ILIKE' : 'LIKE';
+  const parts: string[] = [];
+  const params: unknown[] = [];
+  for (const column of plainColumns) {
+    const trimmed = column.trim();
+    if (!trimmed) continue;
+    parts.push(`${trimmed} ${op} ?`);
+    params.push(like);
+  }
+  for (const column of jsonColumns) {
+    const trimmed = column.trim();
+    if (!trimmed) continue;
+    for (const key of SEARCH_LOCALES) {
+      parts.push(`${jsonTextExpr(dialect, trimmed, key)} ${op} ?`);
+      params.push(like);
+    }
+  }
+  return { sql: parts.join(' OR '), params };
+}
+
 export function guardSql(dialect: Dialect, conditionSql: string): string {
   if (dialect === 'sqlite') {
     return `INSERT INTO _tx_guard(ok) SELECT CASE WHEN (${conditionSql}) THEN 1 ELSE 0 END`;

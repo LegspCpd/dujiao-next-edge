@@ -160,6 +160,10 @@ function parseSchema(schemaJson: unknown): { fields: ManualFormField[]; normaliz
   return { fields, normalized: { fields: normalizedFields } };
 }
 
+export function normalizeManualFormSchema(schemaJson: unknown): Record<string, unknown> {
+  return parseSchema(schemaJson).normalized;
+}
+
 function sanitizeText(text: string): string {
   return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }

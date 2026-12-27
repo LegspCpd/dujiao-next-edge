@@ -1,4 +1,5 @@
 import { optionalUser, requireUser } from '../../core/auth';
+import { guestReadRateLimit, guestWriteRateLimit } from '../../core/ratelimit';
 import { verifyCaptcha } from '../../core/captcha';
 import { base64UrlDecode, fromUtf8 } from '../../core/crypto';
 import { rowInt, rowTime, type Db } from '../../core/db';
@@ -419,12 +420,14 @@ export function registerOrderRoutes(router: Router): void {
   router.get('/api/v1/orders/:order_no/fulfillment/download', downloadUserFulfillment, [requireUser()]);
   router.post('/api/v1/orders/:order_no/cancel', cancelUserOrder, [requireUser()]);
 
-  router.get('/api/v1/guest/orders', listGuestOrders);
-  router.post('/api/v1/guest/orders/preview', previewGuestOrder);
-  router.post('/api/v1/guest/orders', createGuestOrder);
-  router.post('/api/v1/guest/orders/create-and-pay', createGuestOrderAndPay);
-  router.get('/api/v1/guest/orders/:order_no', getGuestOrder);
-  router.get('/api/v1/guest/orders/:order_no/fulfillment/download', downloadGuestFulfillment);
+  const guestRead = [guestReadRateLimit()];
+  const guestWrite = [guestWriteRateLimit()];
+  router.get('/api/v1/guest/orders', listGuestOrders, guestRead);
+  router.post('/api/v1/guest/orders/preview', previewGuestOrder, guestRead);
+  router.post('/api/v1/guest/orders', createGuestOrder, guestWrite);
+  router.post('/api/v1/guest/orders/create-and-pay', createGuestOrderAndPay, guestWrite);
+  router.get('/api/v1/guest/orders/:order_no', getGuestOrder, guestRead);
+  router.get('/api/v1/guest/orders/:order_no/fulfillment/download', downloadGuestFulfillment, guestRead);
 }
 
 export { optionalUser, jsonResponse };

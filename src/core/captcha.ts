@@ -12,36 +12,80 @@ export interface CaptchaConfig {
   provider: string;
   turnstile_site_key: string;
   turnstile_secret_key: string;
+  turnstile_verify_url: string;
+  turnstile_timeout_ms: number;
   scenes: string[];
-  image: { width: number; height: number; length: number; noise_count: number; show_line: boolean };
+  image: {
+    width: number;
+    height: number;
+    length: number;
+    noise_count: number;
+    show_line: boolean;
+    expire_seconds: number;
+    max_store: number;
+  };
+}
+
+const CAPTCHA_SCENES = ['login', 'register_send_code', 'reset_send_code', 'guest_create_order', 'gift_card_redeem'];
+const DEFAULT_TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+
+function intOr(value: unknown, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.trunc(n);
+}
+
+function parseShowLine(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value > 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed === 'true' || trimmed === '1') return true;
+    if (trimmed === 'false' || trimmed === '0') return false;
+  }
+  return true;
 }
 
 export async function loadCaptchaConfig(c: Ctx): Promise<CaptchaConfig> {
   const raw = await getCaptchaConfig(c.db);
-  const image = raw.image ?? {};
-  const turnstile = raw.turnstile ?? {};
+  const image = raw.image && typeof raw.image === 'object' ? (raw.image as Record<string, unknown>) : {};
+  const turnstile = raw.turnstile && typeof raw.turnstile === 'object' ? (raw.turnstile as Record<string, unknown>) : {};
   const scenesRaw = raw.scenes;
-  let scenes: string[] = [];
+  const scenes: string[] = [];
   if (Array.isArray(scenesRaw)) {
-    scenes = scenesRaw.map(String);
-  } else if (scenesRaw && typeof scenesRaw === 'object') {
-    for (const [key, value] of Object.entries(scenesRaw as Record<string, unknown>)) {
-      if (parseBool(value, false)) scenes.push(key);
+    for (const s of scenesRaw) {
+      const key = String(s).trim().toLowerCase();
+      if (CAPTCHA_SCENES.includes(key) && !scenes.includes(key)) scenes.push(key);
     }
-  } else {
-    scenes = ['login', 'register_send_code', 'reset_send_code', 'guest_create_order', 'gift_card_redeem'];
+  } else if (scenesRaw && typeof scenesRaw === 'object') {
+    for (const key of CAPTCHA_SCENES) {
+      if (parseBool((scenesRaw as Record<string, unknown>)[key], false)) scenes.push(key);
+    }
   }
+  let provider = String(raw.provider || 'none').trim().toLowerCase();
+  if (!['image', 'turnstile', 'none'].includes(provider)) provider = 'none';
+  const length = intOr(image.length, 5);
+  const width = intOr(image.width, 240);
+  const height = intOr(image.height, 80);
+  const noise = intOr(image.noise_count, 2);
+  const expire = intOr(image.expire_seconds, 300);
+  const maxStore = intOr(image.max_store, 10240);
+  const timeout = intOr(turnstile.timeout_ms, 2000);
   return {
-    provider: String(raw.provider || 'none').toLowerCase(),
-    turnstile_site_key: String(turnstile.site_key || raw.turnstile_site_key || raw.site_key || ''),
-    turnstile_secret_key: String(turnstile.secret_key || raw.turnstile_secret_key || raw.secret_key || ''),
+    provider,
+    turnstile_site_key: String(turnstile.site_key || raw.turnstile_site_key || raw.site_key || '').trim(),
+    turnstile_secret_key: String(turnstile.secret_key || raw.turnstile_secret_key || raw.secret_key || '').trim(),
+    turnstile_verify_url: String(turnstile.verify_url || '').trim() || DEFAULT_TURNSTILE_VERIFY_URL,
+    turnstile_timeout_ms: timeout > 0 ? timeout : 2000,
     scenes,
     image: {
-      width: Number(image.width ?? 240),
-      height: Number(image.height ?? 80),
-      length: Number(image.length ?? 5),
-      noise_count: Number(image.noise_count ?? 2),
-      show_line: parseBool(image.show_line, true),
+      width: width >= 100 ? width : 240,
+      height: height >= 40 ? height : 80,
+      length: length >= 4 && length <= 8 ? length : 5,
+      noise_count: noise >= 0 ? noise : 2,
+      show_line: parseShowLine(image.show_line),
+      expire_seconds: expire >= 30 && expire <= 3600 ? expire : 300,
+      max_store: maxStore >= 100 ? maxStore : 10240,
     },
   };
 }
@@ -57,7 +101,7 @@ export async function generateImageCaptcha(c: Ctx): Promise<{ captcha_id: string
   let code = '';
   for (let i = 0; i < len; i++) code += CAPTCHA_CHARS[bytes[i] % CAPTCHA_CHARS.length];
   const id = randomHex(16);
-  await c.cache.set(`captcha:image:${id}`, code.toLowerCase(), 300);
+  await c.cache.set(`captcha:image:${id}`, code.toLowerCase(), cfg.image.expire_seconds);
   const svg = renderCaptchaSvg(code, cfg.image.width, cfg.image.height, cfg.image.noise_count, cfg.image.show_line);
   return { captcha_id: id, image_base64: `data:image/svg+xml;base64,${base64Encode(new TextEncoder().encode(svg))}` };
 }
@@ -90,8 +134,8 @@ function renderCaptchaSvg(code: string, width: number, height: number, noise: nu
 
 export async function verifyCaptcha(c: Ctx, scene: string, payload: CaptchaPayload | undefined): Promise<void> {
   const cfg = await loadCaptchaConfig(c);
-  if (cfg.provider === 'none' || !cfg.provider) return;
-  if (!cfg.scenes.includes(scene)) return;
+  const sceneKey = String(scene || '').trim().toLowerCase();
+  if (!cfg.scenes.includes(sceneKey)) return;
   const p = payload || {};
   if (cfg.provider === 'image') {
     const id = (p.captcha_id || '').trim();
@@ -106,19 +150,26 @@ export async function verifyCaptcha(c: Ctx, scene: string, payload: CaptchaPaylo
   if (cfg.provider === 'turnstile') {
     const token = (p.turnstile_token || '').trim();
     if (!token) throw new ApiError(400, 'error.captcha_required');
-    if (!cfg.turnstile_secret_key) throw new ApiError(500, 'error.captcha_config_invalid');
+    if (!cfg.turnstile_secret_key || !cfg.turnstile_verify_url) {
+      throw new ApiError(500, 'error.captcha_config_invalid');
+    }
+    const timeout = cfg.turnstile_timeout_ms < 500 || cfg.turnstile_timeout_ms > 10000 ? 2000 : cfg.turnstile_timeout_ms;
     const form = new URLSearchParams({ secret: cfg.turnstile_secret_key, response: token });
-    const ip = c.request.headers.get('CF-Connecting-IP');
-    if (ip) form.set('remoteip', ip);
-    let ok = false;
+    if (c.ip) form.set('remoteip', c.ip);
+    let data: any;
     try {
-      const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
-      const data: any = await res.json();
-      ok = Boolean(data?.success);
+      const res = await fetch(cfg.turnstile_verify_url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form,
+        signal: AbortSignal.timeout(timeout),
+      });
+      data = await res.json();
     } catch {
       throw new ApiError(500, 'error.captcha_verify_failed');
     }
-    if (!ok) throw new ApiError(400, 'error.captcha_invalid');
+    if (!data?.success) throw new ApiError(400, 'error.captcha_invalid');
     return;
   }
+  throw new ApiError(500, 'error.captcha_config_invalid');
 }

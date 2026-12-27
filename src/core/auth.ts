@@ -10,8 +10,10 @@ import {
   type UserAuth,
 } from './http';
 import { t } from './i18n';
+import { adminApiTokenRateLimit } from './ratelimit';
 import { BUILTIN_ROLE_SEEDS } from './rbac-seeds';
 import { serverConfig } from './runtime';
+import { getSetting } from './settings';
 
 // ---------- Password policy ----------
 
@@ -348,6 +350,37 @@ function ipAllowedByWhitelist(entries: string[], source: string): boolean {
   return matched;
 }
 
+async function recordAdminApiTokenAudit(
+  c: Ctx,
+  admin: AdminAuth,
+  tokenId: number,
+  detail: Record<string, unknown>,
+): Promise<void> {
+  try {
+    const id = await c.db.nextId('authz_audit_logs');
+    await c.db.run(
+      `INSERT INTO authz_audit_logs (id, operator_admin_id, operator_username, target_admin_id, target_username, action, role, object, method, request_id, detail_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        admin.adminId,
+        admin.username,
+        admin.adminId,
+        '',
+        'admin_api_token_request',
+        '',
+        String(c.state.routePattern || c.url.pathname),
+        c.method,
+        c.requestId,
+        JSON.stringify(detail),
+        new Date().toISOString(),
+      ],
+    );
+  } catch (err) {
+    console.error('[authz:api-token-audit]', err);
+  }
+}
+
 async function authenticateAdminApiToken(c: Ctx, secret: string): Promise<AdminAuth | null> {
   if (secret.length !== API_TOKEN_PREFIX.length + 64 || !secret.startsWith(API_TOKEN_PREFIX)) return null;
   const hexPart = secret.slice(API_TOKEN_PREFIX.length);
@@ -369,16 +402,7 @@ async function authenticateAdminApiToken(c: Ctx, secret: string): Promise<AdminA
   if (invalidBefore && createdAt && new Date(createdAt).getTime() <= new Date(invalidBefore).getTime()) return null;
   const totpEnabledAt = rowTime(adminRow.totp_enabled_at);
   if (totpEnabledAt && createdAt && new Date(createdAt).getTime() <= new Date(totpEnabledAt).getTime()) return null;
-  const whitelist = rowJson<unknown>(token.ip_whitelist, []);
-  const entries = Array.isArray(whitelist) ? whitelist.map((x) => String(x)) : [];
-  const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
-  if (!ipAllowedByWhitelist(entries, sourceIp)) throw new ApiError(403, 'error.admin_api_token_ip_forbidden');
-  const routeKey = `${String(c.state.routeMethod || c.method).toUpperCase()} ${String(c.state.routePattern || c.url.pathname)}`;
-  if (!API_TOKEN_BUSINESS_ROUTES.has(routeKey) && !API_TOKEN_FINANCIAL_ROUTES.has(routeKey)) {
-    throw forbidden('error.forbidden');
-  }
-  await c.db.run('UPDATE admin_api_tokens SET last_used_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(token.id)]);
-  return {
+  const admin: AdminAuth = {
     adminId: rowInt(adminRow.id),
     username: rowString(adminRow.username),
     tokenVersion: rowInt(adminRow.token_version),
@@ -387,6 +411,21 @@ async function authenticateAdminApiToken(c: Ctx, secret: string): Promise<AdminA
     viaApiToken: true,
     apiTokenId: rowInt(token.id),
   };
+  const whitelist = rowJson<unknown>(token.ip_whitelist, []);
+  const entries = Array.isArray(whitelist) ? whitelist.map((x) => String(x)) : [];
+  const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
+  if (!ipAllowedByWhitelist(entries, sourceIp)) {
+    await recordAdminApiTokenAudit(c, admin, admin.apiTokenId!, {
+      token_id: admin.apiTokenId,
+      http_status: 403,
+      status_code: 403,
+      client_ip: sourceIp,
+      denial_reason: 'ip_not_allowed',
+    });
+    throw new ApiError(403, 'error.admin_api_token_ip_forbidden', 403);
+  }
+  await c.db.run('UPDATE admin_api_tokens SET last_used_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(token.id)]);
+  return admin;
 }
 
 export function requireAdmin(): Middleware {
@@ -398,10 +437,39 @@ export function requireAdmin(): Middleware {
     const parts = header.split(' ');
     if (parts.length !== 2 || parts[0] !== 'Bearer') throw unauthorized('error.auth_header_invalid');
     if (parts[1].startsWith(API_TOKEN_PREFIX)) {
+      const preLimited = await adminApiTokenRateLimit(false)(c, async () => new Response(null, { status: 204 }));
+      if (preLimited.status === 429) return preLimited;
       const apiAdmin = await authenticateAdminApiToken(c, parts[1]);
       if (!apiAdmin) throw unauthorized('error.token_invalid');
       c.admin = apiAdmin;
-      return next();
+      const postLimited = await adminApiTokenRateLimit(true)(c, async () => new Response(null, { status: 204 }));
+      if (postLimited.status === 429) return postLimited;
+      const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
+      let res: Response | null = null;
+      let failure: unknown = null;
+      try {
+        res = await next();
+      } catch (err) {
+        failure = err;
+      }
+      const isGet = c.method.toUpperCase() === 'GET';
+      const errStatus = failure instanceof ApiError ? failure.httpStatus : failure ? 500 : 0;
+      const errCode = failure instanceof ApiError ? failure.statusCode : failure ? 500 : 0;
+      const httpStatus = res ? res.status : errStatus;
+      const forbidden = httpStatus === 403 || errCode === 403;
+      if (!isGet || forbidden) {
+        await recordAdminApiTokenAudit(c, apiAdmin, apiAdmin.apiTokenId!, {
+          token_id: apiAdmin.apiTokenId,
+          http_status: httpStatus,
+          status_code: errCode,
+          client_ip: sourceIp,
+          denial_reason: '',
+        });
+      }
+      if (failure) throw failure;
+      const headers = new Headers(res!.headers);
+      headers.set('Cache-Control', 'no-store');
+      return new Response(res!.body, { status: res!.status, headers });
     }
     const claims = await verifyJwt(parts[1], cfg.jwtSecret);
     if (!claims || !claims.admin_id) throw unauthorized('error.token_invalid');
@@ -553,13 +621,66 @@ export async function enforceAdmin(c: Ctx, adminId: number, path: string, method
   return false;
 }
 
+const PAYMENT_PROTECTED_ROUTES = new Set<string>([
+  'GET /api/v1/admin/affiliates/commissions',
+  'GET /api/v1/admin/affiliates/withdraws',
+  'POST /api/v1/admin/affiliates/withdraws/:id/reject',
+  'POST /api/v1/admin/affiliates/withdraws/:id/pay',
+  'GET /api/v1/admin/resellers/operations/finance',
+  'GET /api/v1/admin/resellers/ledger-entries',
+  'GET /api/v1/admin/resellers/balance-accounts',
+  'GET /api/v1/admin/resellers/withdraws',
+  'POST /api/v1/admin/resellers/withdraws/:id/reject',
+  'POST /api/v1/admin/resellers/withdraws/:id/pay',
+  'POST /api/v1/admin/payment-channels',
+  'GET /api/v1/admin/payment-channels',
+  'GET /api/v1/admin/payment-channels/checkout-default',
+  'PUT /api/v1/admin/payment-channels/checkout-default',
+  'GET /api/v1/admin/payment-channels/:id',
+  'POST /api/v1/admin/payment-channels/:id/wechatpay-public-key-test',
+  'PUT /api/v1/admin/payment-channels/:id',
+  'DELETE /api/v1/admin/payment-channels/:id',
+  'GET /api/v1/admin/payments',
+  'GET /api/v1/admin/payments/export',
+  'GET /api/v1/admin/payments/:id',
+  'POST /api/v1/admin/orders/:id/manual-confirm-payment',
+  'GET /api/v1/admin/users/:id/wallet',
+  'GET /api/v1/admin/users/:id/wallet/transactions',
+  'POST /api/v1/admin/users/:id/wallet/adjust',
+  'GET /api/v1/admin/wallet/recharges',
+  'GET /api/v1/admin/wallet/recharges/:id',
+  'POST /api/v1/admin/wallet/recharges/:id/manual-confirm-payment',
+  'POST /api/v1/admin/wallet/recharges/:id/manual-refund',
+]);
+
+const COMPLIANCE_SETTING_KEY = 'compliance.acknowledgement.v1';
+
+async function enforcePaymentCompliance(c: Ctx): Promise<void> {
+  const value = await getSetting(c.db, COMPLIANCE_SETTING_KEY);
+  if (value && value.acknowledged === true) return;
+  if (c.admin?.isSuper) throw new ApiError(403, 'compliance_required');
+  throw new ApiError(403, 'compliance_required_by_super_admin');
+}
+
 export function requireAdminRbac(): Middleware {
   return async (c, next) => {
     if (!c.admin) throw unauthorized('error.unauthorized');
-    if (c.admin.isSuper) return next();
     const resource = String(c.state.routePattern || c.url.pathname);
-    const allowed = await enforceAdmin(c, c.admin.adminId, resource, c.method);
-    if (!allowed) throw forbidden('error.forbidden');
+    if (!c.admin.isSuper) {
+      const allowed = await enforceAdmin(c, c.admin.adminId, resource, c.method);
+      if (!allowed) throw forbidden('error.forbidden');
+    }
+    const routeKey = `${String(c.state.routeMethod || c.method).toUpperCase()} ${resource}`;
+    if (c.admin.viaApiToken) {
+      if (API_TOKEN_FINANCIAL_ROUTES.has(routeKey)) {
+        await enforcePaymentCompliance(c);
+      } else if (!API_TOKEN_BUSINESS_ROUTES.has(routeKey)) {
+        throw new ApiError(403, 'error.admin_api_token_access', 403);
+      }
+    }
+    if (PAYMENT_PROTECTED_ROUTES.has(routeKey)) {
+      await enforcePaymentCompliance(c);
+    }
     return next();
   };
 }

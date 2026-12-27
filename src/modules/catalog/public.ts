@@ -1,4 +1,4 @@
-import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { localizedLikeCondition, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { buildPagination, notFound, ok, okPage, pageParams, q, qInt, type Ctx, type Router } from '../../core/http';
 import { cmpMoney, formatMoney, moneyStr, parseMoney, percentOf, subMoney } from '../../core/money';
 import {
@@ -259,7 +259,7 @@ export async function loadSkusForProducts(db: Db, productIds: number[], onlyActi
   return out;
 }
 
-function resolveLegacyStockTargetSkuIndex(skus: SkuRow[]): number {
+export function resolveLegacyStockTargetSkuIndex(skus: SkuRow[]): number {
   if (!skus.length) return -1;
   let firstActiveIdx = -1;
   for (let idx = 0; idx < skus.length; idx++) {
@@ -449,17 +449,83 @@ export interface DecorateOptions {
   resellerDisplay?: boolean;
 }
 
+async function decorateUpstreamStock(
+  db: Db,
+  product: ProductRow,
+): Promise<{ displayType: string; manualAvailable: number; autoAvailable: number; stockStatus: string }> {
+  const mapping = await db.get<Record<string, unknown>>(
+    'SELECT * FROM product_mappings WHERE local_product_id = ? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
+    [product.id],
+  );
+  if (!mapping) {
+    return { displayType: 'manual', manualAvailable: 0, autoAvailable: 0, stockStatus: 'in_stock' };
+  }
+  const displayType = rowString(mapping.upstream_fulfillment_type) === 'auto' ? 'auto' : 'manual';
+  const skuMappings = await db.all<Record<string, unknown>>(
+    'SELECT * FROM sku_mappings WHERE product_mapping_id = ? AND deleted_at IS NULL',
+    [rowInt(mapping.id)],
+  );
+  if (!skuMappings.length) {
+    return { displayType, manualAvailable: 0, autoAvailable: 0, stockStatus: 'in_stock' };
+  }
+  const byLocal = new Map<number, Record<string, unknown>>();
+  for (const sm of skuMappings) byLocal.set(rowInt(sm.local_sku_id), sm);
+  let hasUnlimited = false;
+  let totalStock = 0;
+  let hasActiveMapping = false;
+  for (const sku of product.skus) {
+    const sm = byLocal.get(sku.id);
+    if (!sm || !rowBool(sm.upstream_is_active)) {
+      sku.upstream_stock = 0;
+      continue;
+    }
+    hasActiveMapping = true;
+    const stock = rowInt(sm.upstream_stock);
+    sku.upstream_stock = stock;
+    if (displayType === 'auto') {
+      sku.auto_stock_available = stock === STOCK_UNLIMITED ? STOCK_UNLIMITED : stock;
+    } else {
+      sku.manual_stock_total = stock === STOCK_UNLIMITED ? STOCK_UNLIMITED : stock;
+    }
+    if (stock === STOCK_UNLIMITED) hasUnlimited = true;
+    else totalStock += stock;
+  }
+  if (!hasActiveMapping) {
+    return { displayType, manualAvailable: 0, autoAvailable: 0, stockStatus: 'out_of_stock' };
+  }
+  if (hasUnlimited) {
+    return {
+      displayType,
+      manualAvailable: displayType === 'auto' ? 0 : STOCK_UNLIMITED,
+      autoAvailable: displayType === 'auto' ? STOCK_UNLIMITED : 0,
+      stockStatus: 'unlimited',
+    };
+  }
+  return {
+    displayType,
+    manualAvailable: displayType === 'auto' ? 0 : totalStock,
+    autoAvailable: displayType === 'auto' ? totalStock : 0,
+    stockStatus: stockStatusOf(totalStock),
+  };
+}
+
 export async function decorateProduct(db: Db, product: ProductRow, opts: DecorateOptions = {}) {
   const resellerDisplay = Boolean(opts.resellerDisplay);
   const mode = normalizeStockDisplayMode(product.stock_display_mode);
   const activeSkus = product.skus.filter((s) => s.is_active);
-  const fulfillmentType = product.fulfillment_type || 'manual';
+  let fulfillmentType = product.fulfillment_type || 'manual';
 
   let manualAvailable = 0;
   let autoAvailable = 0;
   let stockStatus = 'in_stock';
 
-  if (fulfillmentType === 'manual') {
+  if (fulfillmentType === 'upstream') {
+    const upstream = await decorateUpstreamStock(db, product);
+    fulfillmentType = upstream.displayType;
+    manualAvailable = upstream.manualAvailable;
+    autoAvailable = upstream.autoAvailable;
+    stockStatus = upstream.stockStatus;
+  } else if (fulfillmentType === 'manual') {
     let hasActiveSku = false;
     let hasUnlimitedSku = false;
     let skuRemaining = 0;
@@ -550,7 +616,7 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
       manual_stock_total: maskStockInt(mode, sku.manual_stock_total),
       manual_stock_sold: maskSoldCount(mode, sku.manual_stock_sold),
       auto_stock_available: maskStockInt(mode, sku.auto_stock_available),
-      upstream_stock: 0,
+      upstream_stock: maskStockInt(mode, sku.upstream_stock),
       stock_status: skuStatus,
       stock_display_mode: skuDisp.mode,
       stock_display: skuDisp.display,
@@ -603,7 +669,9 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
     stock_status: stockStatus,
     is_sold_out: stockStatus === 'out_of_stock',
     ...(channelIds.length ? { payment_channel_ids: channelIds } : {}),
-    ...(product.category ? { category: categoryPresenter(product.category) } : {}),
+    category: product.category
+      ? categoryPresenter(product.category)
+      : { id: 0, parent_id: 0, slug: '', name: {}, sort_order: 0 },
     skus: skuViews,
     ...(promotionRules.length ? { promotion_rules: promotionRules } : {}),
     ...(memberPrices.length ? { member_prices: memberPrices } : {}),
@@ -785,24 +853,36 @@ export async function listPublicProducts(c: Ctx): Promise<Response> {
   if (categoryIdRaw) {
     const catId = Number(categoryIdRaw);
     if (Number.isFinite(catId) && catId > 0) {
-      const children = await c.db.all<{ id: unknown }>('SELECT id FROM categories WHERE parent_id = ? AND deleted_at IS NULL', [catId]);
-      const ids = [catId, ...children.map((r) => rowInt(r.id))];
-      where.push(`products.category_id IN (${ids.map(() => '?').join(',')})`);
-      params.push(...ids);
+      const cat = await c.db.get<Record<string, unknown>>('SELECT * FROM categories WHERE id = ? AND deleted_at IS NULL', [catId]);
+      if (cat && !rowBool(cat.is_active)) {
+        where.push('1 = 0');
+      } else if (cat && rowInt(cat.parent_id) === 0) {
+        const children = await c.db.all<{ id: unknown }>(
+          'SELECT id FROM categories WHERE parent_id = ? AND deleted_at IS NULL AND is_active = TRUE',
+          [catId],
+        );
+        const ids = [catId, ...children.map((r) => rowInt(r.id))];
+        where.push(`products.category_id IN (${ids.map(() => '?').join(',')})`);
+        params.push(...ids);
+      } else {
+        where.push('products.category_id = ?');
+        params.push(catId);
+      }
     }
   }
   if (search) {
     const like = `%${search}%`;
-    where.push(
-      `(products.slug LIKE ? OR products.title_json LIKE ? OR products.description_json LIKE ?
-        OR EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.sku_code LIKE ?))`,
-    );
-    params.push(like, like, like, like);
+    const cond = localizedLikeCondition(c.db.dialect, ['products.slug'], ['products.title_json', 'products.description_json'], like);
+    const skuCond = localizedLikeCondition(c.db.dialect, ['ps.sku_code'], [], like);
+    let sql = `((${cond.sql}) OR EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND (${skuCond.sql}))`;
+    params.push(...cond.params, ...skuCond.params);
     const numeric = Number(search);
     if (Number.isFinite(numeric) && numeric > 0 && Number.isInteger(numeric)) {
-      where.push('products.id = ?');
+      sql += ' OR products.id = ?';
       params.push(numeric);
     }
+    sql += ')';
+    where.push(sql);
   }
 
   if (resellerTenant) {

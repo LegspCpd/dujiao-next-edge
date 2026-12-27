@@ -2,7 +2,7 @@ import { cacheGetJson, cacheSetJson, type Cache } from '../../core/cache';
 import { sha256Hex } from '../../core/crypto';
 import { rowInt, rowJson, rowString, type Db } from '../../core/db';
 import { ApiError, type Ctx } from '../../core/http';
-import { isPlaceholderEmail, sendMail, type SmtpConfig } from '../../core/mailer';
+import { isPlaceholderEmail, isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/mailer';
 import { getSetting, parseBool, parseNumberArray, parseStringArray, SETTING_KEYS } from '../../core/settings';
 import { getInventoryAlertItems, getPaymentOrderAlertCounts, loadDashboardAlertSetting, type DashboardAlertSetting, type InventoryAlertRow } from '../admin/dashboard';
 import { sendTelegramWithToken } from '../telegram/service';
@@ -11,7 +11,6 @@ export const NOTIFICATION_SCENES = ['wallet_recharge_success', 'order_paid_succe
 export const NOTIFICATION_EVENT_TYPES = [...NOTIFICATION_SCENES, 'exception_alert_check'] as const;
 const FEISHU_RECEIVE_TYPES = ['chat_id', 'open_id', 'user_id', 'union_id', 'email'];
 const TELEGRAM_CHAT_ID_RE = /^-?\d{5,20}$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LOCALES = ['zh-CN', 'zh-TW', 'en-US'] as const;
 
 export interface NotificationLocalizedTemplate {
@@ -209,7 +208,7 @@ export function validateNotificationCenterSetting(setting: NotificationCenterSet
   if (setting.channels.email.enabled) {
     if (!setting.channels.email.recipients.length) invalid('邮件渠道已启用但未配置收件邮箱');
     for (const recipient of setting.channels.email.recipients) {
-      if (!EMAIL_RE.test(recipient)) invalid('邮件收件人格式不合法');
+      if (!isValidEmailAddress(recipient)) invalid('邮件收件人格式不合法');
     }
   }
   if (setting.channels.telegram.enabled) {
@@ -225,7 +224,7 @@ export function validateNotificationCenterSetting(setting: NotificationCenterSet
     if (!FEISHU_RECEIVE_TYPES.includes(setting.channels.feishu.receive_id_type)) invalid('飞书接收人ID类型不合法');
     if (setting.channels.feishu.receive_id_type === 'email') {
       for (const recipient of setting.channels.feishu.recipients) {
-        if (!EMAIL_RE.test(recipient)) invalid('飞书接收邮箱格式不合法');
+        if (!isValidEmailAddress(recipient)) invalid('飞书接收邮箱格式不合法');
       }
     }
   }
@@ -319,35 +318,98 @@ export function composePlainTextMessage(title: string, body: string): string {
   return `${t}\n\n${b}`;
 }
 
+export function pickNotificationMessage(value: unknown, fallback: string): string {
+  if (value === undefined || value === null) return fallback;
+  const normalized = String(value).trim();
+  if (!normalized || normalized === '<nil>') return fallback;
+  return normalized;
+}
+
+function buildNotificationTestOrderItems(locale: string): string {
+  return [
+    localizedText(locale, '1. Netflix 年付 / 区域: HK x1 [自动交付]', '1. Netflix 年付 / 區域: HK x1 [自動交付]', '1. Netflix Annual / Region: HK x1 [Auto]'),
+    localizedText(locale, '2. ChatGPT Plus 代充 / 周期: 1个月 x1 [人工交付]', '2. ChatGPT Plus 代充 / 週期: 1個月 x1 [人工交付]', '2. ChatGPT Plus Recharge / Cycle: 1 month x1 [Manual]'),
+  ].join('\n');
+}
+
+function buildNotificationTestFulfillmentItems(locale: string): string {
+  return localizedText(
+    locale,
+    '1. ChatGPT Plus 代充 / 周期: 1个月 x1 [人工交付]',
+    '1. ChatGPT Plus 代充 / 週期: 1個月 x1 [人工交付]',
+    '1. ChatGPT Plus Recharge / Cycle: 1 month x1 [Manual]',
+  );
+}
+
+function buildNotificationTestInventoryItems(locale: string): string {
+  return [
+    localizedText(locale, '1. Netflix 年付 / 区域: HK [自动交付] 剩余 1（低库存）', '1. Netflix 年付 / 區域: HK [自動交付] 剩餘 1（低庫存）', '1. Netflix Annual / Region: HK [Auto] | Remaining 1 (Low stock)'),
+    localizedText(locale, '2. ChatGPT Plus 代充 / 周期: 1个月 [人工交付] 剩余 0（缺货）', '2. ChatGPT Plus 代充 / 週期: 1個月 [人工交付] 剩餘 0（缺貨）', '2. ChatGPT Plus Recharge / Cycle: 1 month [Manual] | Remaining 0 (Out of stock)'),
+  ].join('\n');
+}
+
 export function buildNotificationTestVariables(scene: string, locale: string): Record<string, string> {
-  const zh = locale !== 'en-US';
-  return {
-    customer_label: zh ? '测试用户' : 'Test User',
-    customer_email: 'test@example.com',
-    order_no: 'DJ202601010001',
-    recharge_no: 'RC202601010001',
-    amount: '10.00',
-    currency: 'CNY',
-    payment_channel: zh ? '测试渠道' : 'Test Channel',
-    order_status: zh ? '已支付' : 'paid',
-    items_summary: zh ? '测试商品 x1' : 'Test Product x1',
-    delivery_summary: zh ? '自动交付' : 'Auto delivery',
-    fulfillment_items_summary: zh ? '测试商品 x1' : 'Test Product x1',
-    alert_type: 'inventory_low',
-    alert_level: 'warning',
-    alert_value: '1',
-    alert_threshold: '5',
-    message: zh ? '这是一条测试通知' : 'This is a test notification',
-    affected_items_summary: '',
-    event_type: scene,
-  };
+  const normalizedLocale = normalizeNotificationLocale(locale || 'zh-CN');
+  const customerLabel = localizedText(
+    normalizedLocale,
+    '张三 <zhangsan@example.com>',
+    '張三 <zhangsan@example.com>',
+    'Alex Zhang <zhangsan@example.com>',
+  );
+  switch (str(scene).toLowerCase()) {
+    case 'wallet_recharge_success':
+      return {
+        customer_label: customerLabel,
+        customer_email: 'zhangsan@example.com',
+        recharge_no: 'RC202603230001',
+        amount: '100.00',
+        currency: 'USD',
+        payment_channel: 'epay/alipay',
+      };
+    case 'order_paid_success':
+      return {
+        customer_label: customerLabel,
+        customer_email: 'zhangsan@example.com',
+        order_no: 'DJ202603230001',
+        amount: '299.00',
+        currency: 'USD',
+        payment_channel: 'epay/alipay',
+        items_summary: buildNotificationTestOrderItems(normalizedLocale),
+        fulfillment_items_summary: buildNotificationTestFulfillmentItems(normalizedLocale),
+        delivery_summary: buildDeliverySummary(normalizedLocale, { total: 2, auto: 1, manual: 1, upstream: 0 }),
+      };
+    case 'manual_fulfillment_pending':
+      return {
+        customer_label: customerLabel,
+        customer_email: 'zhangsan@example.com',
+        order_no: 'DJ202603230001',
+        order_status: 'paid',
+        fulfillment_items_summary: buildNotificationTestFulfillmentItems(normalizedLocale),
+        delivery_summary: buildDeliverySummary(normalizedLocale, { total: 2, auto: 1, manual: 1, upstream: 0 }),
+      };
+    default: {
+      const alertLabel = alertTypeLabel(normalizedLocale, 'low_stock_products');
+      return {
+        alert_type: alertLabel,
+        alert_type_label: alertLabel,
+        alert_level: 'warning',
+        alert_value: '2',
+        alert_threshold: '5',
+        affected_items_count: '2',
+        affected_product_count: '2',
+        affected_items_summary: buildNotificationTestInventoryItems(normalizedLocale),
+        message: localizedText(
+          normalizedLocale,
+          '检测到 2 个低库存商品，涉及 2 个具体库存项；本类告警最短 30 分钟发送一次。',
+          '偵測到 2 個低庫存商品，涉及 2 個具體庫存項；本類告警最短 30 分鐘發送一次。',
+          'Detected 2 low-stock products across 2 inventory items; this alert is sent at most once every 30 minutes.',
+        ),
+      };
+    }
+  }
 }
 
 // ---------- Channel senders ----------
-
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] || ch);
-}
 
 export { isPlaceholderEmail };
 
@@ -355,24 +417,24 @@ export async function sendNotificationEmail(c: Ctx, target: string, title: strin
   const to = str(target);
   if (isPlaceholderEmail(to)) return;
   const smtp = ((await getSetting(c.db, SETTING_KEYS.smtpConfig)) ?? {}) as SmtpConfig;
-  if (!smtp.enabled && !smtp.resend_api_key && !smtp.api_key && !c.env.RESEND_API_KEY) {
-    throw new Error('email service disabled');
-  }
-  if (!EMAIL_RE.test(to)) throw new Error('invalid email');
+  const apiKey = String(smtp.resend_api_key || smtp.api_key || c.env.RESEND_API_KEY || '').trim();
+  const devMode = String(c.env.MAIL_DEV_MODE || '') === '1' || String(c.env.MAIL_DEV_MODE || '').toLowerCase() === 'true';
+  if (!smtp.enabled && !apiKey && !devMode) throw new Error('email service disabled');
+  const from = String(smtp.from || c.env.MAIL_FROM || '').trim();
+  const smtpReady = Boolean(str(smtp.host) && Number(smtp.port) && str(smtp.from));
+  const resendReady = Boolean(apiKey && from);
+  if (!smtpReady && !resendReady && !devMode) throw new Error('email service not configured');
+  if (!isValidEmailAddress(to)) throw new Error('invalid email');
   const subject = str(title) || 'SMTP 配置测试邮件';
   const text = str(body) || '这是一封来自 Dujiao-Next 的 SMTP 测试邮件，说明当前配置可正常发送。';
-  await sendMail(c.env, smtp, {
-    to,
-    subject,
-    html: `<p>${escapeHtml(text).replace(/\n/g, '<br>')}</p>`,
-    text,
-  });
+  await sendMail(c.env, smtp, { to, subject, text });
 }
 
 export async function sendNotificationTelegram(c: Ctx, target: string, title: string, body: string): Promise<void> {
   const auth = (await getSetting(c.db, SETTING_KEYS.telegramAuthConfig)) ?? {};
-  const token = str(auth.bot_token);
-  if (!token) throw new Error('telegram bot token not configured');
+  let token = str(auth.bot_token);
+  if (!token) token = str(c.env.TELEGRAM_BOT_TOKEN);
+  if (!token) throw new Error('notification config invalid');
   await sendTelegramWithToken(c, token, {
     chatId: str(target),
     message: composePlainTextMessage(title, body),
@@ -414,8 +476,15 @@ export async function sendNotificationFeishu(
   title: string,
   body: string,
 ): Promise<void> {
-  if (!feishu.app_id || !feishu.app_secret) throw new Error('feishu config invalid');
-  await sendFeishuMessage(feishu.app_id, feishu.app_secret, feishu.receive_id_type || 'chat_id', str(target), composePlainTextMessage(title, body));
+  const appId = str(feishu.app_id);
+  const appSecret = str(feishu.app_secret);
+  const receiveIdType = str(feishu.receive_id_type).toLowerCase();
+  const receiveId = str(target);
+  const message = str(composePlainTextMessage(title, body));
+  if (!appId || !appSecret || !receiveId || !message || !FEISHU_RECEIVE_TYPES.includes(receiveIdType)) {
+    throw new Error('notification config invalid');
+  }
+  await sendFeishuMessage(appId, appSecret, receiveIdType, receiveId, message);
 }
 
 // ---------- Logs ----------
@@ -439,7 +508,7 @@ export async function recordNotificationLog(db: Db, attempt: NotificationLogAtte
   const recipient = str(attempt.recipient);
   if (!channel || !recipient) return;
   const status = attempt.error ? 'failed' : 'success';
-  const errorMessage = attempt.error ? (attempt.error instanceof Error ? attempt.error.message : String(attempt.error)) : '';
+  const errorMessage = attempt.error ? str(attempt.error instanceof Error ? attempt.error.message : String(attempt.error)) : '';
   const id = await db.nextId('notification_logs');
   await db.run(
     `INSERT INTO notification_logs (id, event_type, biz_type, biz_id, channel, recipient, locale, title, body, status, error_message, is_test, variables_json, created_at)

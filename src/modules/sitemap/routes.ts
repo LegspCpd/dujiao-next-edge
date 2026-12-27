@@ -62,7 +62,9 @@ export async function getSitemap(c: Ctx): Promise<Response> {
     });
   }
   const products = await c.db.all<Record<string, unknown>>(
-    'SELECT slug, updated_at FROM products WHERE deleted_at IS NULL AND is_active = ? ORDER BY sort_order DESC, id ASC LIMIT 50000',
+    `SELECT slug, updated_at FROM products WHERE deleted_at IS NULL AND is_active = ?
+       AND EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = TRUE AND c.deleted_at IS NULL)
+     ORDER BY sort_order DESC, created_at DESC, id DESC LIMIT 50000`,
     [true],
   );
   for (const p of products) {
@@ -74,7 +76,7 @@ export async function getSitemap(c: Ctx): Promise<Response> {
     });
   }
   const posts = await c.db.all<Record<string, unknown>>(
-    'SELECT slug, created_at, published_at FROM posts WHERE deleted_at IS NULL AND is_published = ? ORDER BY published_at DESC, id DESC LIMIT 50000',
+    'SELECT slug, created_at, published_at FROM posts WHERE deleted_at IS NULL AND is_published = ? ORDER BY published_at DESC, created_at DESC, id DESC LIMIT 50000',
     [true],
   );
   for (const post of posts) {
@@ -106,7 +108,7 @@ export async function getSitemap(c: Ctx): Promise<Response> {
 }
 
 export async function getRobots(c: Ctx): Promise<Response> {
-  const baseUrl = await resolveBaseUrl(c);
+  const baseUrl = (await resolveBaseUrl(c)).replace(/\/+$/, '');
   const lines = [
     'User-agent: *',
     'Allow: /api/v1/public/',
@@ -120,11 +122,11 @@ export async function getRobots(c: Ctx): Promise<Response> {
     'Disallow: /recharge-orders/',
     'Disallow: /guest/',
     'Disallow: /auth/',
-    '',
-    `Sitemap: ${baseUrl}/sitemap.xml`,
-    '',
   ];
-  return new Response(lines.join('\n'), {
+  if (baseUrl) {
+    lines.push('', `Sitemap: ${baseUrl}/sitemap.xml`);
+  }
+  return new Response(lines.join('\n') + '\n', {
     status: 200,
     headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
   });

@@ -261,16 +261,16 @@ function localUploadKey(rawUrl: string): string {
 async function checkTelegramResponse(res: Response): Promise<void> {
   const text = await res.text();
   if (res.status < 200 || res.status >= 300) {
-    throw new Error(`telegram notify send failed: status=${res.status} body=${text.trim().slice(0, 300)}`);
+    throw new Error(`notification send failed: telegram status=${res.status} body=${text.trim().slice(0, 300)}`);
   }
   let parsed: { ok?: boolean; description?: string };
   try {
     parsed = JSON.parse(text) as { ok?: boolean; description?: string };
   } catch {
-    throw new Error('telegram notify send failed: parse telegram response failed');
+    throw new Error('notification send failed: parse telegram response failed');
   }
   if (!parsed.ok) {
-    throw new Error(`telegram notify send failed: ${String(parsed.description || '').trim()}`);
+    throw new Error(`notification send failed: ${String(parsed.description || '').trim()}`);
   }
 }
 
@@ -292,7 +292,7 @@ export async function sendTelegramWithToken(c: Ctx, token: string, options: Tele
   const chatId = (options.chatId || '').trim();
   const message = (options.message || '').trim();
   const botToken = (token || '').trim();
-  if (!chatId || !message || !botToken) throw new Error('telegram notify send failed');
+  if (!chatId || !message || !botToken) throw new Error('notification send failed');
   const base = telegramApiBase(c);
   const attachmentUrl = (options.attachmentUrl || '').trim();
   const parseMode = (options.parseMode || '').trim();
@@ -304,7 +304,7 @@ export async function sendTelegramWithToken(c: Ctx, token: string, options: Tele
     const key = localUploadKey(attachmentUrl);
     if (key) {
       const obj = await c.storage.get(key);
-      if (!obj) throw new Error('telegram notify send failed: attachment not found');
+      if (!obj) throw new Error('notification send failed: open attachment failed');
       const form = new FormData();
       form.append('chat_id', chatId);
       form.append('caption', message);

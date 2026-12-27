@@ -1,4 +1,5 @@
 import type { Router } from '../../core/http';
+import { channelApiRateLimit } from '../../core/ratelimit';
 import { requireChannel } from './auth';
 import { channelGetProduct, channelListCategories, channelListProducts } from './catalog';
 import {
@@ -36,7 +37,7 @@ import {
 } from './payments';
 
 export function registerChannelRoutes(router: Router): void {
-  const mw = [requireChannel()];
+  const mw = [channelApiRateLimit(), requireChannel()];
 
   router.post('/api/v1/channel/identities/telegram/resolve', channelResolveTelegramIdentity, mw);
   router.post('/api/v1/channel/identities/telegram/provision', channelProvisionTelegramIdentity, mw);

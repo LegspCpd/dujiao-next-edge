@@ -516,16 +516,34 @@ export async function rotateAdminApiToken(c: Ctx): Promise<Response> {
 
 // ---------- Audit logs ----------
 
+const AUDIT_RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function parseAuditQueryUint(c: Ctx, key: string): number {
+  const raw = q(c, key).trim();
+  if (!raw) return 0;
+  if (!/^\d+$/.test(raw)) throw badRequest('error.bad_request');
+  return Number(raw);
+}
+
+function parseAuditQueryTime(c: Ctx, key: string): string | null {
+  const raw = q(c, key).trim();
+  if (!raw) return null;
+  if (!AUDIT_RFC3339_RE.test(raw)) throw badRequest('error.bad_request');
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) throw badRequest('error.bad_request');
+  return d.toISOString();
+}
+
 export async function listAuthzAuditLogs(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['1 = 1'];
   const params: unknown[] = [];
-  const operatorId = Number(q(c, 'operator_admin_id')) || 0;
+  const operatorId = parseAuditQueryUint(c, 'operator_admin_id');
   if (operatorId > 0) {
     where.push('operator_admin_id = ?');
     params.push(operatorId);
   }
-  const targetId = Number(q(c, 'target_admin_id')) || 0;
+  const targetId = parseAuditQueryUint(c, 'target_admin_id');
   if (targetId > 0) {
     where.push('target_admin_id = ?');
     params.push(targetId);
@@ -542,12 +560,12 @@ export async function listAuthzAuditLogs(c: Ctx): Promise<Response> {
       params.push(v);
     }
   }
-  const from = q(c, 'created_from').trim();
+  const from = parseAuditQueryTime(c, 'created_from');
   if (from) {
     where.push('created_at >= ?');
     params.push(from);
   }
-  const to = q(c, 'created_to').trim();
+  const to = parseAuditQueryTime(c, 'created_to');
   if (to) {
     where.push('created_at <= ?');
     params.push(to);

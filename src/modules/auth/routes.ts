@@ -2,6 +2,7 @@ import {
   issueAdminToken,
   issueUserToken,
   requireAdmin,
+  requireAdminRbac,
   requireUser,
   validatePassword,
 } from '../../core/auth';
@@ -37,7 +38,7 @@ import {
   type Ctx,
   type Router,
 } from '../../core/http';
-import { sendMail, verifyCodeEmailHtml, type SmtpConfig } from '../../core/mailer';
+import { isValidEmailAddress, sendMail, verifyCodeEmailHtml, type SmtpConfig } from '../../core/mailer';
 import { serverConfig } from '../../core/runtime';
 import {
   getRegistrationConfig,
@@ -48,9 +49,13 @@ import {
   parseBool,
 } from '../../core/settings';
 import { t, type Locale } from '../../core/i18n';
+import {
+  adminLoginRateLimit,
+  authRateLimit,
+  keyByIpAndJsonField,
+  loginRateLimit,
+} from '../../core/ratelimit';
 import { registerOAuthRoutes } from './oauth';
-
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function inviteCodeUsable(row: Record<string, unknown>, now = Date.now()): boolean {
   if (rowString(row.status) !== 'active') return false;
@@ -63,7 +68,7 @@ export function inviteCodeUsable(row: Record<string, unknown>, now = Date.now())
 
 export function normalizeEmail(raw: unknown): string {
   const email = String(raw ?? '').trim().toLowerCase();
-  if (!email || !EMAIL_RE.test(email)) throw badRequest('error.email_invalid');
+  if (!email || !isValidEmailAddress(email)) throw badRequest('error.email_invalid');
   return email;
 }
 
@@ -662,7 +667,9 @@ async function totpSetup(c: Ctx, subject: TotpSubject) {
     subject.id,
   ]);
   await c.cache.delete(totpEnableFailKey(subject));
-  return { secret, otpauth_url: totpOtpauthUrl(cfg.totpIssuer, subject.accountName, secret), expires_at: expiresAt };
+  const envIssuer = String(c.env.TOTP_ISSUER || '').trim();
+  const issuer = envIssuer || (subject.table === 'users' ? 'Dujiao-Next-User' : 'Dujiao-Next');
+  return { secret, otpauth_url: totpOtpauthUrl(issuer, subject.accountName, secret), expires_at: expiresAt };
 }
 
 async function generateRecoveryCodes(count = 10): Promise<{ plain: string[]; json: string }> {
@@ -754,7 +761,8 @@ async function totpRegenerate(c: Ctx, subject: TotpSubject, code: string) {
 async function userTotpSubject(c: Ctx): Promise<TotpSubject> {
   const row = await findUserById(c.db, c.user!.userId);
   if (!row) throw notFound('error.user_not_found');
-  return { table: 'users', id: rowInt(row.id), accountName: rowString(row.email), row };
+  const email = rowString(row.email);
+  return { table: 'users', id: rowInt(row.id), accountName: email || `user-${rowInt(row.id)}`, row };
 }
 
 async function adminTotpSubject(c: Ctx): Promise<TotpSubject> {
@@ -770,12 +778,7 @@ export async function adminLogin(c: Ctx): Promise<Response> {
   const username = String(body.username ?? '').trim();
   const password = String(body.password ?? '');
   if (!username || !password) throw badRequest('error.bad_request');
-  try {
-    await verifyCaptcha(c, 'login', body.captcha_payload);
-  } catch (err) {
-    await recordAdminLogin(c, 0, username, 'login_password', 'failed', 'captcha_invalid');
-    throw err;
-  }
+  await verifyCaptcha(c, 'login', body.captcha_payload);
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE username = ? AND deleted_at IS NULL', [username]);
   if (!admin) {
     await verifyPassword('$2a$10$dummyhashtopreventtimingattacksxxxxxxxxxxxxxxxxxx', password);
@@ -971,11 +974,11 @@ export async function adminAuthzMe(c: Ctx): Promise<Response> {
 export function registerAuthRoutes(router: Router): void {
   router.get('/api/v1/public/captcha/image', async (c) => ok(c, await generateImageCaptcha(c)));
 
-  router.post('/api/v1/auth/register', userRegister);
-  router.post('/api/v1/auth/login', userLogin);
-  router.post('/api/v1/auth/login/verify-2fa', userVerify2FA);
-  router.post('/api/v1/auth/send-verify-code', userSendVerifyCode);
-  router.post('/api/v1/auth/forgot-password', userForgotPassword);
+  router.post('/api/v1/auth/register', userRegister, [authRateLimit()]);
+  router.post('/api/v1/auth/login', userLogin, [loginRateLimit(keyByIpAndJsonField('email'))]);
+  router.post('/api/v1/auth/login/verify-2fa', userVerify2FA, [loginRateLimit()]);
+  router.post('/api/v1/auth/send-verify-code', userSendVerifyCode, [authRateLimit()]);
+  router.post('/api/v1/auth/forgot-password', userForgotPassword, [authRateLimit()]);
   registerOAuthRoutes(router);
 
   router.get('/api/v1/me', userGetMe, [requireUser()]);
@@ -1023,13 +1026,13 @@ export function registerAuthRoutes(router: Router): void {
   );
 
   // Admin auth
-  router.post('/api/v1/admin/login', adminLogin);
-  router.post('/api/v1/admin/login/verify-2fa', adminVerify2FA);
-  router.post('/api/v1/admin/auth/refresh', adminRefresh, [requireAdmin()]);
-  router.put('/api/v1/admin/password', adminChangePassword, [requireAdmin()]);
-  router.get('/api/v1/admin/authz/me', adminAuthzMe, [requireAdmin()]);
+  router.post('/api/v1/admin/login', adminLogin, [adminLoginRateLimit()]);
+  router.post('/api/v1/admin/login/verify-2fa', adminVerify2FA, [adminLoginRateLimit()]);
+  router.post('/api/v1/admin/auth/refresh', adminRefresh, [requireAdmin(), requireAdminRbac()]);
+  router.put('/api/v1/admin/password', adminChangePassword, [requireAdmin(), requireAdminRbac()]);
+  router.get('/api/v1/admin/authz/me', adminAuthzMe, [requireAdmin(), requireAdminRbac()]);
 
-  router.get('/api/v1/admin/2fa/status', async (c) => ok(c, await totpStatus(c, await adminTotpSubject(c))), [requireAdmin()]);
+  router.get('/api/v1/admin/2fa/status', async (c) => ok(c, await totpStatus(c, await adminTotpSubject(c))), [requireAdmin(), requireAdminRbac()]);
   router.post(
     '/api/v1/admin/2fa/setup',
     async (c) => {
@@ -1037,7 +1040,7 @@ export function registerAuthRoutes(router: Router): void {
       await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_setup', 'success', '');
       return ok(c, res);
     },
-    [requireAdmin()],
+    [requireAdmin(), requireAdminRbac()],
   );
   router.post(
     '/api/v1/admin/2fa/enable',
@@ -1060,7 +1063,7 @@ export function registerAuthRoutes(router: Router): void {
       });
       return ok(c, { ...res, token, expires_at: expiresAt });
     },
-    [requireAdmin()],
+    [requireAdmin(), requireAdminRbac()],
   );
   router.post(
     '/api/v1/admin/2fa/disable',
@@ -1079,7 +1082,7 @@ export function registerAuthRoutes(router: Router): void {
       await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_disabled', 'success', '');
       return ok(c, null);
     },
-    [requireAdmin()],
+    [requireAdmin(), requireAdminRbac()],
   );
   router.post(
     '/api/v1/admin/2fa/recovery-codes/regenerate',
@@ -1096,7 +1099,7 @@ export function registerAuthRoutes(router: Router): void {
       await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, 'recovery_regenerated', 'success', '');
       return ok(c, { recovery_codes: codes });
     },
-    [requireAdmin()],
+    [requireAdmin(), requireAdminRbac()],
   );
 }
 

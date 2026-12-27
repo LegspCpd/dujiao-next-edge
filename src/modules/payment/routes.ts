@@ -1,4 +1,5 @@
 import { requireUser } from '../../core/auth';
+import { callbackRateLimit, guestReadRateLimit, guestWriteRateLimit } from '../../core/ratelimit';
 import { base64UrlDecode, fromUtf8 } from '../../core/crypto';
 import { rowInt, rowString, type Db } from '../../core/db';
 import {
@@ -714,14 +715,17 @@ export function registerPaymentRoutes(router: Router): void {
   router.post('/api/v1/payments', createUserPayment, [requireUser()]);
   router.post('/api/v1/payments/:id/capture', captureUserPayment, [requireUser()]);
 
-  router.get('/api/v1/guest/payments/latest', getLatestGuestPayment);
-  router.post('/api/v1/guest/payments', createGuestPayment);
-  router.post('/api/v1/guest/payments/:id/capture', captureGuestPayment);
+  const guestRead = [guestReadRateLimit()];
+  const guestWrite = [guestWriteRateLimit()];
+  const callback = [callbackRateLimit()];
+  router.get('/api/v1/guest/payments/latest', getLatestGuestPayment, guestRead);
+  router.post('/api/v1/guest/payments', createGuestPayment, guestWrite);
+  router.post('/api/v1/guest/payments/:id/capture', captureGuestPayment, guestWrite);
 
-  router.post('/api/v1/payments/callback', paymentCallback);
-  router.get('/api/v1/payments/callback', paymentCallback);
-  router.post('/api/v1/payments/webhook/:provider', paymentWebhook);
-  router.get('/api/v1/payments/epay-redirect', epayRedirect);
+  router.post('/api/v1/payments/callback', paymentCallback, callback);
+  router.get('/api/v1/payments/callback', paymentCallback, callback);
+  router.post('/api/v1/payments/webhook/:provider', paymentWebhook, callback);
+  router.get('/api/v1/payments/epay-redirect', epayRedirect, callback);
 }
 
 export { createWalletRechargePayment, paymentPresenter };

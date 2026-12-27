@@ -253,6 +253,7 @@ export async function userApplyApiCredential(c: Ctx): Promise<Response> {
 export async function userRegenerateApiCredential(c: Ctx): Promise<Response> {
   const cred = await getByUserID(c.db, c.user!.userId);
   if (!cred) throw new ApiError(404, 'error.api_credential_not_found');
+  if (cred.status !== STATUS.approved) throw new ApiError(400, 'API credential is not approved');
   const apiSecret = await regenerateSecret(c.db, cred);
   return ok(c, { api_secret: apiSecret });
 }
@@ -261,6 +262,7 @@ export async function userUpdateApiCredentialStatus(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const cred = await getByUserID(c.db, c.user!.userId);
   if (!cred) throw new ApiError(404, 'error.api_credential_not_found');
+  if (cred.status !== STATUS.approved) throw new ApiError(400, 'API credential is not approved');
   await setActive(c.db, cred, body.is_active === true);
   return ok(c, { updated: true });
 }

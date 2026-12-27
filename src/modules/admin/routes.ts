@@ -1,4 +1,5 @@
 import { requireAdmin, requireAdminRbac, requireUser } from '../../core/auth';
+import { giftCardRedeemRateLimit } from '../../core/ratelimit';
 import type { Ctx, Router } from '../../core/http';
 import {
   adminBatchDeleteProducts,
@@ -172,7 +173,7 @@ export function registerAdminRoutes(router: Router): void {
   // Public / user marketing endpoints
   router.get('/api/v1/public/member-levels', publicListMemberLevels);
   router.get('/api/v1/me/product-prices', userListMyProductPrices, [requireUser()]);
-  router.post('/api/v1/gift-cards/redeem', userRedeemGiftCard, [requireUser()]);
+  router.post('/api/v1/gift-cards/redeem', userRedeemGiftCard, [requireUser(), giftCardRedeemRateLimit()]);
 
   // Dashboard
   router.get(`${A}/dashboard/overview`, dashboardOverview, admin);

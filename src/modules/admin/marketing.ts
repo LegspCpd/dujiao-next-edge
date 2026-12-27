@@ -1,5 +1,6 @@
 import { verifyCaptcha } from '../../core/captcha';
 import { randomBytes } from '../../core/crypto';
+import { csvLine } from '../../core/csv';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowStringOrNull, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
@@ -746,16 +747,16 @@ export async function adminDeleteUserPrice(c: Ctx): Promise<Response> {
 
 export async function adminBackfillMemberLevels(c: Ctx): Promise<Response> {
   const def = await c.db.get<Record<string, unknown>>(
-    'SELECT id FROM member_levels WHERE is_default = TRUE AND deleted_at IS NULL ORDER BY id ASC',
+    'SELECT id FROM member_levels WHERE is_default = TRUE AND is_active = TRUE AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
   );
-  if (!def) throw new ApiError(404, 'error.member_level_not_found');
+  if (!def) throw new ApiError(400, 'error.member_level_no_default');
   const defaultId = rowInt(def.id);
   const now = new Date().toISOString();
-  const users = await c.db.all<{ id: unknown }>('SELECT id FROM users WHERE member_level_id = 0 AND deleted_at IS NULL');
-  for (const u of users) {
-    await c.db.run('UPDATE users SET member_level_id = ?, updated_at = ? WHERE id = ?', [defaultId, now, rowInt(u.id)]);
-  }
-  return ok(c, { updated: users.length });
+  const res = await c.db.run(
+    'UPDATE users SET member_level_id = ?, updated_at = ? WHERE (member_level_id = 0 OR member_level_id IS NULL) AND deleted_at IS NULL',
+    [defaultId, now],
+  );
+  return ok(c, { affected: res.changes });
 }
 
 export async function publicListMemberLevels(c: Ctx): Promise<Response> {
@@ -856,10 +857,20 @@ function mapCardSecret(row: Record<string, unknown>, batch?: Record<string, unkn
       source: rowString(batch.source),
       total_count: rowInt(batch.total_count),
       note: rowString(batch.note),
+      ...(batch.created_by !== null && batch.created_by !== undefined ? { created_by: rowInt(batch.created_by) } : {}),
       created_at: rowTime(batch.created_at),
+      updated_at: rowTime(batch.updated_at),
     };
   }
   return out;
+}
+
+function generateCardSecretBatchNo(): string {
+  const d = new Date();
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+  const rand = randomBytes(2).reduce((s, b) => (s * 256 + b) % 10000, 0);
+  return `BATCH-${stamp}-${pad(rand, 4)}`;
 }
 
 function generateBatchNo(prefix: string): string {
@@ -869,149 +880,391 @@ function generateBatchNo(prefix: string): string {
   return `${prefix}${stamp}${randomBytes(3).reduce((s, b) => s + b.toString(16).padStart(2, '0'), '')}`;
 }
 
-async function resolveCardSecretProduct(db: Db, productId: number, skuId: number): Promise<{ product: Record<string, unknown>; sku: Record<string, unknown> | null }> {
+function parseStrictUint(v: unknown): number {
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || !Number.isInteger(v) || v < 0) throw new ApiError(400, 'error.card_secret_invalid');
+    return v;
+  }
+  if (typeof v === 'string' && /^\d+$/.test(v.trim())) return Number(v.trim());
+  throw new ApiError(400, 'error.card_secret_invalid');
+}
+
+function parseQueryUint(c: Ctx, key: string, required: boolean): number {
+  const raw = q(c, key).trim();
+  if (!raw) {
+    if (required) throw new ApiError(400, 'error.card_secret_invalid');
+    return 0;
+  }
+  if (!/^\d+$/.test(raw)) throw new ApiError(400, 'error.card_secret_invalid');
+  return Number(raw);
+}
+
+async function resolveCardSecretSku(
+  db: Db,
+  productId: number,
+  rawSkuId: number,
+): Promise<{ product: Record<string, unknown>; sku: Record<string, unknown> | null }> {
   if (!productId) throw new ApiError(400, 'error.card_secret_invalid');
   const product = await db.get<Record<string, unknown>>('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL', [productId]);
   if (!product) throw new ApiError(404, 'error.product_not_found');
-  let sku: Record<string, unknown> | null = null;
-  if (skuId > 0) {
-    sku = await db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE id = ? AND product_id = ? AND deleted_at IS NULL', [
-      skuId,
-      productId,
-    ]);
-    if (!sku) throw new ApiError(400, 'error.card_secret_invalid');
+  const skus = await db.all<Record<string, unknown>>(
+    'SELECT * FROM product_skus WHERE product_id = ? AND deleted_at IS NULL ORDER BY sort_order DESC, id ASC',
+    [productId],
+  );
+  const activeSkus = skus.filter((s) => rowBool(s.is_active));
+  const isAuto = rowString(product.fulfillment_type).trim() === 'auto';
+  if (rawSkuId > 0) {
+    const sku = await db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE id = ? AND deleted_at IS NULL', [rawSkuId]);
+    if (!sku || rowInt(sku.product_id) !== productId) throw new ApiError(400, 'error.card_secret_invalid');
+    if (isAuto && !rowBool(sku.is_active)) throw new ApiError(400, 'error.card_secret_invalid');
+    return { product, sku };
   }
-  return { product, sku };
+  if (isAuto) {
+    if (activeSkus.length === 1) return { product, sku: activeSkus[0] };
+    if (activeSkus.length > 1) throw new ApiError(400, 'error.card_secret_invalid');
+  }
+  const defaultSku = await db.get<Record<string, unknown>>(
+    "SELECT * FROM product_skus WHERE product_id = ? AND sku_code = 'DEFAULT' AND deleted_at IS NULL ORDER BY id ASC LIMIT 1",
+    [productId],
+  );
+  if (defaultSku) return { product, sku: defaultSku };
+  if (skus.length === 1) return { product, sku: skus[0] };
+  throw new ApiError(400, 'error.card_secret_invalid');
+}
+
+function normalizeCardSecretValues(values: string[], deduplicate: boolean): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of values) {
+    for (const line of String(value ?? '').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (deduplicate) {
+        if (seen.has(trimmed)) continue;
+        seen.add(trimmed);
+      }
+      result.push(trimmed);
+    }
+  }
+  return result;
 }
 
 async function createCardSecretBatch(
   c: Ctx,
   input: { productId: number; skuId: number; secrets: string[]; batchNo: string; note: string; source: string; deduplicate: boolean },
 ): Promise<{ created: number; batchId: number; batchNo: string }> {
-  await resolveCardSecretProduct(c.db, input.productId, input.skuId);
-  const cleaned: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of input.secrets) {
-    const secret = String(raw ?? '').trim();
-    if (!secret) continue;
-    if (seen.has(secret)) continue;
-    seen.add(secret);
-    cleaned.push(secret);
-  }
-  if (!cleaned.length) throw new ApiError(400, 'error.card_secret_invalid');
-  let finalSecrets = cleaned;
-  if (input.deduplicate) {
-    const existingRows = await c.db.all<{ secret: unknown }>(
-      `SELECT secret FROM card_secrets WHERE product_id = ? AND sku_id = ? AND deleted_at IS NULL AND secret IN (${cleaned.map(() => '?').join(',')})`,
-      [input.productId, input.skuId, ...cleaned],
-    );
-    const existing = new Set(existingRows.map((r) => rowString(r.secret)));
-    finalSecrets = cleaned.filter((s) => !existing.has(s));
-    if (!finalSecrets.length) throw new ApiError(400, 'error.card_secret_invalid');
-  }
+  if (!input.productId || !input.secrets.length) throw new ApiError(400, 'error.card_secret_invalid');
+  const { product, sku } = await resolveCardSecretSku(c.db, input.productId, input.skuId);
+  const resolvedSkuId = sku ? rowInt(sku.id) : 0;
+  const normalized = normalizeCardSecretValues(input.secrets, input.deduplicate);
+  if (!normalized.length) throw new ApiError(400, 'error.card_secret_invalid');
   const now = new Date().toISOString();
-  const batchNo = input.batchNo || generateBatchNo('CS');
+  const batchNo = input.batchNo.trim() || generateCardSecretBatchNo();
+  const source = input.source.trim() || 'manual';
   const batchId = await c.db.nextId('card_secret_batches');
   const secretIds: number[] = [];
-  for (let i = 0; i < finalSecrets.length; i++) secretIds.push(await c.db.nextId('card_secrets'));
+  for (let i = 0; i < normalized.length; i++) secretIds.push(await c.db.nextId('card_secrets'));
   await c.db.tx(async (tx) => {
     await tx.run(
       `INSERT INTO card_secret_batches (id, product_id, sku_id, batch_no, source, total_count, note, created_by, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [batchId, input.productId, input.skuId, batchNo, input.source, finalSecrets.length, input.note, c.admin?.adminId ?? null, now, now],
+      [batchId, rowInt(product.id), resolvedSkuId, batchNo, source, normalized.length, input.note.trim(), c.admin?.adminId ?? null, now, now],
     );
-    for (let i = 0; i < finalSecrets.length; i++) {
+    for (let i = 0; i < normalized.length; i++) {
       await tx.run(
         `INSERT INTO card_secrets (id, product_id, sku_id, batch_id, secret, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 'available', ?, ?)`,
-        [secretIds[i], input.productId, input.skuId, batchId, finalSecrets[i], now, now],
+        [secretIds[i], rowInt(product.id), resolvedSkuId, batchId, normalized[i], now, now],
       );
     }
   });
-  return { created: finalSecrets.length, batchId, batchNo };
+  return { created: normalized.length, batchId, batchNo };
 }
 
 export async function adminCreateCardSecretBatch(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const secrets = Array.isArray(body.secrets) ? body.secrets.map((x: unknown) => String(x ?? '')) : [];
-  if (!secrets.length) throw new ApiError(400, 'error.card_secret_invalid');
+  const productId = parseStrictUint(body?.product_id ?? 0);
+  if (!productId) throw badRequest('error.bad_request');
+  if (!Array.isArray(body?.secrets) || !body.secrets.length) throw badRequest('error.bad_request');
+  const secrets = body.secrets.map((x: unknown) => String(x ?? ''));
+  const skuId = body.sku_id === undefined || body.sku_id === null ? 0 : parseStrictUint(body.sku_id);
+  const deduplicate = body.deduplicate === undefined || body.deduplicate === null ? true : Boolean(body.deduplicate);
   const result = await createCardSecretBatch(c, {
-    productId: Number(body.product_id ?? 0) || 0,
-    skuId: Number(body.sku_id ?? 0) || 0,
+    productId,
+    skuId,
     secrets,
     batchNo: str(body.batch_no),
     note: str(body.note),
     source: 'manual',
-    deduplicate: body.deduplicate === undefined ? false : Boolean(body.deduplicate),
+    deduplicate,
   });
   return ok(c, { created: result.created, batch_id: result.batchId, batch_no: result.batchNo });
+}
+
+function parseCsvRecords(text: string): string[][] {
+  const src = text.replace(/^\ufeff/, '');
+  const records: string[][] = [];
+  let record: string[] = [];
+  let field = '';
+  let inQuotes = false;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i += 2;
+          continue;
+        }
+        inQuotes = false;
+        i++;
+        continue;
+      }
+      field += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"' && field === '') {
+      inQuotes = true;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      record.push(field);
+      field = '';
+      i++;
+      continue;
+    }
+    if (ch === '\r') {
+      i++;
+      continue;
+    }
+    if (ch === '\n') {
+      record.push(field);
+      field = '';
+      records.push(record);
+      record = [];
+      i++;
+      continue;
+    }
+    field += ch;
+    i++;
+  }
+  if (field !== '' || record.length) {
+    record.push(field);
+    records.push(record);
+  }
+  return records;
+}
+
+function parseCsvSecrets(text: string): string[] {
+  const records = parseCsvRecords(text);
+  const secrets: string[] = [];
+  let headerRead = false;
+  let secretIdx = 0;
+  for (const record of records) {
+    if (!record.length) continue;
+    if (!headerRead) {
+      headerRead = true;
+      let skipRow = false;
+      for (let i = 0; i < record.length; i++) {
+        if (record[i].trim().replace(/^\ufeff/, '').toLowerCase() === 'secret') {
+          secretIdx = i;
+          skipRow = true;
+          break;
+        }
+      }
+      if (skipRow) continue;
+    }
+    if (secretIdx >= record.length) continue;
+    const secret = record[secretIdx].trim().replace(/^\ufeff/, '');
+    if (!secret) continue;
+    secrets.push(secret);
+  }
+  return secrets;
+}
+
+function parseOptionalBoolForm(raw: string): boolean | null {
+  const value = raw.trim().toLowerCase();
+  if (!value) return null;
+  if (['1', 't', 'true'].includes(value)) return true;
+  if (['0', 'f', 'false'].includes(value)) return false;
+  throw new ApiError(400, 'error.card_secret_invalid');
 }
 
 export async function adminImportCardSecretCSV(c: Ctx): Promise<Response> {
   const contentType = c.request.headers.get('Content-Type') || '';
   if (!contentType.toLowerCase().includes('multipart/form-data')) throw new ApiError(400, 'error.card_secret_invalid');
   const form = await c.request.formData();
-  const productId = Number(form.get('product_id') ?? 0) || 0;
-  const skuId = Number(form.get('sku_id') ?? 0) || 0;
+  const productId = parseStrictUint(str(form.get('product_id')));
+  if (!productId) throw new ApiError(400, 'error.card_secret_invalid');
+  const skuRaw = str(form.get('sku_id'));
+  const skuId = skuRaw ? parseStrictUint(skuRaw) : 0;
   const batchNo = str(form.get('batch_no'));
   const note = str(form.get('note'));
-  const dedupRaw = str(form.get('deduplicate')).toLowerCase();
-  const deduplicate = dedupRaw === '1' || dedupRaw === 'true';
+  const deduplicate = parseOptionalBoolForm(str(form.get('deduplicate')));
   const file = form.get('file');
   if (!file || typeof file === 'string') throw new ApiError(400, 'error.card_secret_invalid');
   const text = await (file as File).text();
-  const lines = text.split(/\r?\n/);
-  const secrets: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (!line) continue;
-    if (i === 0 && line.toLowerCase() === 'secret') continue;
-    secrets.push(line);
-  }
+  const secrets = parseCsvSecrets(text);
   if (!secrets.length) throw new ApiError(400, 'error.card_secret_invalid');
-  const result = await createCardSecretBatch(c, { productId, skuId, secrets, batchNo, note, source: 'csv', deduplicate });
+  const result = await createCardSecretBatch(c, {
+    productId,
+    skuId,
+    secrets,
+    batchNo,
+    note,
+    source: 'csv',
+    deduplicate: deduplicate === null ? true : deduplicate,
+  });
   return ok(c, { created: result.created, batch_id: result.batchId, batch_no: result.batchNo });
 }
 
-function cardSecretFilter(c: Ctx): { whereSql: string; params: unknown[] } {
+interface CardSecretListFilter {
+  product_id: number;
+  sku_id: number;
+  batch_id: number;
+  status: string;
+  secret: string;
+  batch_no: string;
+}
+
+function parseCardSecretFilter(raw: unknown): CardSecretListFilter {
+  const obj = isObj(raw) ? raw : {};
+  return {
+    product_id: obj.product_id === undefined || obj.product_id === null ? 0 : parseStrictUint(obj.product_id),
+    sku_id: obj.sku_id === undefined || obj.sku_id === null ? 0 : parseStrictUint(obj.sku_id),
+    batch_id: obj.batch_id === undefined || obj.batch_id === null ? 0 : parseStrictUint(obj.batch_id),
+    status: str(obj.status),
+    secret: str(obj.secret),
+    batch_no: str(obj.batch_no),
+  };
+}
+
+function hasCardSecretListFilter(filter: CardSecretListFilter): boolean {
+  return (
+    filter.product_id > 0 ||
+    filter.sku_id > 0 ||
+    filter.batch_id > 0 ||
+    filter.status !== '' ||
+    filter.secret !== '' ||
+    filter.batch_no !== ''
+  );
+}
+
+function buildCardSecretWhere(filter: CardSecretListFilter): { whereSql: string; params: unknown[] } {
   const where = ['cs.deleted_at IS NULL'];
   const params: unknown[] = [];
-  const productId = Number(q(c, 'product_id')) || 0;
-  if (productId > 0) {
+  if (filter.product_id > 0) {
     where.push('cs.product_id = ?');
-    params.push(productId);
+    params.push(filter.product_id);
   }
-  const skuId = Number(q(c, 'sku_id')) || 0;
-  if (skuId > 0) {
+  if (filter.sku_id > 0) {
     where.push('cs.sku_id = ?');
-    params.push(skuId);
+    params.push(filter.sku_id);
   }
-  const batchId = Number(q(c, 'batch_id')) || 0;
-  if (batchId > 0) {
-    where.push('cs.batch_id = ?');
-    params.push(batchId);
-  }
-  const status = q(c, 'status').trim();
-  if (status) {
+  if (filter.status) {
     where.push('cs.status = ?');
-    params.push(status);
+    params.push(filter.status);
   }
-  const secret = q(c, 'secret').trim();
-  if (secret) {
-    where.push('cs.secret LIKE ?');
-    params.push(`%${secret}%`);
+  if (filter.batch_id > 0) {
+    where.push('cs.batch_id = ?');
+    params.push(filter.batch_id);
   }
-  const batchNo = q(c, 'batch_no').trim();
-  if (batchNo) {
-    where.push('b.batch_no LIKE ?');
-    params.push(`%${batchNo}%`);
+  if (filter.secret) {
+    where.push('LOWER(cs.secret) LIKE LOWER(?)');
+    params.push(`%${filter.secret}%`);
+  }
+  if (filter.batch_no) {
+    where.push('b.deleted_at IS NULL AND LOWER(b.batch_no) LIKE LOWER(?)');
+    params.push(`%${filter.batch_no}%`);
   }
   return { whereSql: where.join(' AND '), params };
 }
 
+async function listCardSecretIdsByFilter(db: Db, filter: CardSecretListFilter): Promise<number[]> {
+  const { whereSql, params } = buildCardSecretWhere(filter);
+  const rows = await db.all<{ id: unknown }>(
+    `SELECT cs.id FROM card_secrets cs LEFT JOIN card_secret_batches b ON b.id = cs.batch_id WHERE ${whereSql} ORDER BY cs.id ASC`,
+    params,
+  );
+  return rows.map((r) => rowInt(r.id));
+}
+
+function normalizeCardSecretIds(raw: unknown): number[] {
+  const list = parseIdList(raw);
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const id of list) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+async function resolveBatchTargetCardSecretIds(
+  db: Db,
+  ids: unknown,
+  batchId: number,
+  filter: CardSecretListFilter,
+): Promise<number[]> {
+  const normalizedIds = normalizeCardSecretIds(ids);
+  if (normalizedIds.length) return normalizedIds;
+  if (hasCardSecretListFilter(filter)) {
+    const targetIds = await listCardSecretIdsByFilter(db, filter);
+    if (!targetIds.length) throw new ApiError(404, 'error.card_secret_not_found');
+    return targetIds;
+  }
+  if (!batchId) throw new ApiError(400, 'error.card_secret_invalid');
+  const rows = await db.all<{ id: unknown }>(
+    'SELECT id FROM card_secrets WHERE batch_id = ? AND deleted_at IS NULL ORDER BY id ASC',
+    [batchId],
+  );
+  if (!rows.length) throw new ApiError(404, 'error.card_secret_not_found');
+  return rows.map((r) => rowInt(r.id));
+}
+
+async function resolveExportTargetCardSecretIds(
+  db: Db,
+  ids: unknown,
+  batchId: number,
+  filter: CardSecretListFilter,
+): Promise<number[]> {
+  const normalizedIds = normalizeCardSecretIds(ids);
+  if (normalizedIds.length) return normalizedIds;
+  if (hasCardSecretListFilter(filter)) {
+    const targetIds = await listCardSecretIdsByFilter(db, filter);
+    if (!targetIds.length) throw new ApiError(404, 'error.card_secret_not_found');
+    return targetIds;
+  }
+  if (batchId) {
+    const rows = await db.all<{ id: unknown }>(
+      'SELECT id FROM card_secrets WHERE batch_id = ? AND deleted_at IS NULL ORDER BY id ASC',
+      [batchId],
+    );
+    if (!rows.length) throw new ApiError(404, 'error.card_secret_not_found');
+    return rows.map((r) => rowInt(r.id));
+  }
+  const all = await db.all<{ id: unknown }>('SELECT id FROM card_secrets WHERE deleted_at IS NULL ORDER BY id ASC');
+  if (!all.length) throw new ApiError(404, 'error.card_secret_not_found');
+  return all.map((r) => rowInt(r.id));
+}
+
 export async function adminListCardSecrets(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
-  const { whereSql, params } = cardSecretFilter(c);
+  const filter: CardSecretListFilter = {
+    product_id: parseQueryUint(c, 'product_id', false),
+    sku_id: parseQueryUint(c, 'sku_id', false),
+    batch_id: parseQueryUint(c, 'batch_id', false),
+    status: q(c, 'status').trim(),
+    secret: q(c, 'secret').trim(),
+    batch_no: q(c, 'batch_no').trim(),
+  };
+  if (filter.sku_id > 0 && filter.product_id === 0) throw new ApiError(400, 'error.card_secret_invalid');
+  if (filter.product_id > 0 && filter.sku_id > 0) await resolveCardSecretSku(c.db, filter.product_id, filter.sku_id);
+  const { whereSql, params } = buildCardSecretWhere(filter);
   const countRow = await c.db.get<{ total: unknown }>(
     `SELECT COUNT(*) AS total FROM card_secrets cs LEFT JOIN card_secret_batches b ON b.id = cs.batch_id WHERE ${whereSql}`,
     params,
@@ -1019,36 +1272,41 @@ export async function adminListCardSecrets(c: Ctx): Promise<Response> {
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
     `SELECT cs.*, b.id AS b_id, b.product_id AS b_product_id, b.sku_id AS b_sku_id, b.batch_no AS b_batch_no, b.source AS b_source,
-       b.total_count AS b_total_count, b.note AS b_note, b.created_at AS b_created_at
+       b.total_count AS b_total_count, b.note AS b_note, b.created_by AS b_created_by, b.created_at AS b_created_at, b.updated_at AS b_updated_at,
+       b.deleted_at AS b_deleted_at
      FROM card_secrets cs LEFT JOIN card_secret_batches b ON b.id = cs.batch_id
-     WHERE ${whereSql} ORDER BY cs.id DESC LIMIT ? OFFSET ?`,
+     WHERE ${whereSql} ORDER BY cs.id ASC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
   const items = rows.map((r) => {
-    const batch = r.b_id !== null && r.b_id !== undefined
-      ? {
-          id: r.b_id,
-          product_id: r.b_product_id,
-          sku_id: r.b_sku_id,
-          batch_no: r.b_batch_no,
-          source: r.b_source,
-          total_count: r.b_total_count,
-          note: r.b_note,
-          created_at: r.b_created_at,
-        }
-      : null;
+    const batch =
+      r.b_id !== null && r.b_id !== undefined && (r.b_deleted_at === null || r.b_deleted_at === undefined)
+        ? {
+            id: r.b_id,
+            product_id: r.b_product_id,
+            sku_id: r.b_sku_id,
+            batch_no: r.b_batch_no,
+            source: r.b_source,
+            total_count: r.b_total_count,
+            note: r.b_note,
+            created_by: r.b_created_by,
+            created_at: r.b_created_at,
+            updated_at: r.b_updated_at,
+          }
+        : null;
     return mapCardSecret(r, batch);
   });
   return okPage(c, items, buildPagination(page, pageSize, total));
 }
 
 export async function adminUpdateCardSecret(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseStrictUint(c.params.id ?? '');
+  if (!id) throw new ApiError(400, 'error.card_secret_invalid');
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM card_secrets WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.card_secret_not_found');
   const body = await readJson<any>(c);
-  const secret = body.secret === undefined ? '' : str(body.secret);
-  const status = body.status === undefined ? '' : str(body.status).toLowerCase();
+  const secret = body?.secret === undefined || body?.secret === null ? '' : String(body.secret).trim();
+  const status = body?.status === undefined || body?.status === null ? '' : String(body.status).trim();
   if (!secret && !status) throw badRequest('error.bad_request');
   if (status && !['available', 'reserved', 'used'].includes(status)) throw new ApiError(400, 'error.card_secret_invalid');
   const now = new Date().toISOString();
@@ -1059,48 +1317,13 @@ export async function adminUpdateCardSecret(c: Ctx): Promise<Response> {
   return ok(c, mapCardSecret(row!));
 }
 
-async function resolveCardSecretTargetIds(c: Ctx, body: any): Promise<number[]> {
-  const ids = parseIdList(body.ids);
-  if (ids.length) return ids;
-  const batchId = Number(body.batch_id ?? 0) || 0;
-  const filter = isObj(body.filter) ? body.filter : {};
-  const where = ['deleted_at IS NULL'];
-  const params: unknown[] = [];
-  if (batchId > 0) {
-    where.push('batch_id = ?');
-    params.push(batchId);
-  }
-  if (Number(filter.product_id) > 0) {
-    where.push('product_id = ?');
-    params.push(Number(filter.product_id));
-  }
-  if (Number(filter.sku_id) > 0) {
-    where.push('sku_id = ?');
-    params.push(Number(filter.sku_id));
-  }
-  if (str(filter.status)) {
-    where.push('status = ?');
-    params.push(str(filter.status));
-  }
-  if (str(filter.secret)) {
-    where.push('secret LIKE ?');
-    params.push(`%${str(filter.secret)}%`);
-  }
-  if (str(filter.batch_no)) {
-    where.push('batch_id IN (SELECT id FROM card_secret_batches WHERE batch_no LIKE ?)');
-    params.push(`%${str(filter.batch_no)}%`);
-  }
-  if (where.length === 1 && batchId === 0) return [];
-  const rows = await c.db.all<{ id: unknown }>(`SELECT id FROM card_secrets WHERE ${where.join(' AND ')}`, params);
-  return rows.map((r) => rowInt(r.id));
-}
-
 export async function adminBatchUpdateCardSecretStatus(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const status = str(body.status).toLowerCase();
+  const status = str(body?.status);
   if (!['available', 'reserved', 'used'].includes(status)) throw new ApiError(400, 'error.card_secret_invalid');
-  const ids = await resolveCardSecretTargetIds(c, body);
-  if (!ids.length) throw new ApiError(400, 'error.card_secret_invalid');
+  const batchId = body?.batch_id === undefined || body?.batch_id === null ? 0 : parseStrictUint(body.batch_id);
+  const filter = parseCardSecretFilter(body?.filter);
+  const ids = await resolveBatchTargetCardSecretIds(c.db, body?.ids, batchId, filter);
   const now = new Date().toISOString();
   let affected = 0;
   for (let i = 0; i < ids.length; i += 200) {
@@ -1116,8 +1339,9 @@ export async function adminBatchUpdateCardSecretStatus(c: Ctx): Promise<Response
 
 export async function adminBatchDeleteCardSecrets(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const ids = await resolveCardSecretTargetIds(c, body);
-  if (!ids.length) throw new ApiError(400, 'error.card_secret_invalid');
+  const batchId = body?.batch_id === undefined || body?.batch_id === null ? 0 : parseStrictUint(body.batch_id);
+  const filter = parseCardSecretFilter(body?.filter);
+  const ids = await resolveBatchTargetCardSecretIds(c.db, body?.ids, batchId, filter);
   const now = new Date().toISOString();
   let affected = 0;
   for (let i = 0; i < ids.length; i += 200) {
@@ -1131,15 +1355,22 @@ export async function adminBatchDeleteCardSecrets(c: Ctx): Promise<Response> {
   return ok(c, { affected });
 }
 
+function rfc3339(value: string | null): string {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
 function buildCardSecretExport(rows: Array<Record<string, unknown>>, format: string): { content: string; contentType: string } {
   if (format === 'txt') {
     const lines = rows.map((r) => rowString(r.secret).trim()).filter(Boolean);
     return { content: lines.join('\n'), contentType: 'text/plain; charset=utf-8' };
   }
-  const lines = ['id,secret,status,product_id,sku_id,order_id,batch_id,created_at'];
+  const lines = [csvLine(['id', 'secret', 'status', 'product_id', 'sku_id', 'order_id', 'batch_id', 'created_at'])];
   for (const r of rows) {
     lines.push(
-      [
+      csvLine([
         rowInt(r.id),
         rowString(r.secret),
         rowString(r.status),
@@ -1147,21 +1378,20 @@ function buildCardSecretExport(rows: Array<Record<string, unknown>>, format: str
         rowInt(r.sku_id),
         rowIntOrNull(r.order_id) ?? '',
         rowIntOrNull(r.batch_id) ?? '',
-        rowTime(r.created_at) ?? '',
-      ]
-        .map(csvEscape)
-        .join(','),
+        rfc3339(rowTime(r.created_at)),
+      ]),
     );
   }
-  return { content: lines.join('\n'), contentType: 'text/csv; charset=utf-8' };
+  return { content: lines.join('\n') + '\n', contentType: 'text/csv; charset=utf-8' };
 }
 
 export async function adminExportCardSecrets(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const format = str(body.format).toLowerCase();
+  const format = str(body?.format).toLowerCase();
   if (format !== 'txt' && format !== 'csv') throw new ApiError(400, 'error.card_secret_invalid');
-  const ids = await resolveCardSecretTargetIds(c, body);
-  if (!ids.length) throw new ApiError(400, 'error.card_secret_invalid');
+  const batchId = body?.batch_id === undefined || body?.batch_id === null ? 0 : parseStrictUint(body.batch_id);
+  const filter = parseCardSecretFilter(body?.filter);
+  const ids = await resolveExportTargetCardSecretIds(c.db, body?.ids, batchId, filter);
   const rows: Array<Record<string, unknown>> = [];
   for (let i = 0; i < ids.length; i += 200) {
     const chunk = ids.slice(i, i + 200);
@@ -1185,24 +1415,37 @@ export async function adminExportCardSecrets(c: Ctx): Promise<Response> {
 
 export async function adminExportAvailableCardSecrets(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const productId = Number(body.product_id ?? 0) || 0;
-  const skuId = Number(body.sku_id ?? 0) || 0;
-  const batchId = Number(body.batch_id ?? 0) || 0;
-  const limit = Number(body.limit ?? 0) || 0;
-  const format = str(body.format).toLowerCase();
-  const deleteAfter = Boolean(body.delete_after_export);
-  if (!productId || limit <= 0 || (format !== 'txt' && format !== 'csv')) throw new ApiError(400, 'error.card_secret_invalid');
-  const { product } = await resolveCardSecretProduct(c.db, productId, skuId);
-  if (rowString(product.fulfillment_type) !== 'auto') throw new ApiError(400, 'error.card_secret_invalid');
-  const where = ['product_id = ?', 'sku_id = ?', 'status = ?', 'deleted_at IS NULL'];
-  const params: unknown[] = [productId, skuId, 'available'];
+  const productId = body?.product_id === undefined || body?.product_id === null ? 0 : parseStrictUint(body.product_id);
+  const skuId = body?.sku_id === undefined || body?.sku_id === null ? 0 : parseStrictUint(body.sku_id);
+  const batchId = body?.batch_id === undefined || body?.batch_id === null ? 0 : parseStrictUint(body.batch_id);
+  const limit = body?.limit === undefined || body?.limit === null ? 0 : Number(body.limit);
+  const format = str(body?.format).toLowerCase();
+  const deleteAfter = Boolean(body?.delete_after_export);
+  if (!productId || !Number.isFinite(limit) || limit <= 0 || (format !== 'txt' && format !== 'csv')) {
+    throw new ApiError(400, 'error.card_secret_invalid');
+  }
+  const product = await c.db.get<Record<string, unknown>>('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL', [productId]);
+  if (!product) throw new ApiError(404, 'error.card_secret_not_found');
+  if (rowString(product.fulfillment_type).trim() !== 'auto') throw new ApiError(400, 'error.card_secret_invalid');
+  if (skuId > 0) {
+    const sku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE id = ? AND deleted_at IS NULL', [skuId]);
+    if (!sku || rowInt(sku.product_id) !== productId || !rowBool(sku.is_active)) {
+      throw new ApiError(400, 'error.card_secret_invalid');
+    }
+  }
+  const where = ['product_id = ?', 'status = ?', 'deleted_at IS NULL'];
+  const params: unknown[] = [productId, 'available'];
+  if (skuId > 0) {
+    where.push('sku_id = ?');
+    params.push(skuId);
+  }
   if (batchId > 0) {
     where.push('batch_id = ?');
     params.push(batchId);
   }
   const rows = await c.db.all<Record<string, unknown>>(
     `SELECT * FROM card_secrets WHERE ${where.join(' AND ')} ORDER BY id ASC LIMIT ?`,
-    [...params, limit],
+    [...params, Math.trunc(limit)],
   );
   if (!rows.length) throw new ApiError(404, 'error.card_secret_not_found');
   if (rows.length < limit) throw new ApiError(400, 'error.card_secret_insufficient');
@@ -1211,15 +1454,22 @@ export async function adminExportAvailableCardSecrets(c: Ctx): Promise<Response>
   const { content, contentType } = buildCardSecretExport(rows, format);
   await c.db.tx(async (tx) => {
     if (deleteAfter) {
-      await tx.run(`UPDATE card_secrets SET deleted_at = ?, updated_at = ? WHERE id IN (${ids.map(() => '?').join(',')})`, [now, now, ...ids]);
-    } else {
-      await tx.run(`UPDATE card_secrets SET status = 'used', used_at = ?, updated_at = ? WHERE id IN (${ids.map(() => '?').join(',')})`, [
+      await tx.run(`UPDATE card_secrets SET deleted_at = ?, updated_at = ? WHERE id IN (${ids.map(() => '?').join(',')}) AND deleted_at IS NULL`, [
         now,
         now,
         ...ids,
       ]);
+    } else {
+      await tx.run(`UPDATE card_secrets SET status = 'used', updated_at = ? WHERE id IN (${ids.map(() => '?').join(',')}) AND deleted_at IS NULL`, [
+        now,
+        ...ids,
+      ]);
     }
-    await tx.guard(`(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND deleted_at IS NULL AND status = 'used') = ${deleteAfter ? 0 : ids.length}`);
+    await tx.guard(
+      deleteAfter
+        ? `(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND deleted_at IS NULL) = 0`
+        : `(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND deleted_at IS NULL AND status = 'used') = ${ids.length}`,
+    );
   });
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
   return new Response(content, {
@@ -1233,10 +1483,10 @@ export async function adminExportAvailableCardSecrets(c: Ctx): Promise<Response>
 }
 
 export async function adminGetCardSecretStats(c: Ctx): Promise<Response> {
-  const productId = Number(q(c, 'product_id')) || 0;
-  const skuId = Number(q(c, 'sku_id')) || 0;
+  const productId = parseQueryUint(c, 'product_id', true);
+  const skuId = parseQueryUint(c, 'sku_id', false);
   if (!productId) throw new ApiError(400, 'error.card_secret_invalid');
-  if (skuId > 0) await resolveCardSecretProduct(c.db, productId, skuId);
+  if (skuId > 0) await resolveCardSecretSku(c.db, productId, skuId);
   const where = ['product_id = ?', 'deleted_at IS NULL'];
   const params: unknown[] = [productId];
   if (skuId > 0) {
@@ -1261,10 +1511,10 @@ export async function adminGetCardSecretStats(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetCardSecretBatches(c: Ctx): Promise<Response> {
-  const productId = Number(q(c, 'product_id')) || 0;
-  const skuId = Number(q(c, 'sku_id')) || 0;
+  const productId = parseQueryUint(c, 'product_id', true);
+  const skuId = parseQueryUint(c, 'sku_id', false);
   if (!productId) throw new ApiError(400, 'error.card_secret_invalid');
-  if (skuId > 0) await resolveCardSecretProduct(c.db, productId, skuId);
+  if (skuId > 0) await resolveCardSecretSku(c.db, productId, skuId);
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['product_id = ?', 'deleted_at IS NULL'];
   const params: unknown[] = [productId];
@@ -1748,7 +1998,7 @@ export async function adminGenerateInviteCodes(c: Ctx): Promise<Response> {
   const custom = str(body.code).toUpperCase();
   const maxUses = Math.trunc(Number(body.max_uses ?? 0) || 0);
   const note = str(body.note);
-  if (note.length > 255) throw new ApiError(400, 'error.invite_code_params_invalid');
+  if (Array.from(note).length > 255) throw new ApiError(400, 'error.invite_code_params_invalid');
   if (custom) {
     if (!/^[A-Z0-9_-]{4,32}$/.test(custom)) throw new ApiError(400, 'error.invite_code_params_invalid');
     const existing = await c.db.get('SELECT id FROM invite_codes WHERE code = ?', [custom]);
@@ -1821,7 +2071,7 @@ export async function adminUpdateInviteCode(c: Ctx): Promise<Response> {
   let note = rowString(existing.note);
   if (body.note !== undefined) {
     note = str(body.note);
-    if (note.length > 255) throw new ApiError(400, 'error.invite_code_params_invalid');
+    if (Array.from(note).length > 255) throw new ApiError(400, 'error.invite_code_params_invalid');
   }
   const now = new Date().toISOString();
   await c.db.run('UPDATE invite_codes SET max_uses = ?, expires_at = ?, status = ?, note = ?, updated_at = ? WHERE id = ?', [

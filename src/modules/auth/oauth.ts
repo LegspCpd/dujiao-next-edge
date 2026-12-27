@@ -16,7 +16,11 @@ import {
 } from '../../core/crypto';
 import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, forbidden, notFound, ok, readJson, unauthorized, type Ctx, type Router } from '../../core/http';
+import { isValidBareEmailAddress } from '../../core/mailer';
+import { keyByUserIdAndIp, loginRateLimit } from '../../core/ratelimit';
 import { serverConfig } from '../../core/runtime';
+import { normalizeHost } from '../reseller/common';
+import { tenantFromCtx } from '../reseller/tenant';
 import { getGoogleAuthConfig, getRegistrationConfig, getTelegramAuthConfig, parseBool } from '../../core/settings';
 import {
   findUserByEmail,
@@ -147,7 +151,12 @@ interface GoogleVerified {
   picture: string;
   hd: string;
   emailAuthoritative: boolean;
+  authAt: string;
+  clientId: string;
 }
+
+const GOOGLE_JWKS_FORCE_REFRESH_KEY = 'google:jwks:force_refresh';
+const GOOGLE_JWKS_FORCE_REFRESH_COOLDOWN_MS = 5000;
 
 async function fetchGoogleJwks(c: Ctx, force = false): Promise<Record<string, { n: string; e: string }>> {
   if (!force) {
@@ -160,19 +169,39 @@ async function fetchGoogleJwks(c: Ctx, force = false): Promise<Record<string, { 
         /* ignore */
       }
     }
+  } else {
+    const last = await c.cache.get(GOOGLE_JWKS_FORCE_REFRESH_KEY);
+    const lastAt = Number(last || 0);
+    if (Number.isFinite(lastAt) && lastAt > 0 && Date.now() - lastAt < GOOGLE_JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+      const cached = await c.cache.get(GOOGLE_JWKS_CACHE_KEY);
+      if (cached) {
+        try {
+          const parsed = JSON.parse(cached);
+          if (isObj(parsed) && Object.keys(parsed).length) return parsed;
+        } catch {
+          /* ignore */
+        }
+      }
+      return {};
+    }
   }
   let res: Response;
   try {
     res = await fetch(GOOGLE_JWKS_URL, { headers: { Accept: 'application/json' } });
   } catch {
-    throw new ApiError(503, 'error.google_service_unavailable');
+    if (force) await c.cache.set(GOOGLE_JWKS_FORCE_REFRESH_KEY, String(Date.now()), 60).catch(() => {});
+    throw new ApiError(500, 'error.google_service_unavailable');
   }
-  if (!res.ok) throw new ApiError(503, 'error.google_service_unavailable');
+  if (!res.ok) {
+    if (force) await c.cache.set(GOOGLE_JWKS_FORCE_REFRESH_KEY, String(Date.now()), 60).catch(() => {});
+    throw new ApiError(500, 'error.google_service_unavailable');
+  }
   let body: any;
   try {
     body = await res.json();
   } catch {
-    throw new ApiError(503, 'error.google_service_unavailable');
+    if (force) await c.cache.set(GOOGLE_JWKS_FORCE_REFRESH_KEY, String(Date.now()), 60).catch(() => {});
+    throw new ApiError(500, 'error.google_service_unavailable');
   }
   const keys: Record<string, { n: string; e: string }> = {};
   for (const item of Array.isArray(body?.keys) ? body.keys : []) {
@@ -182,17 +211,22 @@ async function fetchGoogleJwks(c: Ctx, force = false): Promise<Record<string, { 
     if (!str(item.n) || !str(item.e)) continue;
     keys[str(item.kid)] = { n: str(item.n), e: str(item.e) };
   }
-  if (!Object.keys(keys).length) throw new ApiError(503, 'error.google_service_unavailable');
+  if (!Object.keys(keys).length) {
+    if (force) await c.cache.set(GOOGLE_JWKS_FORCE_REFRESH_KEY, String(Date.now()), 60).catch(() => {});
+    throw new ApiError(500, 'error.google_service_unavailable');
+  }
   let ttl = 3600;
   const m = (res.headers.get('Cache-Control') || '').match(/max-age=(\d+)/i);
   if (m) ttl = Math.max(60, Math.min(Number(m[1]) || 3600, 86400));
   await c.cache.set(GOOGLE_JWKS_CACHE_KEY, JSON.stringify(keys), ttl);
+  if (force) await c.cache.set(GOOGLE_JWKS_FORCE_REFRESH_KEY, String(Date.now()), 60).catch(() => {});
   return keys;
 }
 
 async function verifyRs256Jwt(
   token: string,
   jwks: Record<string, { n: string; e: string }>,
+  options?: { allowSingleKey?: boolean },
 ): Promise<{ header: Record<string, any>; payload: Record<string, any> } | null> {
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -207,8 +241,11 @@ async function verifyRs256Jwt(
   if (!isObj(header) || !isObj(payload)) return null;
   if (header.alg !== 'RS256') return null;
   const kid = str(header.kid);
-  if (!kid) return null;
-  const jwk = jwks[kid];
+  let jwk = kid ? jwks[kid] : undefined;
+  if (!jwk && options?.allowSingleKey) {
+    const values = Object.values(jwks);
+    if (values.length === 1) jwk = values[0];
+  }
   if (!jwk) return null;
   try {
     const key = await crypto.subtle.importKey(
@@ -268,14 +305,11 @@ async function verifyGoogleCredential(c: Ctx, credentialRaw: unknown): Promise<G
   }
   if (typeof payload.exp !== 'number' || payload.exp + skew <= now) throw new ApiError(400, 'error.google_credential_expired');
   if (typeof payload.iat !== 'number' || payload.iat > now + skew) throw new ApiError(400, 'error.google_credential_invalid');
+  if (typeof payload.nbf === 'number' && payload.nbf - skew > now) throw new ApiError(400, 'error.google_credential_invalid');
   const sub = str(payload.sub);
   if (!sub || sub.length > 255) throw new ApiError(400, 'error.google_credential_invalid');
-  let email: string;
-  try {
-    email = normalizeEmail(payload.email);
-  } catch {
-    throw new ApiError(400, 'error.google_credential_invalid');
-  }
+  const email = String(payload.email ?? '').trim().toLowerCase();
+  if (!email || !isValidBareEmailAddress(email)) throw new ApiError(400, 'error.google_credential_invalid');
   if (payload.email_verified !== true) throw new ApiError(400, 'error.google_email_unverified');
   const hd = str(payload.hd).toLowerCase();
   let picture = str(payload.picture);
@@ -295,6 +329,8 @@ async function verifyGoogleCredential(c: Ctx, credentialRaw: unknown): Promise<G
     picture,
     hd,
     emailAuthoritative: email.endsWith('@gmail.com') || hd !== '',
+    authAt: new Date(payload.iat * 1000).toISOString(),
+    clientId: cfg.client_id,
   };
 }
 
@@ -524,7 +560,7 @@ async function createExternalUser(
 ): Promise<{ user: Record<string, unknown>; inviteCodeId: number | null }> {
   const reg = await getRegistrationConfig(c.db);
   if (!reg.registration_enabled) throw forbidden('error.registration_disabled');
-  if (reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
+  if (!isTelegramPlaceholderEmail(input.email) && reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
     const domain = input.email.split('@')[1] || '';
     if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
   }
@@ -579,14 +615,14 @@ async function loginWithVerifiedGoogle(c: Ctx, verified: GoogleVerified, inviteC
     await updateIdentity(c.db, identity.id, {
       username: verified.email,
       avatarUrl: verified.picture,
-      authAt: new Date().toISOString(),
+      authAt: verified.authAt,
     });
     return completeExternalLogin(c, user, 'google');
   }
 
   let user = await findUserByEmail(c.db, verified.email);
   if (user) {
-    if (!verified.emailAuthoritative) throw badRequest('error.google_auto_link_forbidden');
+    if (!verified.emailAuthoritative) throw forbidden('error.google_auto_link_forbidden');
     if (rowString(user.status).toLowerCase() !== 'active') throw unauthorized('error.user_disabled');
     if (!user.email_verified_at) {
       const now = new Date().toISOString();
@@ -594,7 +630,7 @@ async function loginWithVerifiedGoogle(c: Ctx, verified: GoogleVerified, inviteC
       user = { ...user, email_verified_at: now };
     }
   } else {
-    if (!verified.emailAuthoritative) throw badRequest('error.google_auto_link_forbidden');
+    if (!verified.emailAuthoritative) throw forbidden('error.google_auto_link_forbidden');
     const reg = await getRegistrationConfig(c.db);
     if (reg.registration_enabled && reg.invite_only_enabled && !str(inviteCode)) {
       return inviteRequiredResponse(c, 'google', verified as unknown as Record<string, unknown>);
@@ -618,13 +654,13 @@ async function loginWithVerifiedGoogle(c: Ctx, verified: GoogleVerified, inviteC
       providerUserId: verified.sub,
       username: verified.email,
       avatarUrl: verified.picture,
-      authAt: new Date().toISOString(),
+      authAt: verified.authAt,
     });
   } else {
     await updateIdentity(c.db, current.id, {
       username: verified.email,
       avatarUrl: verified.picture,
-      authAt: new Date().toISOString(),
+      authAt: verified.authAt,
     });
   }
   return completeExternalLogin(c, user, 'google');
@@ -663,13 +699,13 @@ async function bindGoogle(c: Ctx, userId: number, verified: GoogleVerified): Pro
       providerUserId: verified.sub,
       username: verified.email,
       avatarUrl: verified.picture,
-      authAt: new Date().toISOString(),
+      authAt: verified.authAt,
     });
   } else {
     await updateIdentity(c.db, current.id, {
       username: verified.email,
       avatarUrl: verified.picture,
-      authAt: new Date().toISOString(),
+      authAt: verified.authAt,
     });
   }
   return ok(c, await googleBindingResponse(c, userId));
@@ -743,10 +779,50 @@ function googleCallbackRedirect(flow: string, errorCode: string, cookies: string
   return new Response(null, { status: 303, headers });
 }
 
+interface GoogleRedirectTenant {
+  host: string;
+  isMain: boolean;
+  hasResellerId: boolean;
+  resellerId: number;
+}
+
+function googleRedirectTenant(c: Ctx): GoogleRedirectTenant | null {
+  const tenant = tenantFromCtx(c);
+  if (tenant.unavailable) return null;
+  const host = normalizeHost(tenant.host);
+  if (!host) return null;
+  if (tenant.isMain) {
+    if (tenant.resellerId !== null) return null;
+    return { host, isMain: true, hasResellerId: false, resellerId: 0 };
+  }
+  if (tenant.resellerId === null || tenant.resellerId === 0) return null;
+  return { host, isMain: false, hasResellerId: true, resellerId: tenant.resellerId };
+}
+
+function sameGoogleRedirectTenant(raw: unknown, current: GoogleRedirectTenant): boolean {
+  if (!isObj(raw)) return false;
+  const host = normalizeHost(str(raw.host));
+  if (!host || host !== current.host) return false;
+  return (
+    Boolean(raw.isMain) === current.isMain &&
+    Boolean(raw.hasResellerId) === current.hasResellerId &&
+    rowInt(raw.resellerId) === current.resellerId
+  );
+}
+
 async function createGoogleRedirectIntent(c: Ctx, flow: 'login' | 'bind', userId: number): Promise<Response> {
+  const cfg = await loadGoogleConfig(c.db);
+  if (!cfg.enabled) throw new ApiError(400, 'error.google_auth_disabled');
+  if (!cfg.client_id) throw new ApiError(500, 'error.google_auth_config_invalid');
+  const tenant = googleRedirectTenant(c);
+  if (!tenant) throw forbidden('error.google_redirect_context_mismatch');
   const state = randomHandle();
-  const host = c.url.host.toLowerCase();
-  await c.cache.set(`google:redirect:intent:${state}`, JSON.stringify({ flow, userId, host }), GOOGLE_REDIRECT_INTENT_TTL);
+  const storedUserId = flow === 'login' ? 0 : userId;
+  await c.cache.set(
+    `google:redirect:intent:${state}`,
+    JSON.stringify({ flow, userId: storedUserId, tenant }),
+    GOOGLE_REDIRECT_INTENT_TTL,
+  );
   return ok(
     c,
     { state, expires_in: GOOGLE_REDIRECT_INTENT_TTL, issued_at: new Date().toISOString() },
@@ -801,7 +877,8 @@ export async function googleRedirectCallback(c: Ctx): Promise<Response> {
     return googleCallbackRedirect('login', 'session_expired', [clearIntent]);
   }
   const flow = intent.flow === 'bind' ? 'bind' : 'login';
-  if (str(intent.host).toLowerCase() !== c.url.host.toLowerCase()) {
+  const currentTenant = googleRedirectTenant(c);
+  if (!currentTenant || !sameGoogleRedirectTenant(intent.tenant, currentTenant)) {
     return googleCallbackRedirect(flow, 'tenant_mismatch', [clearIntent]);
   }
   try {
@@ -809,7 +886,7 @@ export async function googleRedirectCallback(c: Ctx): Promise<Response> {
     const handle = randomHandle();
     await c.cache.set(
       `google:redirect:handoff:${handle}`,
-      JSON.stringify({ flow, userId: rowInt(intent.userId), host: str(intent.host).toLowerCase(), verified }),
+      JSON.stringify({ flow, userId: rowInt(intent.userId), tenant: currentTenant, verified }),
       GOOGLE_REDIRECT_HANDOFF_TTL,
     );
     const handoffCookie = cookieHeader(GOOGLE_REDIRECT_HANDOFF_COOKIE, handle, GOOGLE_REDIRECT_HANDOFF_TTL, 'Lax');
@@ -838,13 +915,26 @@ function clearHandoffCookie(): string {
   return cookieHeader(GOOGLE_REDIRECT_HANDOFF_COOKIE, '', -1, 'Lax');
 }
 
+async function validateGoogleRedirectHandoffRuntime(c: Ctx, verified: GoogleVerified): Promise<void> {
+  const cfg = await loadGoogleConfig(c.db);
+  if (!cfg.enabled) throw new ApiError(400, 'error.google_auth_disabled');
+  if (!cfg.client_id) throw new ApiError(500, 'error.google_auth_config_invalid');
+  if (!verified || !verified.clientId || verified.clientId !== cfg.client_id) {
+    throw badRequest('error.google_redirect_session_expired');
+  }
+}
+
 export async function googleRedirectExchangeLogin(c: Ctx): Promise<Response> {
   const handoff = await takeGoogleHandoff(c);
   if (!handoff) throw badRequest('error.google_redirect_session_expired');
   const { data } = handoff;
-  if (data.flow !== 'login') throw badRequest('error.google_redirect_session_expired');
-  if (str(data.host).toLowerCase() !== c.url.host.toLowerCase()) throw forbidden('error.google_redirect_context_mismatch');
+  const currentTenant = googleRedirectTenant(c);
+  if (!currentTenant || !sameGoogleRedirectTenant(data.tenant, currentTenant)) {
+    throw forbidden('error.google_redirect_context_mismatch');
+  }
+  if (data.flow !== 'login' || rowInt(data.userId) !== 0) throw badRequest('error.google_redirect_session_expired');
   const verified = data.verified as GoogleVerified;
+  await validateGoogleRedirectHandoffRuntime(c, verified);
   const res = await loginWithVerifiedGoogle(c, verified);
   const headers = new Headers(res.headers);
   appendCookie(headers, clearHandoffCookie());
@@ -855,11 +945,15 @@ export async function googleRedirectExchangeBind(c: Ctx): Promise<Response> {
   const handoff = await takeGoogleHandoff(c);
   if (!handoff) throw badRequest('error.google_redirect_session_expired');
   const { data } = handoff;
-  if (data.flow !== 'bind') throw badRequest('error.google_redirect_session_expired');
-  if (str(data.host).toLowerCase() !== c.url.host.toLowerCase() || rowInt(data.userId) !== c.user!.userId) {
+  const currentTenant = googleRedirectTenant(c);
+  if (!currentTenant || !sameGoogleRedirectTenant(data.tenant, currentTenant)) {
     throw forbidden('error.google_redirect_context_mismatch');
   }
-  const res = await bindGoogle(c, c.user!.userId, data.verified as GoogleVerified);
+  if (data.flow !== 'bind') throw badRequest('error.google_redirect_session_expired');
+  if (rowInt(data.userId) !== c.user!.userId) throw forbidden('error.google_redirect_context_mismatch');
+  const verified = data.verified as GoogleVerified;
+  await validateGoogleRedirectHandoffRuntime(c, verified);
+  const res = await bindGoogle(c, c.user!.userId, verified);
   const headers = new Headers(res.headers);
   appendCookie(headers, clearCookieHeader());
   return new Response(res.body, { status: res.status, headers });
@@ -1302,7 +1396,7 @@ async function completeTelegramOidc(
   if (!idToken) throw badRequest('error.telegram_oidc_token_exchange_failed');
 
   let jwks = await fetchTelegramJwks(c);
-  let verifiedJwt = await verifyRs256Jwt(idToken, jwks);
+  let verifiedJwt = await verifyRs256Jwt(idToken, jwks, { allowSingleKey: true });
   if (!verifiedJwt) {
     const kid = (() => {
       try {
@@ -1314,7 +1408,7 @@ async function completeTelegramOidc(
     if (kid && !jwks[kid]) {
       await c.cache.delete(TELEGRAM_OIDC_JWKS_CACHE_KEY);
       jwks = await fetchTelegramJwks(c);
-      verifiedJwt = await verifyRs256Jwt(idToken, jwks);
+      verifiedJwt = await verifyRs256Jwt(idToken, jwks, { allowSingleKey: true });
     }
   }
   if (!verifiedJwt) throw badRequest('error.telegram_oidc_id_token_invalid');
@@ -1463,21 +1557,23 @@ export async function userCompleteInviteRegistration(c: Ctx): Promise<Response> 
 
 export function registerOAuthRoutes(router: Router): void {
   const user = [requireUser()];
+  const loginLimit = [loginRateLimit()];
+  const bindLimit = [requireUser(), loginRateLimit(keyByUserIdAndIp)];
 
-  router.post('/api/v1/auth/google/login', googleLogin);
-  router.post('/api/v1/auth/google/redirect/intent', googleRedirectLoginIntent);
+  router.post('/api/v1/auth/google/login', googleLogin, loginLimit);
+  router.post('/api/v1/auth/google/redirect/intent', googleRedirectLoginIntent, loginLimit);
   router.post('/api/v1/auth/google/redirect/callback', googleRedirectCallback);
   router.post('/api/v1/auth/google/redirect/exchange', googleRedirectExchangeLogin);
   router.get('/api/v1/me/google', googleGetBinding, user);
-  router.post('/api/v1/me/google/bind', googleBind, user);
+  router.post('/api/v1/me/google/bind', googleBind, bindLimit);
   router.delete('/api/v1/me/google/unbind', googleUnbind, user);
-  router.post('/api/v1/me/google/redirect/intent', googleRedirectBindIntent, user);
+  router.post('/api/v1/me/google/redirect/intent', googleRedirectBindIntent, bindLimit);
   router.post('/api/v1/me/google/redirect/exchange', googleRedirectExchangeBind, user);
 
-  router.post('/api/v1/auth/telegram/login', telegramLogin);
-  router.post('/api/v1/auth/telegram/miniapp/login', telegramMiniAppLogin);
-  router.get('/api/v1/auth/telegram/oidc/start', telegramOidcStartLogin);
-  router.post('/api/v1/auth/telegram/oidc/callback', telegramOidcCallbackLogin);
+  router.post('/api/v1/auth/telegram/login', telegramLogin, loginLimit);
+  router.post('/api/v1/auth/telegram/miniapp/login', telegramMiniAppLogin, loginLimit);
+  router.get('/api/v1/auth/telegram/oidc/start', telegramOidcStartLogin, loginLimit);
+  router.post('/api/v1/auth/telegram/oidc/callback', telegramOidcCallbackLogin, loginLimit);
   router.get('/api/v1/me/telegram', telegramGetBinding, user);
   router.post('/api/v1/me/telegram/bind', telegramBind, user);
   router.post('/api/v1/me/telegram/miniapp/bind', telegramMiniAppBind, user);
@@ -1487,5 +1583,5 @@ export function registerOAuthRoutes(router: Router): void {
 
   router.post('/api/v1/me/email/send-verify-code', userSendChangeEmailCode, user);
   router.post('/api/v1/me/email/change', userChangeEmail, user);
-  router.post('/api/v1/auth/invite/complete', userCompleteInviteRegistration);
+  router.post('/api/v1/auth/invite/complete', userCompleteInviteRegistration, loginLimit);
 }
