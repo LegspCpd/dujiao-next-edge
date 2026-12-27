@@ -79,11 +79,27 @@ export async function adminGetTelegramBroadcast(c: Ctx): Promise<Response> {
 }
 
 export async function adminCreateTelegramBroadcast(c: Ctx): Promise<Response> {
-  const body = await readJson<Record<string, unknown>>(c);
+  const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
   const title = typeof body.title === 'string' ? body.title : '';
   const recipientType = typeof body.recipient_type === 'string' ? body.recipient_type : '';
   const messageHtml = typeof body.message_html === 'string' ? body.message_html : '';
   if (!title.trim() || !recipientType.trim() || !messageHtml.trim()) throw badRequest('error.bad_request');
+  if (body.attachment_url !== undefined && body.attachment_url !== null && typeof body.attachment_url !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.attachment_name !== undefined && body.attachment_name !== null && typeof body.attachment_name !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.user_ids !== undefined && body.user_ids !== null) {
+    if (!Array.isArray(body.user_ids)) throw badRequest('error.bad_request');
+    for (const raw of body.user_ids) {
+      if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) throw badRequest('error.bad_request');
+    }
+  }
+  if (body.filters !== undefined && body.filters !== null) {
+    if (typeof body.filters !== 'object' || Array.isArray(body.filters)) throw badRequest('error.bad_request');
+  }
   try {
     const result = await createBroadcast(c, {
       title,

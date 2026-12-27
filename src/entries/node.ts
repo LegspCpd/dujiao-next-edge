@@ -4,6 +4,7 @@ import { extname, join, normalize, resolve } from 'node:path';
 import { createApp, handleRequest, isReservedPath, type App } from '../app';
 import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
+import { serverConfig, validateAdminPath } from '../core/runtime';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -83,7 +84,9 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
   const env = options.env;
   const app: App = await createApp(env);
   const staticDir = options.staticDir ? resolve(options.staticDir) : '';
-  const adminPath = (options.adminPath || String(env.ADMIN_PATH || '/admin')).replace(/\/+$/, '') || '/admin';
+  const adminPath = options.adminPath || serverConfig(env).adminPath;
+  const adminPathError = validateAdminPath(adminPath);
+  if (adminPathError) throw new Error(`invalid ADMIN_PATH: ${adminPathError}`);
 
   function serveStatic(pathname: string): { body: Buffer; contentType: string } | null {
     if (!staticDir || !existsSync(staticDir)) return null;
@@ -99,10 +102,18 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
   function serveSpaIndex(pathname: string): { body: Buffer; contentType: string } | null {
     if (!staticDir || !existsSync(staticDir)) return null;
     const isAdmin = pathname === adminPath || pathname.startsWith(adminPath + '/');
-    const candidates = isAdmin ? [join(staticDir, adminPath, 'index.html'), join(staticDir, 'admin', 'index.html')] : [join(staticDir, 'index.html')];
-    for (const candidate of candidates) {
-      if (existsSync(candidate)) return { body: readFileSync(candidate), contentType: 'text/html; charset=utf-8' };
+    if (isAdmin) {
+      const candidates = [join(staticDir, adminPath, 'index.html'), join(staticDir, 'admin', 'index.html')];
+      for (const candidate of candidates) {
+        if (existsSync(candidate)) {
+          const html = readFileSync(candidate, 'utf8').replaceAll('__DJ_ADMIN_BASE__', adminPath);
+          return { body: Buffer.from(html, 'utf8'), contentType: 'text/html; charset=utf-8' };
+        }
+      }
+      return null;
     }
+    const candidate = join(staticDir, 'index.html');
+    if (existsSync(candidate)) return { body: readFileSync(candidate), contentType: 'text/html; charset=utf-8' };
     return null;
   }
 
@@ -141,6 +152,17 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
         return;
       }
 
+      const isAdminPath = url.pathname === adminPath || url.pathname.startsWith(adminPath + '/');
+      if (isAdminPath) {
+        const adminIndex = serveSpaIndex(url.pathname);
+        if (adminIndex) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', adminIndex.contentType);
+          res.setHeader('Cache-Control', 'no-cache');
+          res.end(adminIndex.body);
+          return;
+        }
+      }
       const file = serveStatic(url.pathname);
       if (file) {
         res.statusCode = 200;
@@ -152,6 +174,7 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
       if (index) {
         res.statusCode = 200;
         res.setHeader('Content-Type', index.contentType);
+        res.setHeader('Cache-Control', 'no-cache');
         res.end(index.body);
         return;
       }

@@ -1,5 +1,5 @@
 import { createBaseCtx, errorToResponse, fail, jsonResponse, Router, type AppEnv, type Ctx, type Middleware } from './core/http';
-import { createRuntime, type Runtime } from './core/runtime';
+import { createRuntime, serverConfig, validateAdminPath, type Runtime } from './core/runtime';
 import { ensureDefaultAdmin } from './core/bootstrap';
 import { registerPublicConfigRoutes } from './modules/public-config/routes';
 import { registerPublicCatalogRoutes } from './modules/catalog/public';
@@ -105,6 +105,8 @@ function securityHeadersMiddleware(): Middleware {
 }
 
 export async function createApp(env: AppEnv): Promise<App> {
+  const adminPathError = validateAdminPath(serverConfig(env).adminPath);
+  if (adminPathError) throw new Error(`invalid ADMIN_PATH: ${adminPathError}`);
   const runtime = await createRuntime(env);
   await ensureDefaultAdmin(runtime.db, env);
   return { router: buildRouter(), runtime };

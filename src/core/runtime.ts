@@ -187,6 +187,30 @@ export function serverConfig(env: AppEnv): ServerConfig {
   };
 }
 
+const ADMIN_PATH_SEGMENT = /^[A-Za-z0-9._~@-]+$/;
+const ADMIN_RESERVED_PATHS = ['/api', '/uploads', '/health'];
+
+/** Mirrors Go internal/web.ValidateAdminPath. Returns an error message or null. */
+export function validateAdminPath(p: string): string | null {
+  if (!p.startsWith('/')) return `web.admin_path must start with '/', got ${JSON.stringify(p)}`;
+  if (p === '/') return "web.admin_path cannot be '/' (conflicts with user SPA fallback)";
+  if (p.endsWith('/')) return `web.admin_path cannot end with '/', got ${JSON.stringify(p)}`;
+  for (const seg of p.slice(1).split('/')) {
+    if (!ADMIN_PATH_SEGMENT.test(seg)) {
+      return `web.admin_path segment ${JSON.stringify(seg)} is invalid in ${JSON.stringify(p)}: each segment must be a literal path made of letters, digits, '-', '.', '_', '~' or '@'`;
+    }
+    if (seg === '.' || seg === '..') {
+      return `web.admin_path cannot contain ${JSON.stringify(seg)} as a path segment, got ${JSON.stringify(p)}`;
+    }
+  }
+  for (const r of ADMIN_RESERVED_PATHS) {
+    if (p === r || p.startsWith(r + '/') || r.startsWith(p + '/')) {
+      return `web.admin_path ${JSON.stringify(p)} conflicts with reserved path ${JSON.stringify(r)}`;
+    }
+  }
+  return null;
+}
+
 // ---------- Reseller configuration (env vars with config.yml defaults) ----------
 
 export interface ResellerConfig {

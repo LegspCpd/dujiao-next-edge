@@ -9,7 +9,13 @@ import { findWalletTransactionByReference } from '../wallet/helpers';
 import { parseRfc3339Strict } from '../../core/reporting';
 import { getOrderConfig, getSetting, getSiteConfig, parseBool, SETTING_KEYS } from '../../core/settings';
 import { sendWalletRechargeRefundEmail } from '../order/email';
-import { checkAndDowngrade, qualifiedRefundLevel } from '../memberlevel/service';
+import {
+  checkAndDowngrade,
+  MemberLevelUpdateConflictError,
+  MemberLevelUserNotFoundError,
+  qualifiedRefundLevel,
+  type MemberLevelRow,
+} from '../memberlevel/service';
 
 function parseAdminParamId(c: Ctx, key = 'id'): number {
   const raw = String(c.params[key] ?? '').trim();
@@ -100,7 +106,7 @@ export function adminUser(row: Record<string, unknown>, balance?: string): Recor
     total_recharged: formatMoney(parseMoney(row.total_recharged)),
     total_spent: formatMoney(parseMoney(row.total_spent)),
     ...(rowString(row.admin_note) ? { admin_note: rowString(row.admin_note) } : {}),
-    totp_enabled_at: rowTime(row.totp_enabled_at),
+    ...(rowTime(row.totp_enabled_at) ? { totp_enabled_at: rowTime(row.totp_enabled_at) } : {}),
     email_verified_at: rowTime(row.email_verified_at),
     last_login_at: rowTime(row.last_login_at),
     ...(rowIntOrNull(row.invite_code_id) !== null ? { invite_code_id: rowIntOrNull(row.invite_code_id) } : {}),
@@ -468,15 +474,17 @@ function parseAdminUserId(c: Ctx): number {
 }
 
 function parseDecimalStrict(raw: unknown): bigint | null {
-  const s = String(raw ?? '').trim();
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
   if (!s) return null;
   if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(s)) return null;
   return parseMoney(s);
 }
 
 function parseMoneyMax2Decimals(raw: unknown): bigint | null {
-  const s = String(raw ?? '').trim();
-  if (!s) return null;
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || [...s].length > 32) return null;
   if (!/^[+-]?(\d+(\.\d{1,2})?|\.\d{1,2})$/.test(s)) return null;
   return parseMoney(s);
 }
@@ -535,18 +543,28 @@ export async function adminGetUserWalletTransactions(c: Ctx): Promise<Response> 
 export async function adminAdjustUserWallet(c: Ctx): Promise<Response> {
   const id = parseAdminUserId(c);
   const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (body.operation !== undefined && body.operation !== null && typeof body.operation !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.currency !== undefined && body.currency !== null && typeof body.currency !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const amount = parseDecimalStrict(body.amount);
   if (amount === null || amount <= 0n) throw badRequest('error.bad_request');
-  const operation = String(body.operation ?? '').trim().toLowerCase();
+  const operation = (typeof body.operation === 'string' ? body.operation : '').trim().toLowerCase();
   if (operation !== 'add' && operation !== 'subtract') throw badRequest('error.bad_request');
-  const remark = String(body.remark ?? '').trim();
+  const remark = (typeof body.remark === 'string' ? body.remark : '').trim();
   if (!remark) throw badRequest('error.wallet_adjust_remark_required');
   const site = await getSiteConfig(c.db);
   const currency = (site.currency || 'CNY').trim().toUpperCase();
-  const requestedCurrency = String(body.currency ?? '').trim().toUpperCase();
+  const requestedCurrency = (typeof body.currency === 'string' ? body.currency : '').trim().toUpperCase();
   if (requestedCurrency && requestedCurrency !== currency) throw badRequest('error.payment_currency_mismatch');
   const operatorAdminId = c.admin?.adminId ?? 0;
-  if (!operatorAdminId) throw badRequest('error.bad_request');
+  if (!operatorAdminId) throw new ApiError(500, 'error.user_update_failed');
   const reference = `admin_adjust:${id}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
   try {
     if (operation === 'subtract') {
@@ -681,14 +699,14 @@ export async function adminListWalletRecharges(c: Ctx): Promise<Response> {
   }
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(
-    `SELECT COUNT(*) AS total FROM wallet_recharge_orders r LEFT JOIN users u ON u.id = r.user_id WHERE ${whereSql}`,
+    `SELECT COUNT(*) AS total FROM wallet_recharge_orders r LEFT JOIN users u ON u.id = r.user_id AND u.deleted_at IS NULL WHERE ${whereSql}`,
     params,
   );
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT r.*, u.email AS user_email, u.display_name AS user_display_name, ch.name AS channel_name, p.status AS payment_status
+    `SELECT r.*, u.id AS user_row_id, u.email AS user_email, u.display_name AS user_display_name, ch.name AS channel_name, p.status AS payment_status
        FROM wallet_recharge_orders r
-       LEFT JOIN users u ON u.id = r.user_id
+       LEFT JOIN users u ON u.id = r.user_id AND u.deleted_at IS NULL
        LEFT JOIN payment_channels ch ON ch.id = r.channel_id
        LEFT JOIN payments p ON p.id = r.payment_id
       WHERE ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
@@ -696,7 +714,9 @@ export async function adminListWalletRecharges(c: Ctx): Promise<Response> {
   );
   const items = rows.map((r) => ({
     ...rechargeRow(r),
-    ...(rowString(r.user_email) ? { user: { id: rowInt(r.user_id), email: rowString(r.user_email), display_name: rowString(r.user_display_name) } } : {}),
+    ...(rowIntOrNull(r.user_row_id) !== null
+      ? { user: { id: rowInt(r.user_id), email: rowString(r.user_email), display_name: rowString(r.user_display_name) } }
+      : {}),
     ...(rowString(r.channel_name) ? { channel_name: rowString(r.channel_name) } : {}),
     ...(rowString(r.payment_status) ? { payment_status: rowString(r.payment_status) } : {}),
   }));
@@ -741,7 +761,9 @@ function isRechargeRefundWindowExpired(createdAt: string | null, paidAt: string 
   if (!baseRaw) return false;
   const base = new Date(baseRaw);
   if (Number.isNaN(base.getTime())) return false;
-  return now.getTime() > base.getTime() + days * 86400000;
+  const expiry = new Date(base.getTime());
+  expiry.setUTCDate(expiry.getUTCDate() + days);
+  return now.getTime() > expiry.getTime();
 }
 
 function roundDivHalfUp(num: bigint, den: bigint): bigint {
@@ -852,11 +874,20 @@ export async function adminConfirmRecharge(c: Ctx): Promise<Response> {
   const id = Number(rawId);
   if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
-  const paymentId = Number(body.payment_id ?? 0) || 0;
-  if (paymentId <= 0) throw badRequest('error.bad_request');
-  const providerRef = String(body.provider_ref ?? '').trim();
-  const remark = String(body.remark ?? '').trim();
-  if (providerRef.length > 255 || remark.length > 500) throw badRequest('error.bad_request');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (typeof body.payment_id !== 'number' || !Number.isInteger(body.payment_id) || body.payment_id <= 0) {
+    throw badRequest('error.bad_request');
+  }
+  const paymentId = body.payment_id;
+  if (body.provider_ref !== undefined && body.provider_ref !== null && typeof body.provider_ref !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  const providerRef = (typeof body.provider_ref === 'string' ? body.provider_ref : '').trim();
+  const remark = (typeof body.remark === 'string' ? body.remark : '').trim();
+  if ([...providerRef].length > 255 || [...remark].length > 500) throw badRequest('error.bad_request');
   try {
     await manualConfirmWalletRecharge(
       c.db,
@@ -884,18 +915,33 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
   const id = Number(rawId);
   if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (
+    body.payment_fee_refunded !== undefined &&
+    body.payment_fee_refunded !== null &&
+    typeof body.payment_fee_refunded !== 'boolean'
+  ) {
+    throw badRequest('error.bad_request');
+  }
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.request_id !== undefined && body.request_id !== null && typeof body.request_id !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const adminId = c.admin?.adminId ?? 0;
-  const requestId = String(body.request_id ?? '').trim();
-  const remark = String(body.remark ?? '').trim();
-  const paymentFeeRefunded = Boolean(body.payment_fee_refunded);
+  const requestId = typeof body.request_id === 'string' ? body.request_id : '';
+  const remark = (typeof body.remark === 'string' ? body.remark : '').trim();
+  const paymentFeeRefunded = body.payment_fee_refunded === true;
   const amount = parseMoneyMax2Decimals(body.amount);
   const requestIdValid =
     /^[\p{L}\p{N}]+$/u.test(requestId) ||
     /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(requestId);
+  const requestIdLength = [...requestId].length;
   if (
     !adminId ||
-    requestId.length < 16 ||
-    requestId.length > 64 ||
+    requestIdLength < 16 ||
+    requestIdLength > 64 ||
     !requestIdValid ||
     amount === null ||
     amount <= 0n ||
@@ -962,11 +1008,6 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
     if (parseMoney(account.balance) < amount) throw new ApiError(400, 'error.recharge_refund_insufficient');
     const newRefunded = refundedBefore + amount;
     const statusNext = newRefunded >= total ? 'refunded' : 'partially_refunded';
-    const refundLevel = await qualifiedRefundLevel(c.db, userId);
-    const userRow = await c.db.get<{ total_recharged: unknown; total_spent: unknown }>(
-      'SELECT total_recharged, total_spent FROM users WHERE id = ? AND deleted_at IS NULL',
-      [userId],
-    );
     const currency = rowString(row.currency) || 'CNY';
     const amountStr = formatMoney(amount);
     try {
@@ -1009,17 +1050,14 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
           now,
           id,
         ]);
+        let refundLevel: MemberLevelRow | null = null;
+        refundLevel = await qualifiedRefundLevel(tx, userId);
         await tx.run(
           'UPDATE users SET total_recharged = CASE WHEN total_recharged >= ? THEN total_recharged - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
           [amountStr, amountStr, now, userId],
         );
         if (refundLevel) {
-          const rechargedBefore = parseMoney(userRow?.total_recharged ?? 0);
-          const rechargedAfter = rechargedBefore > amount ? rechargedBefore - amount : 0n;
-          await checkAndDowngrade(tx, userId, refundLevel, {
-            totalRecharged: rechargedAfter,
-            totalSpent: parseMoney(userRow?.total_spent ?? 0),
-          });
+          await checkAndDowngrade(tx, userId, refundLevel);
         }
       });
       newStatus = statusNext;
@@ -1040,6 +1078,9 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
         const latestAccount = await ensureWalletAccount(c.db, userId);
         if (parseMoney(latestAccount.balance) < amount) throw new ApiError(400, 'error.recharge_refund_insufficient');
         continue;
+      }
+      if (err instanceof MemberLevelUserNotFoundError || err instanceof MemberLevelUpdateConflictError) {
+        throw new ApiError(400, 'error.payment_update_failed');
       }
       throw err;
     }

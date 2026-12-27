@@ -1,4 +1,4 @@
-import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { rowBool, rowInt, rowJson, rowJsonOrNull, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/mailer';
 import { parseRfc3339Strict } from '../../core/reporting';
@@ -751,7 +751,13 @@ export async function adminUpdateTelegramAuth(c: Ctx): Promise<Response> {
     if (!normalized.bot_token) throw new ApiError(400, 'telegram auth config invalid: Bot Token 不能为空');
     if (normalized.client_secret) {
       if (!normalized.oidc_redirect_uri) throw new ApiError(400, 'telegram auth config invalid: 配置 client_secret 时必须同时填写 OIDC 回调地址');
-      if (!/^https?:\/\/[^/\s]+/i.test(String(normalized.oidc_redirect_uri))) {
+      let oidcUrl: URL | null = null;
+      try {
+        oidcUrl = new URL(String(normalized.oidc_redirect_uri));
+      } catch {
+        oidcUrl = null;
+      }
+      if (!oidcUrl || (oidcUrl.protocol !== 'http:' && oidcUrl.protocol !== 'https:') || !oidcUrl.host) {
         throw new ApiError(400, 'telegram auth config invalid: OIDC 回调地址必须是合法的 http(s) URL');
       }
       if (!telegramBotIDFromToken(String(normalized.bot_token))) {
@@ -849,8 +855,8 @@ function defaultTelegramBotConfig(): SettingMap {
     enabled: false,
     default_locale: 'zh-CN',
     config_version: 0,
-    basic: { display_name: '', description: localized({}), support_url: '', cover_url: '' },
-    welcome: { enabled: false, message: localized({}) },
+    basic: { display_name: '', description: {}, support_url: '', cover_url: '' },
+    welcome: { enabled: false, message: {} },
     help: {
       enabled: true,
       title: localized({ 'zh-CN': '❓ 帮助中心', 'zh-TW': '❓ 幫助中心', 'en-US': '❓ Help Center' }),
@@ -936,54 +942,109 @@ function defaultTelegramBotConfig(): SettingMap {
   };
 }
 
-function normalizeTelegramBot(raw: SettingMap): SettingMap {
-  const base = defaultTelegramBotConfig();
-  const src = isObj(raw) ? raw : {};
-  const basicSrc = isObj(src.basic) ? src.basic : {};
-  const welcomeSrc = isObj(src.welcome) ? src.welcome : {};
-  const helpSrc = isObj(src.help) ? src.help : {};
-  const menuSrc = isObj(src.menu) ? src.menu : {};
-  const localeRaw = str(src.default_locale);
-  const defaultLocale = ['zh-CN', 'zh-TW', 'en-US'].includes(localeRaw) ? localeRaw : 'zh-CN';
+function cloneTelegramJson<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
+}
 
-  const helpItems: Array<Record<string, unknown>> = [];
-  if (Array.isArray(helpSrc.items)) {
-    for (const item of helpSrc.items) {
-      if (!isObj(item)) continue;
-      helpItems.push({
-        key: str(item.key),
-        enabled: parseBool(item.enabled, true),
-        order: intOr(item.order, 0),
-        summary: localized(item.summary),
-        title: localized(item.title),
-        content: localized(item.content),
-        show_support_link: parseBool(item.show_support_link, false),
-      });
-      if (helpItems.length >= 12) break;
+function readTelegramString(source: Record<string, any>, key: string, fallback: string): string {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return fallback;
+  const v = source[key];
+  if (typeof v !== 'string') return fallback;
+  return v.trim();
+}
+
+function readTelegramBool(source: Record<string, any>, key: string, fallback: boolean): boolean {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return fallback;
+  const v = source[key];
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(s)) return true;
+    if (['false', '0', 'no', 'off'].includes(s)) return false;
+  }
+  return fallback;
+}
+
+function readTelegramInt(source: Record<string, any>, key: string, fallback: number): number {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return fallback;
+  const v = source[key];
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (/^[+-]?\d+$/.test(s)) return Number(s);
+  }
+  return fallback;
+}
+
+function readTelegramLocalized(source: Record<string, any>, key: string, fallback: Record<string, string>): Record<string, string> {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return { ...fallback };
+  const raw = source[key];
+  if (!isObj(raw)) return { ...fallback };
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') result[k] = v.trim();
+  }
+  if (!Object.keys(result).length) return { ...fallback };
+  return result;
+}
+
+function normalizeTelegramLocalized(value: unknown): Record<string, string> {
+  const out: Record<string, string> = { 'zh-CN': '', 'zh-TW': '', 'en-US': '' };
+  if (isObj(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (typeof v === 'string') out[k] = v.trim();
     }
   }
+  return out;
+}
 
-  const menuItems: Array<Record<string, unknown>> = [];
-  const menuSrcItems = Array.isArray(menuSrc.items) ? menuSrc.items : [];
-  for (const item of menuSrcItems) {
-    if (!isObj(item)) continue;
-    const action = isObj(item.action) ? item.action : {};
-    const actionType = ['builtin', 'url', 'web_app', 'command'].includes(str(action.type)) ? str(action.type) : 'builtin';
-    menuItems.push({
-      key: str(item.key),
-      enabled: parseBool(item.enabled, true),
-      order: intOr(item.order, 0),
-      label: localized(item.label),
-      action: { type: actionType, value: str(action.value) },
+function readTelegramHelpItems(raw: unknown, fallback: Array<Record<string, any>>): Array<Record<string, any>> {
+  if (!Array.isArray(raw)) return cloneTelegramJson(fallback);
+  if (!raw.length) return [];
+  const items: Array<Record<string, any>> = [];
+  for (const v of raw) {
+    if (!isObj(v)) continue;
+    items.push({
+      key: readTelegramString(v, 'key', ''),
+      enabled: readTelegramBool(v, 'enabled', true),
+      order: readTelegramInt(v, 'order', 0),
+      summary: readTelegramLocalized(v, 'summary', {}),
+      title: readTelegramLocalized(v, 'title', {}),
+      content: readTelegramLocalized(v, 'content', {}),
+      show_support_link: readTelegramBool(v, 'show_support_link', false),
     });
-    if (menuItems.length >= 20) break;
   }
-  const seenKeys = new Set(menuItems.map((it) => String(it.key)));
-  let maxOrder = menuItems.reduce((m, it) => Math.max(m, Number(it.order) || 0), 0);
+  return items;
+}
+
+function readTelegramMenuItems(raw: unknown): Array<Record<string, any>> {
+  if (!Array.isArray(raw) || !raw.length) return [];
+  const items: Array<Record<string, any>> = [];
+  for (const v of raw) {
+    if (!isObj(v)) continue;
+    const action = isObj(v.action) ? v.action : {};
+    items.push({
+      key: readTelegramString(v, 'key', ''),
+      enabled: readTelegramBool(v, 'enabled', true),
+      order: readTelegramInt(v, 'order', 0),
+      label: readTelegramLocalized(v, 'label', {}),
+      action: {
+        type: readTelegramString(action, 'type', 'builtin'),
+        value: readTelegramString(action, 'value', ''),
+      },
+    });
+  }
+  return items;
+}
+
+function ensureBuiltinMenuItems(items: Array<Record<string, any>>): Array<Record<string, any>> {
+  const result: Array<Record<string, any>> = items.map((it) => ({ ...it, action: { ...(it.action || {}) } }));
+  const seen = new Set(result.map((it) => String(it.key)));
+  let maxOrder = result.reduce((m, it) => Math.max(m, Number(it.order) || 0), 0);
   for (const key of BUILTIN_MENU_KEYS) {
-    if (seenKeys.has(key)) continue;
+    if (seen.has(key)) continue;
     maxOrder++;
-    menuItems.push({
+    result.push({
       key,
       enabled: true,
       order: maxOrder,
@@ -991,33 +1052,246 @@ function normalizeTelegramBot(raw: SettingMap): SettingMap {
       action: { type: 'builtin', value: '' },
     });
   }
+  return result;
+}
 
+function decodeTelegramBotConfig(raw: unknown): SettingMap {
+  const fallback = defaultTelegramBotConfig();
+  if (!isObj(raw)) return fallback;
+  if (Object.prototype.hasOwnProperty.call(raw, 'bot_display_name')) {
+    const next = cloneTelegramJson(fallback);
+    const defaultLocale = readTelegramString(raw, 'default_locale', 'zh-CN');
+    next.default_locale = defaultLocale;
+    next.basic.display_name = readTelegramString(raw, 'bot_display_name', '');
+    const oldDescription = readTelegramString(raw, 'bot_description', '');
+    if (oldDescription !== '') next.basic.description = { [defaultLocale]: oldDescription };
+    next.basic.support_url = readTelegramString(raw, 'support_link', '');
+    next.basic.cover_url = readTelegramString(raw, 'welcome_cover_url', '');
+    const oldWelcome = readTelegramString(raw, 'welcome_message', '');
+    if (oldWelcome !== '') {
+      next.welcome.enabled = true;
+      next.welcome.message = { [defaultLocale]: oldWelcome };
+    }
+    return next;
+  }
+  const next = cloneTelegramJson(fallback);
+  next.enabled = readTelegramBool(raw, 'enabled', next.enabled);
+  next.default_locale = readTelegramString(raw, 'default_locale', next.default_locale);
+  next.config_version = readTelegramInt(raw, 'config_version', next.config_version);
+  if (isObj(raw.basic)) {
+    next.basic.display_name = readTelegramString(raw.basic, 'display_name', next.basic.display_name);
+    next.basic.description = readTelegramLocalized(raw.basic, 'description', next.basic.description);
+    next.basic.support_url = readTelegramString(raw.basic, 'support_url', next.basic.support_url);
+    next.basic.cover_url = readTelegramString(raw.basic, 'cover_url', next.basic.cover_url);
+  }
+  if (isObj(raw.welcome)) {
+    next.welcome.enabled = readTelegramBool(raw.welcome, 'enabled', next.welcome.enabled);
+    next.welcome.message = readTelegramLocalized(raw.welcome, 'message', next.welcome.message);
+  }
+  if (isObj(raw.help)) {
+    next.help.enabled = readTelegramBool(raw.help, 'enabled', next.help.enabled);
+    next.help.title = readTelegramLocalized(raw.help, 'title', next.help.title);
+    next.help.intro = readTelegramLocalized(raw.help, 'intro', next.help.intro);
+    next.help.center_hint = readTelegramLocalized(raw.help, 'center_hint', next.help.center_hint);
+    next.help.support_hint = readTelegramLocalized(raw.help, 'support_hint', next.help.support_hint);
+    next.help.items = readTelegramHelpItems(raw.help.items, next.help.items);
+  }
+  if (isObj(raw.menu)) {
+    next.menu.items = readTelegramMenuItems(raw.menu.items);
+  }
+  next.menu.items = ensureBuiltinMenuItems(next.menu.items);
+  return next;
+}
+
+function telegramBindError(): never {
+  throw new ApiError(400, 'error.bad_request');
+}
+
+function bindTelegramBool(v: unknown): boolean {
+  if (v === undefined || v === null) return false;
+  if (typeof v !== 'boolean') telegramBindError();
+  return v as boolean;
+}
+
+function bindTelegramString(v: unknown): string {
+  if (v === undefined || v === null) return '';
+  if (typeof v !== 'string') telegramBindError();
+  return v as string;
+}
+
+function bindTelegramInt(v: unknown): number {
+  if (v === undefined || v === null) return 0;
+  if (typeof v !== 'number' || !Number.isInteger(v)) telegramBindError();
+  return v as number;
+}
+
+function bindTelegramLocalized(v: unknown): Record<string, string> {
+  if (v === undefined || v === null) return {};
+  if (!isObj(v)) telegramBindError();
+  const out: Record<string, string> = {};
+  for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+    if (typeof val !== 'string') telegramBindError();
+    out[k] = val as string;
+  }
+  return out;
+}
+
+function bindTelegramHelpItems(v: unknown): Array<Record<string, any>> {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) telegramBindError();
+  const items: Array<Record<string, any>> = [];
+  for (const raw of v as unknown[]) {
+    const item = raw === null ? {} : raw;
+    if (!isObj(item)) telegramBindError();
+    const src = item as Record<string, unknown>;
+    items.push({
+      key: bindTelegramString(src.key),
+      enabled: bindTelegramBool(src.enabled),
+      order: bindTelegramInt(src.order),
+      summary: bindTelegramLocalized(src.summary),
+      title: bindTelegramLocalized(src.title),
+      content: bindTelegramLocalized(src.content),
+      show_support_link: bindTelegramBool(src.show_support_link),
+    });
+  }
+  return items;
+}
+
+function bindTelegramMenuItems(v: unknown): Array<Record<string, any>> {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) telegramBindError();
+  const items: Array<Record<string, any>> = [];
+  for (const raw of v as unknown[]) {
+    const item = raw === null ? {} : raw;
+    if (!isObj(item)) telegramBindError();
+    const src = item as Record<string, unknown>;
+    const actionRaw = src.action === undefined || src.action === null ? {} : src.action;
+    if (!isObj(actionRaw)) telegramBindError();
+    const action = actionRaw as Record<string, unknown>;
+    items.push({
+      key: bindTelegramString(src.key),
+      enabled: bindTelegramBool(src.enabled),
+      order: bindTelegramInt(src.order),
+      label: bindTelegramLocalized(src.label),
+      action: { type: bindTelegramString(action.type), value: bindTelegramString(action.value) },
+    });
+  }
+  return items;
+}
+
+function bindTelegramBotConfig(body: unknown): SettingMap {
+  if (body === null || body === undefined) body = {};
+  if (!isObj(body)) telegramBindError();
+  const src = body as Record<string, unknown>;
+  const basicRaw = src.basic === undefined || src.basic === null ? {} : src.basic;
+  if (!isObj(basicRaw)) telegramBindError();
+  const basic = basicRaw as Record<string, unknown>;
+  const welcomeRaw = src.welcome === undefined || src.welcome === null ? {} : src.welcome;
+  if (!isObj(welcomeRaw)) telegramBindError();
+  const welcome = welcomeRaw as Record<string, unknown>;
+  const helpRaw = src.help === undefined || src.help === null ? {} : src.help;
+  if (!isObj(helpRaw)) telegramBindError();
+  const help = helpRaw as Record<string, unknown>;
+  const menuRaw = src.menu === undefined || src.menu === null ? {} : src.menu;
+  if (!isObj(menuRaw)) telegramBindError();
+  const menu = menuRaw as Record<string, unknown>;
   return {
-    enabled: parseBool(src.enabled, false),
-    default_locale: defaultLocale,
-    config_version: intOr(src.config_version, 0),
+    enabled: bindTelegramBool(src.enabled),
+    default_locale: bindTelegramString(src.default_locale),
+    config_version: bindTelegramInt(src.config_version),
     basic: {
-      display_name: str(basicSrc.display_name),
-      description: localized(basicSrc.description),
-      support_url: str(basicSrc.support_url),
-      cover_url: str(basicSrc.cover_url),
+      display_name: bindTelegramString(basic.display_name),
+      description: bindTelegramLocalized(basic.description),
+      support_url: bindTelegramString(basic.support_url),
+      cover_url: bindTelegramString(basic.cover_url),
     },
-    welcome: { enabled: parseBool(welcomeSrc.enabled, false), message: localized(welcomeSrc.message) },
+    welcome: { enabled: bindTelegramBool(welcome.enabled), message: bindTelegramLocalized(welcome.message) },
     help: {
-      enabled: helpSrc.enabled === undefined ? true : parseBool(helpSrc.enabled, true),
-      title: helpSrc.title === undefined ? (base.help as SettingMap).title : localized(helpSrc.title),
-      intro: helpSrc.intro === undefined ? (base.help as SettingMap).intro : localized(helpSrc.intro),
-      center_hint: helpSrc.center_hint === undefined ? (base.help as SettingMap).center_hint : localized(helpSrc.center_hint),
-      support_hint: helpSrc.support_hint === undefined ? (base.help as SettingMap).support_hint : localized(helpSrc.support_hint),
-      items: helpItems,
+      enabled: bindTelegramBool(help.enabled),
+      title: bindTelegramLocalized(help.title),
+      intro: bindTelegramLocalized(help.intro),
+      center_hint: bindTelegramLocalized(help.center_hint),
+      support_hint: bindTelegramLocalized(help.support_hint),
+      items: bindTelegramHelpItems(help.items),
     },
-    menu: { items: menuItems },
+    menu: { items: bindTelegramMenuItems(menu.items) },
+  };
+}
+
+function normalizeTelegramHelpItemsForUpdate(items: Array<Record<string, any>>): Array<Record<string, any>> {
+  return items.slice(0, 12).map((item) => ({
+    key: String(item.key ?? '').trim(),
+    enabled: Boolean(item.enabled),
+    order: Number(item.order) || 0,
+    summary: normalizeTelegramLocalized(item.summary),
+    title: normalizeTelegramLocalized(item.title),
+    content: normalizeTelegramLocalized(item.content),
+    show_support_link: Boolean(item.show_support_link),
+  }));
+}
+
+function normalizeTelegramMenuItemsForUpdate(items: Array<Record<string, any>>): Array<Record<string, any>> {
+  const result: Array<Record<string, any>> = [];
+  for (const item of items.slice(0, 20)) {
+    const actionTypeRaw = typeof item.action?.type === 'string' ? item.action.type.trim() : '';
+    const actionType = ['builtin', 'url', 'web_app', 'command'].includes(actionTypeRaw) ? actionTypeRaw : 'builtin';
+    result.push({
+      key: String(item.key ?? '').trim(),
+      enabled: Boolean(item.enabled),
+      order: Number(item.order) || 0,
+      label: normalizeTelegramLocalized(item.label),
+      action: {
+        type: actionType,
+        value: typeof item.action?.value === 'string' ? item.action.value.trim() : '',
+      },
+    });
+  }
+  return ensureBuiltinMenuItems(result);
+}
+
+function encodeTelegramBotConfig(cfg: SettingMap): SettingMap {
+  return {
+    enabled: Boolean(cfg.enabled),
+    default_locale: String(cfg.default_locale ?? '').trim(),
+    config_version: Number(cfg.config_version) || 0,
+    basic: {
+      display_name: String(cfg.basic?.display_name ?? '').trim(),
+      description: { ...(cfg.basic?.description ?? {}) },
+      support_url: String(cfg.basic?.support_url ?? '').trim(),
+      cover_url: String(cfg.basic?.cover_url ?? '').trim(),
+    },
+    welcome: { enabled: Boolean(cfg.welcome?.enabled), message: { ...(cfg.welcome?.message ?? {}) } },
+    help: {
+      enabled: Boolean(cfg.help?.enabled),
+      title: { ...(cfg.help?.title ?? {}) },
+      intro: { ...(cfg.help?.intro ?? {}) },
+      center_hint: { ...(cfg.help?.center_hint ?? {}) },
+      support_hint: { ...(cfg.help?.support_hint ?? {}) },
+      items: (cfg.help?.items ?? []).map((it: any) => ({
+        key: String(it.key ?? '').trim(),
+        enabled: Boolean(it.enabled),
+        order: Number(it.order) || 0,
+        summary: { ...(it.summary ?? {}) },
+        title: { ...(it.title ?? {}) },
+        content: { ...(it.content ?? {}) },
+        show_support_link: Boolean(it.show_support_link),
+      })),
+    },
+    menu: {
+      items: (cfg.menu?.items ?? []).map((it: any) => ({
+        key: String(it.key ?? '').trim(),
+        enabled: Boolean(it.enabled),
+        order: Number(it.order) || 0,
+        label: { ...(it.label ?? {}) },
+        action: { type: String(it.action?.type ?? '').trim(), value: String(it.action?.value ?? '').trim() },
+      })),
+    },
   };
 }
 
 export async function loadTelegramBotConfig(db: Db): Promise<SettingMap> {
   const stored = await getSetting(db, SETTING_KEYS.telegramBotConfig);
-  return normalizeTelegramBot(stored ?? {});
+  return decodeTelegramBotConfig(stored);
 }
 
 export async function loadTelegramBotRuntimeStatus(db: Db): Promise<Record<string, unknown>> {
@@ -1043,13 +1317,21 @@ export async function adminGetTelegramBot(c: Ctx): Promise<Response> {
 
 export async function adminUpdateTelegramBot(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  const bound = bindTelegramBotConfig(body);
   const current = await loadTelegramBotConfig(c.db);
-  const normalized = normalizeTelegramBot(isObj(body) ? body : {});
-  normalized.config_version = rowInt(current.config_version) + 1;
-  await setSetting(c.db, SETTING_KEYS.telegramBotConfig, normalized);
+  bound.config_version = rowInt(current.config_version) + 1;
+  bound.basic.description = normalizeTelegramLocalized(bound.basic.description);
+  bound.welcome.message = normalizeTelegramLocalized(bound.welcome.message);
+  bound.help.title = normalizeTelegramLocalized(bound.help.title);
+  bound.help.intro = normalizeTelegramLocalized(bound.help.intro);
+  bound.help.center_hint = normalizeTelegramLocalized(bound.help.center_hint);
+  bound.help.support_hint = normalizeTelegramLocalized(bound.help.support_hint);
+  bound.help.items = normalizeTelegramHelpItemsForUpdate(bound.help.items);
+  bound.menu.items = normalizeTelegramMenuItemsForUpdate(bound.menu.items);
+  await setSetting(c.db, SETTING_KEYS.telegramBotConfig, encodeTelegramBotConfig(bound));
   const status = await getSetting(c.db, SETTING_KEYS.telegramBotRuntimeStatus);
-  await setSetting(c.db, SETTING_KEYS.telegramBotRuntimeStatus, { ...(status ?? {}), config_version: normalized.config_version });
-  return ok(c, normalized);
+  await setSetting(c.db, SETTING_KEYS.telegramBotRuntimeStatus, { ...(status ?? {}), config_version: bound.config_version });
+  return ok(c, bound);
 }
 
 export async function adminGetTelegramBotRuntimeStatus(c: Ctx): Promise<Response> {
@@ -1131,7 +1413,7 @@ export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
     status: rowString(r.status),
     error_message: rowString(r.error_message),
     is_test: rowBool(r.is_test),
-    variables: rowJson(r.variables_json, {}),
+    variables: rowJsonOrNull(r.variables_json),
     created_at: rowTime(r.created_at),
   }));
   return okPage(c, items, buildPagination(page, pageSize, total));

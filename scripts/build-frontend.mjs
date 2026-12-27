@@ -11,6 +11,29 @@ const adminDir = resolve(root, 'frontend/admin');
 const adminPathArg = process.argv.find((a) => a.startsWith('--admin-path='))?.slice('--admin-path='.length);
 const adminPath = (adminPathArg || process.env.ADMIN_PATH || '/admin').trim() || '/admin';
 const adminBase = `/${adminPath.replace(/^\/+|\/+$/g, '')}`;
+const staticAdminBase = process.argv.includes('--static-admin-base');
+
+function validateAdminPath(p) {
+  if (!p.startsWith('/')) return `web.admin_path must start with '/', got ${JSON.stringify(p)}`;
+  if (p === '/') return "web.admin_path cannot be '/' (conflicts with user SPA fallback)";
+  if (p.endsWith('/')) return `web.admin_path cannot end with '/', got ${JSON.stringify(p)}`;
+  for (const seg of p.slice(1).split('/')) {
+    if (!/^[A-Za-z0-9._~@-]+$/.test(seg)) return `web.admin_path segment ${JSON.stringify(seg)} is invalid in ${JSON.stringify(p)}`;
+    if (seg === '.' || seg === '..') return `web.admin_path cannot contain ${JSON.stringify(seg)} as a path segment, got ${JSON.stringify(p)}`;
+  }
+  for (const r of ['/api', '/uploads', '/health']) {
+    if (p === r || p.startsWith(r + '/') || r.startsWith(p + '/')) {
+      return `web.admin_path ${JSON.stringify(p)} conflicts with reserved path ${JSON.stringify(r)}`;
+    }
+  }
+  return null;
+}
+
+const adminPathError = validateAdminPath(adminPath);
+if (adminPathError) {
+  console.error(`[build-frontend] invalid ADMIN_PATH: ${adminPathError}`);
+  process.exit(1);
+}
 
 function runPnpm(args, cwd, extraEnv = {}) {
   const res = spawnSync('pnpm', args, {
@@ -60,7 +83,10 @@ if (!adminIndexHtml.includes('__DJ_ADMIN_BASE__')) {
   console.error('[build-frontend] admin index.html is missing the __DJ_ADMIN_BASE__ placeholder (was VITE_FULLSTACK=1 applied?)');
   process.exit(1);
 }
-const rewrittenIndex = adminIndexHtml.replaceAll('__DJ_ADMIN_BASE__', adminBase).replaceAll('./assets/', '/assets/');
+const rewrittenIndex = (staticAdminBase ? adminIndexHtml.replaceAll('__DJ_ADMIN_BASE__', adminBase) : adminIndexHtml).replaceAll(
+  './assets/',
+  '/assets/',
+);
 writeFileSync(join(distDir, 'admin', 'index.html'), rewrittenIndex);
 
 for (const entry of readdirSync(adminDist, { withFileTypes: true })) {
@@ -73,4 +99,6 @@ for (const entry of readdirSync(adminDist, { withFileTypes: true })) {
   }
 }
 
-console.log(`[build-frontend] done: dist/ (storefront) + dist/admin/ (admin, base ${adminBase})`);
+console.log(
+  `[build-frontend] done: dist/ (storefront) + dist/admin/ (admin, ${staticAdminBase ? `base ${adminBase}` : 'runtime __DJ_ADMIN_BASE__ placeholder'})`,
+);

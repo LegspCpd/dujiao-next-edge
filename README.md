@@ -118,7 +118,7 @@ pnpm exec wrangler d1 migrations apply DB --remote
 | `JWT_SECRET` | 生产必填 | 管理员 JWT 签名密钥 |
 | `USER_JWT_SECRET` | 生产必填 | 用户 JWT 签名密钥 |
 | `APP_SECRET_KEY` | 生产必填 | 敏感字段加密密钥（默认回退 `JWT_SECRET`） |
-| `ADMIN_PATH` | 否 | 后台挂载路径，默认 `/admin`（需与前端构建时的 `--admin-path` 一致） |
+| `ADMIN_PATH` | 否 | 后台挂载路径，默认 `/admin`。Cloudflare / Node 在运行时替换 admin 入口占位符；EdgeOne 在构建期由 `scripts/edgeone-build.mjs` 读取并同步更新 `edgeone.json` rewrites |
 | `SITE_URL` | 否 | 站点对外地址，用于回调/邮件链接 |
 | `TOTP_ISSUER` | 否 | 2FA 发行方名称，默认 `Dujiao-Next` |
 | `BOOTSTRAP_DEFAULT_ADMIN_USERNAME` | 否 | 首次启动创建的管理员用户名，默认 `admin` |
@@ -203,15 +203,12 @@ pnpm run deploy:cloudflare
 
 ## 管理后台路径
 
-原版 admin 前端在 fullstack 构建时把 `__DJ_ADMIN_BASE__` 占位符写入 `index.html`，由后端替换为实际挂载路径。本项目在 `pnpm run build:frontend` 时把占位符替换为 `--admin-path`（默认 `/admin`），并把 admin 的静态资源合并到根 `/assets/`，这样 EdgeOne 的 `/admin/*` SPA 回退不会拦截 admin 资源请求。
+原版 admin 前端在 fullstack 构建时把 `__DJ_ADMIN_BASE__` 占位符写入 `index.html`，由后端替换为实际挂载路径。本项目在 `pnpm run build:frontend` 时默认保留该占位符，并把 admin 的静态资源合并到根 `/assets/`，这样 SPA 回退不会拦截 admin 资源请求。
 
-如需改后台路径：
+- **Cloudflare Workers / Node**：运行时按 `ADMIN_PATH` 校验并替换 `dist/admin/index.html` 里的 `__DJ_ADMIN_BASE__`，因此改后台路径只需设置运行环境变量 `ADMIN_PATH`（Cloudflare 在构建变量或 `wrangler.jsonc` 的 `vars`，Node 在进程环境变量），无需重新构建前端。
+- **EdgeOne Makers**：构建期由 `scripts/edgeone-build.mjs` 读取 `ADMIN_PATH`，用 `--static-admin-base` 把占位符替换为实际路径，并自动改写 `edgeone.json` 的 admin rewrites（`/admin`、`/admin/`、`/admin/*` → `/admin/index.html`）。因此 EdgeOne 改后台路径时，在项目环境变量里设置 `ADMIN_PATH` 后重新部署即可，不需要手工改 `edgeone.json`。
 
-```bash
-ADMIN_PATH=/dj-mgmt pnpm run build:frontend
-```
-
-同时把运行时的 `ADMIN_PATH` 设为相同值（Cloudflare 在构建变量或 `wrangler.jsonc` 的 `vars`，EdgeOne 在环境变量；EdgeOne 还需同步修改 `edgeone.json` 的 `/admin` 相关 rewrites）。
+`ADMIN_PATH` 必须满足与原版 `web.admin_path` 相同的约束：以 `/` 开头、不能是 `/`、不能以 `/` 结尾、每段只允许 `[A-Za-z0-9._~@-]`、不能包含 `.`/`..`，且不能与 `/api`、`/uploads`、`/health` 冲突；非法值会在启动或构建时直接报错。
 
 ## CI / 自动构建（GitHub Actions）
 

@@ -260,6 +260,10 @@ export async function userRegenerateApiCredential(c: Ctx): Promise<Response> {
 
 export async function userUpdateApiCredentialStatus(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (body.is_active !== undefined && body.is_active !== null && typeof body.is_active !== 'boolean') {
+    throw badRequest('error.bad_request');
+  }
   const cred = await getByUserID(c.db, c.user!.userId);
   if (!cred) throw new ApiError(404, 'error.api_credential_not_found');
   if (cred.status !== STATUS.approved) throw new ApiError(400, 'API credential is not approved');
@@ -341,9 +345,9 @@ export async function adminRejectApiCredential(c: Ctx): Promise<Response> {
   const id = Number(c.params.id ?? 0) || 0;
   if (!id) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
-  const reason = body.reason === null || body.reason === undefined ? '' : String(body.reason);
-  if (!reason) throw badRequest('error.bad_request');
-  await rejectCredential(c.db, id, reason);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (typeof body.reason !== 'string' || !body.reason) throw badRequest('error.bad_request');
+  await rejectCredential(c.db, id, body.reason);
   return ok(c, { rejected: true });
 }
 
@@ -351,6 +355,10 @@ export async function adminUpdateApiCredentialStatus(c: Ctx): Promise<Response> 
   const id = Number(c.params.id ?? 0) || 0;
   if (!id) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (body.is_active !== undefined && body.is_active !== null && typeof body.is_active !== 'boolean') {
+    throw badRequest('error.bad_request');
+  }
   const cred = await getByID(c.db, id);
   if (!cred) throw new ApiError(404, 'error.api_credential_not_found');
   await setActive(c.db, cred, body.is_active === true);

@@ -1,4 +1,4 @@
-import { rowInt, rowString, type Db } from '../../core/db';
+import { rowBool, rowInt, rowString, type Db } from '../../core/db';
 import { channelFail, channelOk, q, type Ctx } from '../../core/http';
 import { t } from '../../core/i18n';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
@@ -47,8 +47,8 @@ function stockQuantity(fulfillmentType: string, autoAvailable: number, manualTot
   return manualTotal;
 }
 
-function normalizeWholesalePrices(tiers: any[]): Array<Record<string, unknown>> | undefined {
-  if (!Array.isArray(tiers) || !tiers.length) return undefined;
+function normalizeWholesalePrices(tiers: any[]): Array<Record<string, unknown>> | null {
+  if (!Array.isArray(tiers) || !tiers.length) return null;
   const items: Array<Record<string, unknown>> = [];
   for (const tier of tiers) {
     const minQuantity = Number(tier?.min_quantity ?? 0);
@@ -60,11 +60,12 @@ function normalizeWholesalePrices(tiers: any[]): Array<Record<string, unknown>> 
     if (tier?.sku_code) item.sku_code = String(tier.sku_code);
     items.push(item);
   }
-  return items.length ? items : undefined;
+  return items;
 }
 
 interface UpstreamMappingInfo {
   fulfillmentType: string;
+  hasMapping: boolean;
   skuStock: Map<number, { isActive: boolean; stock: number }>;
 }
 
@@ -82,7 +83,7 @@ async function loadUpstreamMappings(db: Db, products: ProductRow[]): Promise<Map
   for (const id of mappedIds) {
     const mapping = byProduct.get(id);
     if (!mapping) {
-      out.set(id, { fulfillmentType: 'manual', skuStock: new Map() });
+      out.set(id, { fulfillmentType: 'manual', hasMapping: false, skuStock: new Map() });
       continue;
     }
     const ft = rowString(mapping.upstream_fulfillment_type) === 'auto' ? 'auto' : 'manual';
@@ -97,7 +98,7 @@ async function loadUpstreamMappings(db: Db, products: ProductRow[]): Promise<Map
         stock: rowInt(sm.upstream_stock),
       });
     }
-    out.set(id, { fulfillmentType: ft, skuStock });
+    out.set(id, { fulfillmentType: ft, hasMapping: true, skuStock });
   }
   return out;
 }
@@ -112,11 +113,15 @@ function applyUpstreamStock(products: ProductRow[], mappings: Map<number, Upstre
       if (info.fulfillmentType === 'auto') product.auto_stock_available = stock < 0 ? -1 : stock;
       else product.manual_stock_total = stock < 0 ? STOCK_UNLIMITED : stock;
     };
-    if (!info.skuStock.size) {
+    if (!info.hasMapping) {
       writeProduct(-1);
+      continue;
+    }
+    if (!info.skuStock.size) {
+      writeProduct(0);
       for (const sku of product.skus) {
-        if (info.fulfillmentType === 'auto') sku.auto_stock_available = -1;
-        else sku.manual_stock_total = STOCK_UNLIMITED;
+        if (info.fulfillmentType === 'auto') sku.auto_stock_available = 0;
+        else sku.manual_stock_total = 0;
       }
       continue;
     }
@@ -236,10 +241,27 @@ async function queryChannelProducts(
         where.push('products.category_id = ?');
         params.push(catId);
       } else {
-        const children = await c.db.all<{ id: unknown }>('SELECT id FROM categories WHERE parent_id = ? AND deleted_at IS NULL', [catId]);
-        const ids = [catId, ...children.map((r) => rowInt(r.id))];
-        where.push(`products.category_id IN (${ids.map(() => '?').join(',')})`);
-        params.push(...ids);
+        const category = await c.db.get<Record<string, unknown>>(
+          'SELECT id, parent_id, is_active FROM categories WHERE id = ? AND deleted_at IS NULL',
+          [catId],
+        );
+        if (!category) {
+          where.push('products.category_id = ?');
+          params.push(catId);
+        } else if (!rowBool(category.is_active)) {
+          where.push('1 = 0');
+        } else if (rowInt(category.parent_id) > 0) {
+          where.push('products.category_id = ?');
+          params.push(catId);
+        } else {
+          const children = await c.db.all<{ id: unknown }>(
+            'SELECT id FROM categories WHERE parent_id = ? AND is_active = TRUE AND deleted_at IS NULL',
+            [catId],
+          );
+          const ids = [catId, ...children.map((r) => rowInt(r.id))];
+          where.push(`products.category_id IN (${ids.map(() => '?').join(',')})`);
+          params.push(...ids);
+        }
       }
     }
   }
@@ -301,7 +323,7 @@ export async function channelListProducts(c: Ctx): Promise<Response> {
       category_name: p.category ? resolveLocalizedJson(p.category.name, locale, 'zh-CN') : '',
     };
     const wholesale = normalizeWholesalePrices(p.wholesale_prices);
-    if (wholesale) item.wholesale_prices = wholesale;
+    if (wholesale && wholesale.length) item.wholesale_prices = wholesale;
     if (userId > 0 || memberLevelId > 0) {
       const resolved = await resolveCatalogPrice(c.db, priceBook, memberLevelId, p.id, 0, p.price_amount);
       if (resolved.hit && parseMoney(resolved.price) < parseMoney(p.price_amount)) {
@@ -436,6 +458,7 @@ export async function channelGetProduct(c: Ctx): Promise<Response> {
     image_url: product.images.length ? product.images[0] : '',
     price_from: moneyStr(product.price_amount),
     member_price_from: memberPriceFrom,
+    wholesale_prices: normalizeWholesalePrices(product.wholesale_prices),
     currency,
     stock_status: status,
     stock_count: stockCount,
@@ -452,8 +475,6 @@ export async function channelGetProduct(c: Ctx): Promise<Response> {
     purchase_note: '',
     skus,
   };
-  const wholesale = normalizeWholesalePrices(product.wholesale_prices);
-  if (wholesale) resp.wholesale_prices = wholesale;
   return channelOk(c, resp);
 }
 

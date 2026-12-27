@@ -13,6 +13,11 @@ import {
 } from '../upstream/adapter';
 
 const MAX_CALLBACK_BODY_BYTES = 1 << 20;
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
 
 function callbackFail(c: Ctx, message: string): Response {
   return jsonResponse({ ok: false, message }, 200);
@@ -100,9 +105,61 @@ export async function upstreamHandleCallback(c: Ctx): Promise<Response> {
   } catch {
     return callbackFail(c, 'invalid request body');
   }
+  if (payload.event !== undefined && payload.event !== null && typeof payload.event !== 'string') {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (
+    payload.order_id !== undefined &&
+    payload.order_id !== null &&
+    (typeof payload.order_id !== 'number' || !Number.isInteger(payload.order_id) || payload.order_id < 0)
+  ) {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (payload.order_no !== undefined && payload.order_no !== null && typeof payload.order_no !== 'string') {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (
+    payload.downstream_order_no !== undefined &&
+    payload.downstream_order_no !== null &&
+    typeof payload.downstream_order_no !== 'string'
+  ) {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (payload.status !== undefined && payload.status !== null && typeof payload.status !== 'string') {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (
+    payload.timestamp !== undefined &&
+    payload.timestamp !== null &&
+    (typeof payload.timestamp !== 'number' || !Number.isInteger(payload.timestamp))
+  ) {
+    return callbackFail(c, 'invalid request body');
+  }
+  if (payload.fulfillment !== undefined && payload.fulfillment !== null) {
+    if (!isPlainObject(payload.fulfillment)) return callbackFail(c, 'invalid request body');
+    const f = payload.fulfillment;
+    for (const key of ['type', 'status', 'payload'] as const) {
+      const value = f[key];
+      if (value !== undefined && value !== null && typeof value !== 'string') {
+        return callbackFail(c, 'invalid request body');
+      }
+    }
+    if (f.delivery_data !== undefined && f.delivery_data !== null && !isPlainObject(f.delivery_data)) {
+      return callbackFail(c, 'invalid request body');
+    }
+    if (f.delivered_at !== undefined && f.delivered_at !== null) {
+      if (
+        typeof f.delivered_at !== 'string' ||
+        !RFC3339_RE.test(f.delivered_at) ||
+        Number.isNaN(new Date(f.delivered_at).getTime())
+      ) {
+        return callbackFail(c, 'invalid request body');
+      }
+    }
+  }
 
-  const downstreamOrderNo = String(payload.downstream_order_no ?? '').trim();
-  const statusRaw = String(payload.status ?? '').trim();
+  const downstreamOrderNo = typeof payload.downstream_order_no === 'string' ? payload.downstream_order_no : '';
+  const statusRaw = typeof payload.status === 'string' ? payload.status : '';
   if (!downstreamOrderNo || !statusRaw) return callbackFail(c, 'missing required fields');
 
   let procOrderRow: Record<string, unknown> | null;
@@ -123,7 +180,7 @@ export async function upstreamHandleCallback(c: Ctx): Promise<Response> {
   const procOrderId = rowInt(procOrderRow.id);
   const procConnectionId = rowInt(procOrderRow.connection_id);
   const procUpstreamOrderId = rowInt(procOrderRow.upstream_order_id);
-  const payloadOrderId = Number(payload.order_id ?? 0) || 0;
+  const payloadOrderId = typeof payload.order_id === 'number' ? payload.order_id : 0;
   if (procConnectionId !== conn.id || (procUpstreamOrderId !== 0 && payloadOrderId !== procUpstreamOrderId)) {
     console.warn('[upstream] callback ownership mismatch', apiKey, conn.id, procConnectionId, downstreamOrderNo, payloadOrderId, procUpstreamOrderId);
     return callbackFail(c, 'procurement order not found');
@@ -134,13 +191,10 @@ export async function upstreamHandleCallback(c: Ctx): Promise<Response> {
     const f = payload.fulfillment;
     const deliveredAt = typeof f.delivered_at === 'string' && f.delivered_at ? f.delivered_at : undefined;
     fulfillment = {
-      type: String(f.type ?? ''),
-      status: String(f.status ?? ''),
-      payload: typeof f.payload === 'string' ? f.payload : f.payload === undefined || f.payload === null ? '' : String(f.payload),
-      delivery_data:
-        f.delivery_data && typeof f.delivery_data === 'object' && !Array.isArray(f.delivery_data)
-          ? (f.delivery_data as Record<string, unknown>)
-          : {},
+      type: typeof f.type === 'string' ? f.type : '',
+      status: typeof f.status === 'string' ? f.status : '',
+      payload: typeof f.payload === 'string' ? f.payload : '',
+      delivery_data: isPlainObject(f.delivery_data) ? f.delivery_data : {},
       ...(deliveredAt ? { delivered_at: deliveredAt } : {}),
     };
   }

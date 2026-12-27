@@ -241,7 +241,7 @@ export async function upstreamListProducts(c: Ctx): Promise<Response> {
 
   let updatedAfterIso = '';
   const updatedAfterRaw = q(c, 'updated_after').trim();
-  if (updatedAfterRaw) {
+  if (updatedAfterRaw && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(updatedAfterRaw)) {
     const d = new Date(updatedAfterRaw);
     if (!Number.isNaN(d.getTime())) updatedAfterIso = d.toISOString();
   }

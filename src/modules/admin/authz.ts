@@ -1,6 +1,6 @@
 import { canonicalizeIpOrCidr, invalidateRbacCache, validatePassword } from '../../core/auth';
 import { hashPassword, randomBytes, sha256Hex } from '../../core/crypto';
-import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime } from '../../core/db';
+import { rowBool, rowInt, rowIntOrNull, rowJson, rowJsonOrNull, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, forbidden, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { getSetting, setSetting } from '../../core/settings';
 import { BUILTIN_ROLE_SEEDS } from '../../core/rbac-seeds';
@@ -111,8 +111,6 @@ async function loadRbacRules(c: Ctx): Promise<{ groups: Array<{ v0: string; v1: 
 }
 
 async function ensureRbacSeeded(c: Ctx): Promise<void> {
-  const row = await c.db.get<{ cnt: unknown }>(`SELECT COUNT(*) AS cnt FROM casbin_rule`);
-  if (rowInt(row?.cnt) > 0) return;
   const { seedBuiltinRoles } = await import('../../core/auth');
   await seedBuiltinRoles(c);
 }
@@ -209,6 +207,19 @@ function mapAdmin(admin: Record<string, unknown>, roles: string[]): Record<strin
   };
 }
 
+function mapRawAdmin(admin: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: rowInt(admin.id),
+    username: rowString(admin.username),
+    is_super: rowBool(admin.is_super),
+    last_login_at: rowTime(admin.last_login_at),
+    created_at: rowTime(admin.created_at),
+  };
+  const totpEnabledAt = rowTime(admin.totp_enabled_at);
+  if (totpEnabledAt) out.totp_enabled_at = totpEnabledAt;
+  return out;
+}
+
 async function adminRolesMap(c: Ctx): Promise<Map<number, string[]>> {
   const { groups } = await loadRbacRules(c);
   const map = new Map<number, Set<string>>();
@@ -246,8 +257,12 @@ function rejectNonSuperEscalation(c: Ctx, targetIsSuper: boolean): void {
 
 export async function createAuthzAdmin(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  if (!isObj(body)) throw badRequest('error.bad_request');
+  if (body.username !== undefined && body.username !== null && typeof body.username !== 'string') throw badRequest('error.bad_request');
+  if (body.password !== undefined && body.password !== null && typeof body.password !== 'string') throw badRequest('error.bad_request');
+  if (body.is_super !== undefined && typeof body.is_super !== 'boolean') throw badRequest('error.bad_request');
   const username = normalizeAdminUsername(str(body.username));
-  const isSuperRequested = Boolean(body.is_super) || username.toLowerCase() === 'admin';
+  const isSuperRequested = body.is_super === true || username.toLowerCase() === 'admin';
   rejectNonSuperEscalation(c, isSuperRequested);
   const password = str(body.password);
   if (!password) throw new ApiError(400, 'error.password_weak');
@@ -270,7 +285,7 @@ export async function createAuthzAdmin(c: Ctx): Promise<Response> {
     detail: { target_admin_id: id, target_username: username, is_super: isSuper },
   });
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ?', [id]);
-  return ok(c, mapAdmin(row!, []));
+  return ok(c, mapRawAdmin(row!));
 }
 
 export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
@@ -278,8 +293,12 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!admin) throw new ApiError(400, 'error.admin_id_invalid');
   const body = await readJson<any>(c);
+  if (!isObj(body)) throw badRequest('error.bad_request');
+  if (body.username !== undefined && body.username !== null && typeof body.username !== 'string') throw badRequest('error.bad_request');
+  if (body.password !== undefined && body.password !== null && typeof body.password !== 'string') throw badRequest('error.bad_request');
+  if (body.is_super !== undefined && typeof body.is_super !== 'boolean') throw badRequest('error.bad_request');
   const currentIsSuper = rowBool(admin.is_super);
-  rejectNonSuperEscalation(c, currentIsSuper || Boolean(body.is_super) || (body.username !== undefined && str(body.username).toLowerCase() === 'admin'));
+  rejectNonSuperEscalation(c, currentIsSuper || body.is_super === true || (body.username !== undefined && str(body.username).toLowerCase() === 'admin'));
   const updatedFields: string[] = [];
   let username = rowString(admin.username);
   if (body.username !== undefined) {
@@ -293,7 +312,7 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
   }
   let isSuper = currentIsSuper;
   if (body.is_super !== undefined) {
-    let next = Boolean(body.is_super);
+    let next = body.is_super === true;
     if (username.toLowerCase() === 'admin') next = true;
     if (next !== isSuper) {
       isSuper = next;
@@ -326,8 +345,7 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
     detail: { target_admin_id: id, target_username: username, updated_fields: [...updatedFields].sort(), is_super: isSuper },
   });
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ?', [id]);
-  const rolesMap = await adminRolesMap(c);
-  return ok(c, mapAdmin(row!, rolesMap.get(id) ?? []));
+  return ok(c, mapRawAdmin(row!));
 }
 
 export async function deleteAuthzAdmin(c: Ctx): Promise<Response> {
@@ -500,7 +518,21 @@ export async function rotateAdminApiToken(c: Ctx): Promise<Response> {
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [id]);
   const now = Date.now();
   const expiresAt = rowTime(token.expires_at);
-  const invalid = Boolean(rowTime(token.revoked_at)) || !expiresAt || now >= new Date(expiresAt).getTime() || !admin || rowBool(admin.is_super) || rowInt(admin.token_version) !== rowInt(token.admin_token_version);
+  const createdAt = rowTime(token.created_at);
+  const createdMs = createdAt ? new Date(createdAt).getTime() : NaN;
+  const invalidBefore = admin ? rowTime(admin.token_invalid_before) : null;
+  const totpEnabledAt = admin ? rowTime(admin.totp_enabled_at) : null;
+  const staleByInvalidBefore = Boolean(invalidBefore) && (!Number.isFinite(createdMs) || createdMs <= new Date(invalidBefore!).getTime());
+  const staleByTotp = Boolean(totpEnabledAt) && (!Number.isFinite(createdMs) || createdMs <= new Date(totpEnabledAt!).getTime());
+  const invalid =
+    Boolean(rowTime(token.revoked_at)) ||
+    !expiresAt ||
+    now >= new Date(expiresAt).getTime() ||
+    !admin ||
+    rowBool(admin.is_super) ||
+    rowInt(admin.token_version) !== rowInt(token.admin_token_version) ||
+    staleByInvalidBefore ||
+    staleByTotp;
   if (invalid) throw new ApiError(400, 'error.admin_api_token_rotation');
   const secret = generateApiTokenSecret();
   const digest = await sha256Hex(secret);
@@ -588,7 +620,7 @@ export async function listAuthzAuditLogs(c: Ctx): Promise<Response> {
       object: rowString(r.object),
       method: rowString(r.method),
       request_id: rowString(r.request_id),
-      detail: rowJson(r.detail_json, {}),
+      detail: rowJsonOrNull(r.detail_json),
       created_at: rowTime(r.created_at),
     };
     const targetAdminId = rowIntOrNull(r.target_admin_id);
@@ -646,9 +678,13 @@ export async function getComplianceStatus(c: Ctx): Promise<Response> {
 export async function acknowledgeCompliance(c: Ctx): Promise<Response> {
   if (!c.admin?.isSuper) throw forbidden('compliance.error.super_admin_required');
   const body = await readJson<any>(c);
-  const s1 = String(body.segment1 ?? '');
-  const s2 = String(body.segment2 ?? '');
-  const s3 = String(body.segment3 ?? '');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  const s1 = body.segment1;
+  const s2 = body.segment2;
+  const s3 = body.segment3;
+  if (typeof s1 !== 'string' || typeof s2 !== 'string' || typeof s3 !== 'string' || !s1 || !s2 || !s3) {
+    throw badRequest('error.bad_request');
+  }
   if (s1 !== EXPECTED_SEGMENT_1 || s2 !== EXPECTED_SEGMENT_2 || s3 !== EXPECTED_SEGMENT_3) {
     throw new ApiError(400, 'compliance.error.text_mismatch');
   }
@@ -879,9 +915,9 @@ export async function adminCreateFulfillment(c: Ctx): Promise<Response> {
     status: rowString(row!.status),
     payload: rowString(row!.payload),
     payload_line_count: 0,
-    delivery_data: rowJson(row!.logistics_json, {}),
-    delivered_by: rowIntOrNull(row!.delivered_by),
-    delivered_at: rowTime(row!.delivered_at),
+    delivery_data: rowJsonOrNull(row!.logistics_json),
+    ...(rowIntOrNull(row!.delivered_by) !== null ? { delivered_by: rowIntOrNull(row!.delivered_by) } : {}),
+    ...(rowTime(row!.delivered_at) !== null ? { delivered_at: rowTime(row!.delivered_at) } : {}),
     created_at: rowTime(row!.created_at),
     updated_at: rowTime(row!.updated_at),
   });

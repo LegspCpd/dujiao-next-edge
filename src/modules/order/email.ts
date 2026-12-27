@@ -1,5 +1,5 @@
 import { rowInt, rowIntOrNull, rowString, type Db } from '../../core/db';
-import type { Ctx } from '../../core/http';
+import { badRequest, type Ctx } from '../../core/http';
 import { normalizeLocale, t, type Locale } from '../../core/i18n';
 import { isPlaceholderEmail, sendMail, type SmtpConfig } from '../../core/mailer';
 import { formatMoney, parseMoney } from '../../core/money';
@@ -227,29 +227,45 @@ export function applyOrderEmailTemplateSettingPatch(
       next.templates[sceneKey][lang] = { ...current.templates[sceneKey][lang] };
     }
   }
+  if (patch !== undefined && patch !== null && !isObj(patch)) throw badRequest('error.bad_request');
   const p = isObj(patch) ? patch : {};
-  if (isObj(p.templates)) {
+  if (p.templates !== undefined && p.templates !== null) {
+    if (!isObj(p.templates)) throw badRequest('error.bad_request');
     for (const sceneKey of ORDER_EMAIL_SCENES) {
       const scenePatch = p.templates[sceneKey];
-      if (!isObj(scenePatch)) continue;
+      if (scenePatch === undefined || scenePatch === null) continue;
+      if (!isObj(scenePatch)) throw badRequest('error.bad_request');
       for (const lang of LOCALES) {
         const langPatch = scenePatch[lang];
-        if (!isObj(langPatch)) continue;
-        if (langPatch.subject !== undefined) next.templates[sceneKey][lang].subject = trimStr(langPatch.subject);
-        if (langPatch.body !== undefined) next.templates[sceneKey][lang].body = trimStr(langPatch.body);
+        if (langPatch === undefined || langPatch === null) continue;
+        if (!isObj(langPatch)) throw badRequest('error.bad_request');
+        if (langPatch.subject !== undefined && langPatch.subject !== null) {
+          if (typeof langPatch.subject !== 'string') throw badRequest('error.bad_request');
+          next.templates[sceneKey][lang].subject = trimStr(langPatch.subject);
+        }
+        if (langPatch.body !== undefined && langPatch.body !== null) {
+          if (typeof langPatch.body !== 'string') throw badRequest('error.bad_request');
+          next.templates[sceneKey][lang].body = trimStr(langPatch.body);
+        }
       }
     }
   }
-  if (isObj(p.guest_tip)) {
+  if (p.guest_tip !== undefined && p.guest_tip !== null) {
+    if (!isObj(p.guest_tip)) throw badRequest('error.bad_request');
     for (const lang of LOCALES) {
-      if (p.guest_tip[lang] !== undefined) next.guest_tip[lang] = trimStr(p.guest_tip[lang]);
+      const v = p.guest_tip[lang];
+      if (v === undefined || v === null) continue;
+      if (typeof v !== 'string') throw badRequest('error.bad_request');
+      next.guest_tip[lang] = trimStr(v);
     }
   }
-  if (isObj(p.fulfillment_attachment_tip)) {
+  if (p.fulfillment_attachment_tip !== undefined && p.fulfillment_attachment_tip !== null) {
+    if (!isObj(p.fulfillment_attachment_tip)) throw badRequest('error.bad_request');
     for (const lang of LOCALES) {
-      if (p.fulfillment_attachment_tip[lang] !== undefined) {
-        next.fulfillment_attachment_tip[lang] = trimStr(p.fulfillment_attachment_tip[lang]);
-      }
+      const v = p.fulfillment_attachment_tip[lang];
+      if (v === undefined || v === null) continue;
+      if (typeof v !== 'string') throw badRequest('error.bad_request');
+      next.fulfillment_attachment_tip[lang] = trimStr(v);
     }
   }
   return normalizeOrderEmailTemplateSetting(next);

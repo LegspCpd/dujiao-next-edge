@@ -1,6 +1,20 @@
 import { rowBool, rowInt, rowString, type Db, type Queryable } from '../../core/db';
 import { formatMoney, parseMoney } from '../../core/money';
 
+export class MemberLevelUserNotFoundError extends Error {
+  constructor() {
+    super('member_level_user_not_found');
+    this.name = 'MemberLevelUserNotFoundError';
+  }
+}
+
+export class MemberLevelUpdateConflictError extends Error {
+  constructor() {
+    super('member_level_update_conflict');
+    this.name = 'MemberLevelUpdateConflictError';
+  }
+}
+
 export interface MemberLevelRow {
   id: number;
   slug: string;
@@ -125,8 +139,8 @@ export async function checkAndDowngrade(
   if (!qualifiedLevel) return;
   for (let attempt = 0; attempt < 3; attempt++) {
     const user = await getUserRow(db, userId);
-    if (!user) return;
-    if (user.member_level_id !== qualifiedLevel.id) return;
+    if (!user) throw new MemberLevelUserNotFoundError();
+    if (user.member_level_id !== qualifiedLevel.id) throw new MemberLevelUpdateConflictError();
     const totalRecharged = override?.totalRecharged ?? parseMoney(user.total_recharged);
     const totalSpent = override?.totalSpent ?? parseMoney(user.total_spent);
     if (meetsThresholdValues(totalRecharged, totalSpent, qualifiedLevel)) return;
@@ -150,11 +164,12 @@ export async function checkAndDowngrade(
     );
     if (res.changes > 0) return;
   }
+  throw new MemberLevelUpdateConflictError();
 }
 
 export async function qualifiedRefundLevel(db: Queryable, userId: number): Promise<MemberLevelRow | null> {
   const user = await getUserRow(db, userId);
-  if (!user) return null;
+  if (!user) throw new MemberLevelUserNotFoundError();
   if (user.member_level_id === 0) return null;
   const level = await getLevelById(db, user.member_level_id);
   if (!level || !level.is_active || !meetsThreshold(user, level)) return null;

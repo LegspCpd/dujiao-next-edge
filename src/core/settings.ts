@@ -123,7 +123,7 @@ export function defaultSiteConfig(): SiteConfig {
     scripts: [],
     footer_links: [],
     currency: 'CNY',
-    template_mode: 'grid',
+    template_mode: 'card',
     storefront_template: 'classic',
     default_theme: 'light',
     languages: ['zh-CN', 'zh-TW', 'en-US'],
@@ -299,8 +299,7 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
     return { ...cached, server_time: Date.now(), app_version: appVersion };
   }
   const storedSite = await getSetting(db, SETTING_KEYS.siteConfig);
-  const site = storedSite ? ({ ...defaultSiteConfig(), ...storedSite } as SiteConfig) : defaultSiteConfig();
-  const hasStoredContact = !!storedSite && Object.prototype.hasOwnProperty.call(storedSite, 'contact');
+  const site: SettingMap = storedSite && typeof storedSite === 'object' && !Array.isArray(storedSite) ? { ...storedSite } : {};
   const registration = await getRegistrationConfig(db);
   const wallet = await getWalletConfig(db);
   const checkout = await getCheckoutConfig(db);
@@ -326,15 +325,13 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
         : '';
 
   const data: SettingMap = {
+    languages: ['zh-CN', 'zh-TW', 'en-US'],
+    currency: 'CNY',
+    storefront_template: 'classic',
+    default_theme: 'light',
+    contact: { telegram: 'https://telegram.me/dujiaoka', whatsapp: 'https://wa.me/1234567890' },
+    scripts: [],
     ...site,
-    languages: site.languages ?? ['zh-CN', 'zh-TW', 'en-US'],
-    currency: site.currency ?? 'CNY',
-    storefront_template: site.storefront_template ?? 'classic',
-    default_theme: site.default_theme ?? 'light',
-    contact: hasStoredContact
-      ? (site.contact ?? { telegram: '', whatsapp: '' })
-      : { telegram: 'https://telegram.me/dujiaoka', whatsapp: 'https://wa.me/1234567890' },
-    scripts: site.scripts ?? [],
     payment_channels: [],
     default_payment_channel_id: checkout.default_payment_channel_id,
     captcha: publicCaptchaSetting(captcha),

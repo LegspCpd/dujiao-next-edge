@@ -17,7 +17,13 @@ import {
   type OrderEntity,
 } from '../order/service';
 import { sendOrderStatusEmailForOrder } from '../order/email';
-import { checkAndDowngrade, qualifiedRefundLevel } from '../memberlevel/service';
+import {
+  checkAndDowngrade,
+  MemberLevelUpdateConflictError,
+  MemberLevelUserNotFoundError,
+  qualifiedRefundLevel,
+  type MemberLevelRow,
+} from '../memberlevel/service';
 import { extractPayerIPCheck, getPaymentById, mapPayment } from '../payment/service';
 import { creditWalletInTx, ensureWalletAccount } from '../wallet/helpers';
 import { handleOrderRefunded } from '../affiliate/service';
@@ -126,8 +132,8 @@ function adminFulfillment(f: NonNullable<OrderEntity['fulfillment']>): Record<st
     payload,
     payload_line_count: lines.length,
     delivery_data: f.logistics_json,
-    delivered_by: f.delivered_by,
-    delivered_at: f.delivered_at,
+    ...(f.delivered_by !== null ? { delivered_by: f.delivered_by } : {}),
+    ...(f.delivered_at !== null ? { delivered_at: f.delivered_at } : {}),
     created_at: f.created_at,
     updated_at: f.updated_at,
   };
@@ -152,7 +158,7 @@ async function loadPromotionNames(db: Db, order: OrderEntity): Promise<Map<numbe
   if (!ids.size) return out;
   const list = [...ids];
   const rows = await db.all<Record<string, unknown>>(
-    `SELECT id, name FROM promotions WHERE id IN (${list.map(() => '?').join(',')})`,
+    `SELECT id, name FROM promotions WHERE deleted_at IS NULL AND id IN (${list.map(() => '?').join(',')})`,
     list,
   );
   for (const row of rows) out.set(rowInt(row.id), rowString(row.name));
@@ -164,7 +170,7 @@ async function userInfoMap(db: Db, userIds: number[]): Promise<Map<number, { ema
   const ids = [...new Set(userIds.filter((id) => id > 0))];
   if (!ids.length) return out;
   const rows = await db.all<Record<string, unknown>>(
-    `SELECT id, email, display_name FROM users WHERE id IN (${ids.map(() => '?').join(',')})`,
+    `SELECT id, email, display_name FROM users WHERE deleted_at IS NULL AND id IN (${ids.map(() => '?').join(',')})`,
     ids,
   );
   for (const r of rows) {
@@ -262,18 +268,27 @@ export async function adminGetOrder(c: Ctx): Promise<Response> {
   const promotionNames = await loadPromotionNames(c.db, order);
   const out = adminOrderFull(order, promotionNames);
   if (order.user_id) {
-    const u = await c.db.get<Record<string, unknown>>('SELECT email, display_name FROM users WHERE id = ?', [order.user_id]);
+    const u = await c.db.get<Record<string, unknown>>(
+      'SELECT email, display_name FROM users WHERE id = ? AND deleted_at IS NULL',
+      [order.user_id],
+    );
     if (u) {
       if (rowString(u.email)) out.user_email = rowString(u.email);
       if (rowString(u.display_name)) out.user_display_name = rowString(u.display_name);
     }
   }
   if (order.coupon_id) {
-    const coupon = await c.db.get<Record<string, unknown>>('SELECT code FROM coupons WHERE id = ?', [order.coupon_id]);
+    const coupon = await c.db.get<Record<string, unknown>>(
+      'SELECT code FROM coupons WHERE id = ? AND deleted_at IS NULL',
+      [order.coupon_id],
+    );
     if (coupon && rowString(coupon.code)) out.coupon_code = rowString(coupon.code);
   }
   if (order.promotion_id) {
-    const promo = await c.db.get<Record<string, unknown>>('SELECT name FROM promotions WHERE id = ?', [order.promotion_id]);
+    const promo = await c.db.get<Record<string, unknown>>(
+      'SELECT name FROM promotions WHERE id = ? AND deleted_at IS NULL',
+      [order.promotion_id],
+    );
     if (promo && rowString(promo.name)) out.promotion_name = rowString(promo.name);
   }
   const payRows = await c.db.all<Record<string, unknown>>(
@@ -432,14 +447,14 @@ function mapRefundRecord(row: Record<string, unknown>): Record<string, unknown> 
   return {
     id: rowInt(row.id),
     user_id: rowInt(row.user_id),
-    guest_email: rowString(row.guest_email),
+    ...(rowString(row.guest_email) ? { guest_email: rowString(row.guest_email) } : {}),
     order_id: rowInt(row.order_id),
     type: rowString(row.type),
     amount: formatMoney(parseMoney(row.amount)),
     payment_fee_refunded: rowBool(row.payment_fee_refunded),
     payment_fee_refunded_amount: formatMoney(parseMoney(row.payment_fee_refunded_amount)),
     currency: rowString(row.currency),
-    remark: rowString(row.remark),
+    ...(rowString(row.remark) ? { remark: rowString(row.remark) } : {}),
     created_at: rowTime(row.created_at),
     updated_at: rowTime(row.updated_at),
   };
@@ -503,7 +518,7 @@ async function buildAdminRefundItem(c: Ctx, recordRow: Record<string, unknown>):
   }
   return {
     ...record,
-    guest_email: guestEmail,
+    ...(guestEmail ? { guest_email: guestEmail } : {}),
     ...(order ? { order_no: order.order_no.trim() } : {}),
     ...(order && order.guest_locale.trim() ? { guest_locale: order.guest_locale.trim() } : {}),
     ...(items.length ? { items } : {}),
@@ -592,7 +607,9 @@ function isOrderRefundWindowExpired(createdAt: string | null, paidAt: string | n
   if (!baseRaw) return false;
   const base = new Date(baseRaw);
   if (Number.isNaN(base.getTime())) return false;
-  return now.getTime() > base.getTime() + days * 86400000;
+  const expiry = new Date(base.getTime());
+  expiry.setUTCDate(expiry.getUTCDate() + days);
+  return now.getTime() > expiry.getTime();
 }
 
 function roundDivHalfUp(num: bigint, den: bigint): bigint {
@@ -752,14 +769,6 @@ async function applyRefund(
     const markRefunded = newRefunded >= total;
     const status = markRefunded ? ORDER_STATUS.refunded : ORDER_STATUS.partiallyRefunded;
     const currency = (current.currency || 'CNY').toUpperCase();
-    const refundLevel = current.user_id > 0 ? await qualifiedRefundLevel(c.db, current.user_id) : null;
-    let userTotals: { total_recharged: unknown; total_spent: unknown } | null = null;
-    if (current.user_id > 0) {
-      userTotals = await c.db.get<{ total_recharged: unknown; total_spent: unknown }>(
-        'SELECT total_recharged, total_spent FROM users WHERE id = ? AND deleted_at IS NULL',
-        [current.user_id],
-      );
-    }
 
     let nextParentStatus: string | null = null;
     if (current.parent_id !== null && current.parent_id > 0) {
@@ -852,6 +861,10 @@ async function applyRefund(
             now,
           );
         }
+        let refundLevel: MemberLevelRow | null = null;
+        if (current.user_id > 0) {
+          refundLevel = await qualifiedRefundLevel(tx, current.user_id);
+        }
         if (current.user_id > 0) {
           await tx.run(
             `UPDATE users SET total_spent = CASE WHEN total_spent >= ? THEN total_spent - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
@@ -876,10 +889,7 @@ async function applyRefund(
           );
         }
         if (current.user_id > 0 && refundLevel) {
-          const totalRecharged = parseMoney(userTotals?.total_recharged ?? 0);
-          const spentBefore = parseMoney(userTotals?.total_spent ?? 0);
-          const spentAfter = spentBefore > amount ? spentBefore - amount : 0n;
-          await checkAndDowngrade(tx, current.user_id, refundLevel, { totalRecharged, totalSpent: spentAfter });
+          await checkAndDowngrade(tx, current.user_id, refundLevel);
         }
       });
       order = current;
@@ -888,6 +898,9 @@ async function applyRefund(
       break;
     } catch (err) {
       if (isTxGuardError(err) && attempt < 2) continue;
+      if (err instanceof MemberLevelUserNotFoundError || err instanceof MemberLevelUpdateConflictError) {
+        throw new ApiError(500, 'error.order_update_failed');
+      }
       throw err;
     }
   }

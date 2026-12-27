@@ -65,6 +65,23 @@ function parseIdList(v: unknown): number[] {
   return [];
 }
 
+function parseUintArrayStrict(v: unknown): number[] | null {
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v)) throw badRequest('error.bad_request');
+  const out: number[] = [];
+  for (const raw of v) {
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) throw badRequest('error.bad_request');
+    out.push(raw);
+  }
+  return out;
+}
+
+function parseOptionalBoolStrict(v: unknown): boolean | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== 'boolean') throw badRequest('error.bad_request');
+  return v;
+}
+
 // ==================== Coupons ====================
 
 function mapCouponAdmin(row: Record<string, unknown>): Record<string, unknown> {
@@ -113,6 +130,7 @@ function parseCouponBody(body: any): {
   endsAt: string | null;
   isActive: boolean | undefined;
 } {
+  if (!isObj(body)) throw badRequest('error.bad_request');
   const code = str(body.code);
   if (!code) throw new ApiError(400, 'error.coupon_invalid');
   const type = str(body.type).toLowerCase();
@@ -120,26 +138,44 @@ function parseCouponBody(body: any): {
   const value = parseMoney(body.value);
   if (value <= 0n) throw new ApiError(400, 'error.coupon_invalid');
   if (type === 'percent' && value > 10000n) throw new ApiError(400, 'error.coupon_invalid');
-  const scopeRefIds = parseIdList(body.scope_ref_ids);
-  if (!scopeRefIds.length) throw new ApiError(400, 'error.coupon_scope_invalid');
-  const scopeSkuIds = [...new Set(parseIdList(body.scope_sku_ids))];
+  const rawScopeRefIds = parseUintArrayStrict(body.scope_ref_ids);
+  if (rawScopeRefIds === null) throw badRequest('error.bad_request');
+  if (!rawScopeRefIds.length) throw new ApiError(400, 'error.coupon_scope_invalid');
+  const scopeRefIds = rawScopeRefIds;
+  const rawScopeSkuIds = parseUintArrayStrict(body.scope_sku_ids) ?? [];
+  const scopeSkuIds = [...new Set(rawScopeSkuIds.filter((x) => x > 0))];
   const roles: string[] = [];
-  if (Array.isArray(body.payment_roles)) {
+  if (body.payment_roles !== undefined && body.payment_roles !== null) {
+    if (!Array.isArray(body.payment_roles)) throw badRequest('error.bad_request');
     for (const raw of body.payment_roles) {
-      const role = String(raw ?? '').trim().toLowerCase();
+      if (typeof raw !== 'string') throw badRequest('error.bad_request');
+      const role = raw.trim().toLowerCase();
       if (!role) continue;
       if (role !== 'guest' && role !== 'member') throw new ApiError(400, 'error.coupon_invalid');
       if (!roles.includes(role)) roles.push(role);
     }
   }
-  const memberLevels = [...new Set(parseIdList(body.member_levels))];
+  const rawMemberLevels = parseUintArrayStrict(body.member_levels) ?? [];
+  const memberLevels = [...new Set(rawMemberLevels.filter((x) => x > 0))];
+  if (body.starts_at !== undefined && body.starts_at !== null && typeof body.starts_at !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.ends_at !== undefined && body.ends_at !== null && typeof body.ends_at !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const startsAt = parseOptionalTime(body.starts_at);
   const endsAt = parseOptionalTime(body.ends_at);
   if (startsAt && endsAt && new Date(endsAt).getTime() < new Date(startsAt).getTime()) {
     throw new ApiError(400, 'error.coupon_invalid');
   }
-  const usageLimit = Math.max(0, Math.trunc(Number(body.usage_limit ?? 0) || 0));
-  const perUserLimit = Math.max(0, Math.trunc(Number(body.per_user_limit ?? 0) || 0));
+  for (const key of ['usage_limit', 'per_user_limit'] as const) {
+    const value = body[key];
+    if (value !== undefined && value !== null && (typeof value !== 'number' || !Number.isInteger(value))) {
+      throw badRequest('error.bad_request');
+    }
+  }
+  const usageLimit = Math.max(0, typeof body.usage_limit === 'number' ? body.usage_limit : 0);
+  const perUserLimit = Math.max(0, typeof body.per_user_limit === 'number' ? body.per_user_limit : 0);
   return {
     code,
     type,
@@ -148,15 +184,15 @@ function parseCouponBody(body: any): {
     maxDiscount: formatMoney(parseMoney(body.max_discount ?? 0)),
     usageLimit,
     perUserLimit,
-    disabledWholesalePrice: body.disabled_wholesale_price === undefined ? undefined : Boolean(body.disabled_wholesale_price),
-    perItemDiscount: body.per_item_discount === undefined ? undefined : Boolean(body.per_item_discount),
+    disabledWholesalePrice: parseOptionalBoolStrict(body.disabled_wholesale_price),
+    perItemDiscount: parseOptionalBoolStrict(body.per_item_discount),
     paymentRoles: roles,
     memberLevels,
     scopeRefIds,
     scopeSkuIds,
     startsAt,
     endsAt,
-    isActive: body.is_active === undefined ? undefined : Boolean(body.is_active),
+    isActive: parseOptionalBoolStrict(body.is_active),
   };
 }
 
@@ -704,6 +740,8 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
       out.sku_code = rowString(sku.code);
       out.sku_spec_values = rowJson(sku.spec_values_json, {});
       out.sku_price_amount = formatMoney(parseMoney(sku.price_amount));
+    } else {
+      out.sku_price_amount = '0.00';
     }
     return out;
   });
@@ -1671,9 +1709,19 @@ function attachGiftCardBatch(card: Record<string, unknown>, batchMap: Map<number
 
 export async function adminGenerateGiftCards(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const name = str(body.name);
-  const quantity = Math.trunc(Number(body.quantity ?? 0) || 0);
-  const amount = parseMoney(body.amount);
+  if (!isObj(body)) throw badRequest('error.bad_request');
+  if (typeof body.name !== 'string' || body.name === '') throw badRequest('error.bad_request');
+  if (body.quantity === undefined || body.quantity === null || body.quantity === 0) throw badRequest('error.bad_request');
+  if (typeof body.quantity !== 'number' || !Number.isInteger(body.quantity)) throw badRequest('error.bad_request');
+  if (typeof body.amount !== 'string' || body.amount === '') throw badRequest('error.bad_request');
+  if (body.expires_at !== undefined && body.expires_at !== null && typeof body.expires_at !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  const amountText = body.amount.trim();
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(amountText)) throw badRequest('error.bad_request');
+  const amount = parseMoney(amountText);
+  const name = body.name.trim();
+  const quantity = body.quantity;
   if (!name || quantity <= 0 || quantity > 10000 || amount <= 0n) throw new ApiError(400, 'error.gift_card_invalid');
   const expiresAt = parseOptionalTime(body.expires_at);
   const site = await getSiteConfig(c.db);
@@ -1917,8 +1965,10 @@ export async function adminExportGiftCards(c: Ctx): Promise<Response> {
 
 export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  if (!isObj(body)) throw badRequest('error.bad_request');
+  if (typeof body.code !== 'string' || body.code === '') throw badRequest('error.bad_request');
   await verifyCaptcha(c, 'gift_card_redeem', body.captcha_payload);
-  const code = str(body.code).toUpperCase();
+  const code = body.code.trim().toUpperCase();
   if (!code) throw new ApiError(400, 'error.gift_card_invalid');
   const userId = c.user!.userId;
   const card = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE code = ? AND deleted_at IS NULL', [code]);

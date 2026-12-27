@@ -125,25 +125,32 @@ export async function upstreamCreateOrder(c: Ctx): Promise<Response> {
   } catch {
     return upstreamError(c, 400, 'bad_request', 'invalid request body');
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return upstreamError(c, 400, 'bad_request', 'invalid request body');
+  }
 
   const skuIdRaw = body.sku_id;
-  const skuId = Number(skuIdRaw ?? 0);
-  if (skuIdRaw === undefined || skuIdRaw === null || str(skuIdRaw) === '' || !Number.isFinite(skuId) || skuId <= 0 || !Number.isInteger(skuId)) {
+  if (typeof skuIdRaw !== 'number' || !Number.isInteger(skuIdRaw) || skuIdRaw <= 0) {
     return upstreamError(c, 400, 'bad_request', 'invalid request body: sku_id is required');
   }
+  const skuId = skuIdRaw;
   const quantityRaw = body.quantity;
-  const quantity = Number(quantityRaw ?? 0);
-  if (
-    quantityRaw === undefined ||
-    quantityRaw === null ||
-    str(quantityRaw) === '' ||
-    !Number.isFinite(quantity) ||
-    quantity < 1 ||
-    !Number.isInteger(quantity)
-  ) {
+  if (typeof quantityRaw !== 'number' || !Number.isInteger(quantityRaw) || quantityRaw < 1) {
     return upstreamError(c, 400, 'bad_request', 'invalid request body: quantity must be at least 1');
   }
+  const quantity = quantityRaw;
 
+  if (body.manual_form_data !== undefined && body.manual_form_data !== null) {
+    if (typeof body.manual_form_data !== 'object' || Array.isArray(body.manual_form_data)) {
+      return upstreamError(c, 400, 'bad_request', 'invalid request body');
+    }
+  }
+  for (const key of ['downstream_order_no', 'trace_id', 'callback_url'] as const) {
+    const value = body[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return upstreamError(c, 400, 'bad_request', 'invalid request body');
+    }
+  }
   const downstreamOrderNo = str(body.downstream_order_no);
   const traceId = str(body.trace_id);
   const callbackUrl = str(body.callback_url);

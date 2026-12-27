@@ -532,52 +532,109 @@ async function loadRbacState(c: Ctx): Promise<RbacState> {
       /* ignore */
     }
   }
-  let rows: Array<Record<string, unknown>> = [];
-  try {
-    rows = await c.db.all<Record<string, unknown>>('SELECT ptype, v0, v1, v2 FROM casbin_rule');
-  } catch {
-    rows = [];
-  }
-  const policies: PolicyRule[] = [];
-  const groups: GroupRule[] = [];
-  for (const row of rows) {
-    const ptype = rowString(row.ptype);
-    if (ptype === 'p') policies.push({ subject: rowString(row.v0), object: rowString(row.v1), action: rowString(row.v2) });
-    else if (ptype === 'g') groups.push({ subject: rowString(row.v0), role: rowString(row.v1) });
-  }
-  if (!policies.length && !groups.length) {
-    // Seed built-in roles on first use.
-    const seeded = await seedBuiltinRoles(c);
-    await c.cache.set(RBAC_CACHE_KEY, JSON.stringify(seeded), 30);
-    return seeded;
-  }
-  const state = { policies, groups };
+  const state = await reconcileBuiltinRoles(c);
   await c.cache.set(RBAC_CACHE_KEY, JSON.stringify(state), 30);
   return state;
 }
 
-export async function seedBuiltinRoles(c: Ctx): Promise<RbacState> {
-  const policies: PolicyRule[] = [];
-  const groups: GroupRule[] = [];
+async function reconcileBuiltinRoles(c: Ctx): Promise<RbacState> {
   const anchor = 'role:__anchor__';
+  const desiredGroups = new Set<string>();
+  const desiredPolicies = new Set<string>();
+  const immutableRoles = new Set<string>();
   for (const seed of BUILTIN_ROLE_SEEDS) {
     const role = `role:${seed.role}`;
-    groups.push({ subject: role, role: anchor });
-    for (const parent of seed.inherits) groups.push({ subject: role, role: `role:${parent}` });
-    for (const p of seed.policies) policies.push({ subject: role, object: p.object, action: p.action });
-  }
-  try {
-    for (const g of groups) {
-      await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, ?)`, [g.subject, g.role]);
+    desiredGroups.add(`${role}|${anchor}`);
+    for (const parent of seed.inherits) desiredGroups.add(`${role}|role:${parent}`);
+    for (const p of seed.policies) {
+      desiredPolicies.add(`${role}|${normalizeRbacObject(p.object)}|${p.action.toUpperCase()}`);
     }
-    for (const p of policies) {
-      await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1, v2) VALUES ('p', ?, ?, ?)`, [p.subject, p.object, p.action]);
+    if (seed.immutable) immutableRoles.add(role);
+  }
+  let rows: Array<Record<string, unknown>> = [];
+  try {
+    rows = await c.db.all<Record<string, unknown>>('SELECT id, ptype, v0, v1, v2 FROM casbin_rule');
+  } catch {
+    rows = [];
+  }
+  const existingGroups = new Set<string>();
+  const existingPolicies = new Set<string>();
+  const staleIds: number[] = [];
+  const normalizeIds: Array<{ id: number; object: string; action: string }> = [];
+  for (const row of rows) {
+    const ptype = rowString(row.ptype);
+    const v0 = rowString(row.v0);
+    const v1 = rowString(row.v1);
+    const v2 = rowString(row.v2);
+    if (ptype === 'g') {
+      const key = `${v0}|${v1}`;
+      existingGroups.add(key);
+      if (immutableRoles.has(v0) && !desiredGroups.has(key)) staleIds.push(rowInt(row.id));
+    } else if (ptype === 'p') {
+      const object = normalizeRbacObject(v1);
+      const action = v2.toUpperCase();
+      const key = `${v0}|${object}|${action}`;
+      existingPolicies.add(key);
+      if (immutableRoles.has(v0)) {
+        if (!desiredPolicies.has(key)) staleIds.push(rowInt(row.id));
+        else if (object !== v1 || action !== v2) normalizeIds.push({ id: rowInt(row.id), object, action });
+      }
+    }
+  }
+  let changed = false;
+  try {
+    for (const id of staleIds) {
+      await c.db.run('DELETE FROM casbin_rule WHERE id = ?', [id]);
+      changed = true;
+    }
+    for (const item of normalizeIds) {
+      await c.db.run('UPDATE casbin_rule SET v1 = ?, v2 = ? WHERE id = ?', [item.object, item.action, item.id]);
+      changed = true;
+    }
+    for (const key of desiredGroups) {
+      if (existingGroups.has(key)) continue;
+      const sep = key.indexOf('|');
+      const subject = key.slice(0, sep);
+      const role = key.slice(sep + 1);
+      await c.db.run(
+        `INSERT INTO casbin_rule (ptype, v0, v1) SELECT 'g', ?, ? WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype = 'g' AND v0 = ? AND v1 = ?)`,
+        [subject, role, subject, role],
+      );
+      changed = true;
+    }
+    for (const key of desiredPolicies) {
+      if (existingPolicies.has(key)) continue;
+      const [subject, object, action] = key.split('|');
+      await c.db.run(
+        `INSERT INTO casbin_rule (ptype, v0, v1, v2) SELECT 'p', ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM casbin_rule WHERE ptype = 'p' AND v0 = ? AND v1 = ? AND v2 = ?)`,
+        [subject, object, action, subject, object, action],
+      );
+      changed = true;
     }
   } catch (err) {
-    console.error('[rbac] seed failed', err);
+    console.error('[rbac] reconcile failed', err);
   }
-  await c.cache.delete(RBAC_CACHE_KEY);
+  if (changed) await c.cache.delete(RBAC_CACHE_KEY);
+  let finalRows: Array<Record<string, unknown>> = [];
+  try {
+    finalRows = await c.db.all<Record<string, unknown>>('SELECT ptype, v0, v1, v2 FROM casbin_rule');
+  } catch {
+    finalRows = rows;
+  }
+  const policies: PolicyRule[] = [];
+  const groups: GroupRule[] = [];
+  for (const row of finalRows) {
+    const ptype = rowString(row.ptype);
+    if (ptype === 'p') policies.push({ subject: rowString(row.v0), object: rowString(row.v1), action: rowString(row.v2) });
+    else if (ptype === 'g') groups.push({ subject: rowString(row.v0), role: rowString(row.v1) });
+  }
   return { policies, groups };
+}
+
+export async function seedBuiltinRoles(c: Ctx): Promise<RbacState> {
+  const state = await reconcileBuiltinRoles(c);
+  await c.cache.delete(RBAC_CACHE_KEY);
+  return state;
 }
 
 export async function invalidateRbacCache(c: Ctx): Promise<void> {
@@ -662,6 +719,10 @@ const PAYMENT_PROTECTED_ROUTES = new Set<string>([
   'GET /api/v1/admin/wallet/recharges/:id',
   'POST /api/v1/admin/wallet/recharges/:id/manual-confirm-payment',
   'POST /api/v1/admin/wallet/recharges/:id/manual-refund',
+  'POST /api/v1/admin/reconciliation/run',
+  'GET /api/v1/admin/reconciliation/jobs',
+  'GET /api/v1/admin/reconciliation/jobs/:id',
+  'PUT /api/v1/admin/reconciliation/items/:id/resolve',
 ]);
 
 const COMPLIANCE_SETTING_KEY = 'compliance.acknowledgement.v1';

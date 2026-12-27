@@ -8,6 +8,7 @@ import { confirmDueLedgerEntries } from '../modules/reseller/accounting';
 import { confirmDueCommissions } from '../modules/affiliate/service';
 import { dispatchNotificationEvent } from '../modules/notification/service';
 import { expireWalletRechargePayment } from '../modules/payment/service';
+import { getOrderConfig } from './settings';
 import { getUpstreamSyncConfig, syncAllStock } from '../modules/catalog/mapping/service';
 import { retryPendingDownstreamCallbacks } from '../modules/downstreamcallback/service';
 
@@ -29,10 +30,12 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
     downstreamCallbacks: 0,
   };
 
+  const orderCfg = await getOrderConfig(db);
+  const rechargeCutoff = new Date(Date.now() - orderCfg.payment_expire_minutes * 60000).toISOString();
   const expiredRechargeRows = await db.all<Record<string, unknown>>(
     `SELECT id FROM payments WHERE deleted_at IS NULL AND order_id = 0 AND status IN ('initiated', 'pending')
-      AND expired_at IS NOT NULL AND expired_at < ? ORDER BY id ASC LIMIT 200`,
-    [now],
+      AND expired_at IS NULL AND created_at IS NOT NULL AND created_at < ? ORDER BY id ASC LIMIT 200`,
+    [rechargeCutoff],
   );
   for (const row of expiredRechargeRows) {
     try {

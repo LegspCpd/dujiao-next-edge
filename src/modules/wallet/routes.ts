@@ -45,15 +45,15 @@ async function rechargePaymentPayload(c: Ctx, recharge: Record<string, unknown>,
     recharge_status: rowString(recharge.status),
     account: { balance: account.balance },
     payment_id: payment.id,
-    provider_type: payment.provider_type,
-    channel_type: payment.channel_type,
-    interaction_mode: payment.interaction_mode,
-    pay_url: payment.pay_url,
-    qr_code: payment.qr_code,
-    expires_at: payment.expired_at,
-    status: payment.status,
-    fee_policy: payment.fee_policy,
   };
+  if (payment.provider_type) payload.provider_type = payment.provider_type;
+  if (payment.channel_type) payload.channel_type = payment.channel_type;
+  if (payment.interaction_mode) payload.interaction_mode = payment.interaction_mode;
+  if (payment.pay_url) payload.pay_url = payment.pay_url;
+  if (payment.qr_code) payload.qr_code = payment.qr_code;
+  if (payment.expired_at) payload.expires_at = payment.expired_at;
+  if (payment.status) payload.status = payment.status;
+  if (payment.fee_policy) payload.fee_policy = payment.fee_policy;
   const info = extractCryptoWalletInfo(payment.provider_type, payment.interaction_mode, payment.provider_payload);
   if (info.address) payload.wallet_address = info.address;
   if (info.chainAmount) payload.chain_amount = info.chainAmount;
@@ -75,7 +75,9 @@ export async function getWalletTransactions(c: Ctx): Promise<Response> {
 
 export async function getWalletPaymentChannels(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const amountRaw = String(body.amount ?? '').trim();
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (typeof body.amount !== 'string') throw badRequest('error.bad_request');
+  const amountRaw = body.amount.trim();
   if (!amountRaw) throw badRequest('error.bad_request');
   const amount = parseMoney(amountRaw);
   if (amount <= 0n) throw badRequest('error.bad_request');
@@ -91,10 +93,20 @@ export async function getWalletPaymentChannels(c: Ctx): Promise<Response> {
 
 export async function createWalletRecharge(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const amountRaw = String(body.amount ?? '').trim();
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (typeof body.amount !== 'string') throw badRequest('error.bad_request');
+  const amountRaw = body.amount.trim();
   if (!amountRaw) throw badRequest('error.bad_request');
-  const channelId = Number(body.channel_id ?? 0) || 0;
-  if (!channelId) throw badRequest('error.bad_request');
+  if (typeof body.channel_id !== 'number' || !Number.isInteger(body.channel_id) || body.channel_id <= 0) {
+    throw badRequest('error.bad_request');
+  }
+  const channelId = body.channel_id;
+  if (body.currency !== undefined && body.currency !== null && typeof body.currency !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const result = await createWalletRechargePayment(
     c.db,
     c.env,
@@ -102,8 +114,8 @@ export async function createWalletRecharge(c: Ctx): Promise<Response> {
       userId: c.user!.userId,
       channelId,
       amount: amountRaw,
-      currency: String(body.currency ?? ''),
-      remark: String(body.remark ?? ''),
+      currency: typeof body.currency === 'string' ? body.currency : '',
+      remark: typeof body.remark === 'string' ? body.remark : '',
       clientIp: clientIp(c),
       requestScheme: c.url.protocol.replace(':', ''),
     },

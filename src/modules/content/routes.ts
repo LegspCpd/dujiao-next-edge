@@ -28,7 +28,6 @@ function parseOptionalIntField(raw: unknown): number | null {
     if (!Number.isFinite(raw) || !Number.isInteger(raw)) throw badRequest('error.bad_request');
     return raw;
   }
-  if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) return Number(raw.trim());
   throw badRequest('error.bad_request');
 }
 
@@ -232,8 +231,9 @@ export async function getPublicPost(c: Ctx): Promise<Response> {
 }
 
 export async function listPublicBanners(c: Ctx): Promise<Response> {
-  let limit = Number(q(c, 'limit', '10')) || 10;
-  if (limit <= 0) limit = 10;
+  const rawLimit = q(c, 'limit', '10');
+  let limit = /^[+-]?\d+$/.test(rawLimit) ? Number(rawLimit) : 0;
+  if (!Number.isSafeInteger(limit) || limit <= 0) limit = 10;
   if (limit > 50) limit = 50;
   const now = new Date().toISOString();
   const rows = await c.db.all<Record<string, unknown>>(
@@ -326,13 +326,21 @@ function parsePostBody(body: any): PostInput {
   let productIds: number[] | undefined;
   if (body.product_ids !== undefined && body.product_ids !== null) {
     if (!Array.isArray(body.product_ids)) throw badRequest('error.bad_request');
-    productIds = body.product_ids.map((x: unknown) => parseOptionalUintField(x) ?? 0);
+    productIds = body.product_ids.map((x: unknown) => {
+      const parsed = parseOptionalUintField(x);
+      if (parsed === null) throw badRequest('error.bad_request');
+      return parsed;
+    });
   }
   let categoryId: number | null = null;
   if (body.category_id !== undefined && body.category_id !== null) {
-    const parsed = parseOptionalUintField(body.category_id) ?? 0;
+    const parsed = parseOptionalUintField(body.category_id);
+    if (parsed === null) throw badRequest('error.bad_request');
     categoryId = parsed > 0 ? parsed : null;
   }
+  if (body.summary !== undefined && body.summary !== null && !isPlainObject(body.summary)) throw badRequest('error.bad_request');
+  if (body.content !== undefined && body.content !== null && !isPlainObject(body.content)) throw badRequest('error.bad_request');
+  if (body.thumbnail !== undefined && body.thumbnail !== null && typeof body.thumbnail !== 'string') throw badRequest('error.bad_request');
   return {
     slug,
     type,
@@ -732,6 +740,8 @@ function parseBannerBody(body: any): BannerInput {
   if (!name || !image) throw badRequest('error.bad_request');
   const linkType = normalizeBannerLinkType(body.link_type);
   if (!linkType) throw new ApiError(400, 'error.banner_invalid');
+  if (body.title !== undefined && body.title !== null && !isPlainObject(body.title)) throw badRequest('error.bad_request');
+  if (body.subtitle !== undefined && body.subtitle !== null && !isPlainObject(body.subtitle)) throw badRequest('error.bad_request');
   let linkValue = typeof body.link_value === 'string' ? body.link_value.trim() : '';
   if (linkType === 'none') linkValue = '';
   else if (!linkValue) throw new ApiError(400, 'error.banner_invalid');

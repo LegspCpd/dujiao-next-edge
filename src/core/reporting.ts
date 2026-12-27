@@ -93,6 +93,7 @@ export function formatRfc3339InZone(date: Date, tz: string): string {
   const h = pad(local.getUTCHours());
   const mi = pad(local.getUTCMinutes());
   const s = pad(local.getUTCSeconds());
+  if (offset === 0) return `${y}-${mo}-${d}T${h}:${mi}:${s}Z`;
   const sign = offset >= 0 ? '+' : '-';
   const abs = Math.abs(offset);
   const oh = pad(Math.floor(abs / 3600000));

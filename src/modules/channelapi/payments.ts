@@ -366,17 +366,33 @@ interface ChannelPaymentBody {
 }
 
 export async function channelCreatePayment(c: Ctx): Promise<Response> {
-  const body = await readJson<ChannelPaymentBody>(c);
-  if (body.order_id === undefined || body.order_id === null || str(body.order_id) === '') {
-    return channelFail(c, 400, 400, `OrderID: ${t(c.locale, 'validation.rule.required')}`, 'validation_error');
-  }
-  const orderId = Number(body.order_id);
-  if (!Number.isFinite(orderId) || orderId <= 0 || !Number.isInteger(orderId)) {
+  const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return channelFail(c, 400, 400, t(c.locale, 'error.bad_request'), 'validation_error');
   }
-  const channelIdRaw = Number(body.channel_id ?? 0);
-  const channelId = Number.isFinite(channelIdRaw) && channelIdRaw > 0 ? Math.trunc(channelIdRaw) : 0;
-  const useBalance = body.use_balance === true || body.use_balance === 'true' || body.use_balance === 1 || body.use_balance === '1';
+  for (const key of ['channel_user_id', 'telegram_user_id'] as const) {
+    const value = body[key];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return channelFail(c, 400, 400, t(c.locale, 'error.bad_request'), 'validation_error');
+    }
+  }
+  if (body.order_id === undefined || body.order_id === null) {
+    return channelFail(c, 400, 400, `OrderID: ${t(c.locale, 'validation.rule.required')}`, 'validation_error');
+  }
+  if (typeof body.order_id !== 'number' || !Number.isInteger(body.order_id) || body.order_id <= 0) {
+    return channelFail(c, 400, 400, t(c.locale, 'error.bad_request'), 'validation_error');
+  }
+  const orderId = body.order_id;
+  if (body.channel_id !== undefined && body.channel_id !== null) {
+    if (typeof body.channel_id !== 'number' || !Number.isInteger(body.channel_id) || body.channel_id < 0) {
+      return channelFail(c, 400, 400, t(c.locale, 'error.bad_request'), 'validation_error');
+    }
+  }
+  const channelId = typeof body.channel_id === 'number' ? body.channel_id : 0;
+  if (body.use_balance !== undefined && body.use_balance !== null && typeof body.use_balance !== 'boolean') {
+    return channelFail(c, 400, 400, t(c.locale, 'error.bad_request'), 'validation_error');
+  }
+  const useBalance = body.use_balance === true;
 
   const channelUserID = channelUserIdValue(body.channel_user_id, body.telegram_user_id);
   if (!channelUserID) {

@@ -112,11 +112,11 @@ const ORDER_CREATE_ERROR_RULES: Record<string, [number, number, string, string]>
   'error.coupon_per_user_limit': [400, 400, 'coupon_invalid', 'error.coupon_per_user_limit'],
   'error.coupon_min_amount': [400, 400, 'coupon_invalid', 'error.coupon_min_amount'],
   'error.coupon_wholesale_disabled': [400, 400, 'coupon_invalid', 'error.coupon_wholesale_disabled'],
-  'error.coupon_scope_invalid': [400, 400, 'coupon_invalid', 'error.coupon_invalid'],
-  'error.coupon_member_level_not_allowed': [400, 400, 'coupon_invalid', 'error.coupon_invalid'],
-  'error.coupon_payment_role_guest_only': [400, 400, 'coupon_invalid', 'error.coupon_invalid'],
-  'error.coupon_payment_role_member_only': [400, 400, 'coupon_invalid', 'error.coupon_invalid'],
-  'error.coupon_payment_role_not_allowed': [400, 400, 'coupon_invalid', 'error.coupon_invalid'],
+  'error.coupon_scope_invalid': [400, 400, 'coupon_invalid', 'error.coupon_scope_invalid'],
+  'error.coupon_member_level_not_allowed': [400, 400, 'coupon_invalid', 'error.coupon_member_level_not_allowed'],
+  'error.coupon_payment_role_guest_only': [400, 400, 'coupon_invalid', 'error.coupon_payment_role_guest_only'],
+  'error.coupon_payment_role_member_only': [400, 400, 'coupon_invalid', 'error.coupon_payment_role_member_only'],
+  'error.coupon_payment_role_not_allowed': [400, 400, 'coupon_invalid', 'error.coupon_payment_role_not_allowed'],
   'error.promotion_invalid': [400, 400, 'coupon_invalid', 'error.promotion_invalid'],
   'error.manual_form_schema_invalid': [400, 400, 'validation_error', 'error.manual_form_schema_invalid'],
   'error.manual_form_required_missing': [400, 400, 'validation_error', 'error.manual_form_required_missing'],
@@ -130,7 +130,13 @@ function respondOrderCreateError(c: Ctx, err: unknown, fallbackErrorCode: string
     const rule = ORDER_CREATE_ERROR_RULES[err.message];
     if (rule) {
       const headers: Record<string, string> = err.retryAfter > 0 ? { 'Retry-After': String(err.retryAfter) } : {};
-      return channelFail(c, rule[0], rule[1], t(c.locale, rule[3]), rule[2], headers);
+      let errorCode = rule[2];
+      if (err.message === 'error.order_item_invalid' && err.data && typeof err.data === 'object') {
+        const skuError = (err.data as Record<string, unknown>).sku_error;
+        if (skuError === 'invalid') errorCode = 'sku_not_found';
+        else if (skuError === 'required') errorCode = 'validation_error';
+      }
+      return channelFail(c, rule[0], rule[1], t(c.locale, rule[3]), errorCode, headers);
     }
   }
   console.error('[channel] order create error', err);

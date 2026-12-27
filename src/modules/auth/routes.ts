@@ -302,7 +302,14 @@ export async function userLogin(c: Ctx): Promise<Response> {
   try {
     await verifyCaptcha(c, 'login', body.captcha_payload);
   } catch (err) {
-    await recordUserLogin(c, emailRaw, 0, 'failed', 'captcha_invalid');
+    let failReason = 'captcha_verify_failed';
+    if (err instanceof ApiError) {
+      if (err.message === 'error.captcha_required') failReason = 'captcha_required';
+      else if (err.message === 'error.captcha_invalid') failReason = 'captcha_invalid';
+      else if (err.message === 'error.captcha_config_invalid') failReason = 'captcha_config_invalid';
+      else if (err.message === 'error.captcha_verify_failed') failReason = 'captcha_verify_failed';
+    }
+    await recordUserLogin(c, emailRaw, 0, 'failed', failReason);
     throw err;
   }
   let email: string;

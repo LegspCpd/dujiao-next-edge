@@ -1,6 +1,7 @@
 import { createApp, handleRequest, isReservedPath, type App } from '../app';
 import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
+import { serverConfig } from '../core/runtime';
 
 let cachedApp: App | null = null;
 let cachedKey = '';
@@ -13,26 +14,32 @@ async function getApp(env: AppEnv): Promise<App> {
   return cachedApp;
 }
 
-function adminPathOf(env: AppEnv): string {
-  const raw = String(env.ADMIN_PATH || '/admin').trim();
-  if (!raw || raw === '/') return '/admin';
-  return raw.startsWith('/') ? raw.replace(/\/+$/, '') : `/${raw.replace(/\/+$/, '')}`;
-}
-
 async function serveSpa(request: Request, env: AppEnv): Promise<Response> {
   const url = new URL(request.url);
-  const adminPath = adminPathOf(env);
+  const adminPath = serverConfig(env).adminPath;
   const assets = env.ASSETS;
   if (!assets || typeof assets.fetch !== 'function') {
     return new Response('Not Found', { status: 404 });
   }
+  const isAdmin = url.pathname === adminPath || url.pathname.startsWith(adminPath + '/');
+  if (isAdmin) {
+    const indexUrl = new URL('/admin/index.html', url.origin);
+    const indexRes = await assets.fetch(new Request(indexUrl.toString(), { method: 'GET', headers: request.headers }));
+    if (indexRes.status === 404) return new Response('Not Found', { status: 404 });
+    const html = (await indexRes.text()).replaceAll('__DJ_ADMIN_BASE__', adminPath);
+    const headers = new Headers(indexRes.headers);
+    headers.set('Content-Type', 'text/html; charset=utf-8');
+    headers.set('Cache-Control', 'no-cache');
+    return new Response(html, { status: 200, headers });
+  }
   const direct = await assets.fetch(request);
   if (direct.status !== 404) return direct;
-  const isAdmin = url.pathname === adminPath || url.pathname.startsWith(adminPath + '/');
-  const indexUrl = new URL(isAdmin ? `${adminPath}/index.html` : '/index.html', url.origin);
+  const indexUrl = new URL('/index.html', url.origin);
   const indexRes = await assets.fetch(new Request(indexUrl.toString(), { method: 'GET', headers: request.headers }));
   if (indexRes.status === 404) return new Response('Not Found', { status: 404 });
-  return indexRes;
+  const headers = new Headers(indexRes.headers);
+  headers.set('Cache-Control', 'no-cache');
+  return new Response(indexRes.body, { status: indexRes.status, headers });
 }
 
 export default {

@@ -3,7 +3,7 @@ import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
 import { handleOrderPaid } from '../affiliate/service';
-import { notifyBotOrderPaid, notifyBotWalletRechargeSucceeded } from '../botnotify/service';
+import { notifyBotOrderPaid, notifyBotOrderFulfilled, notifyBotWalletRechargeSucceeded } from '../botnotify/service';
 import { enqueueDownstreamCallback } from '../downstreamcallback/service';
 import { onOrderPaid, onRechargeCompleted } from '../memberlevel/service';
 import { sendOrderStatusEmailForOrder } from '../order/email';
@@ -29,6 +29,7 @@ import {
   mapOrderItemRow,
   mapOrderRow,
   ORDER_STATUS,
+  syncParentStatusByDb,
   type OrderEntity,
   type OrderItemRow,
 } from '../order/service';
@@ -153,15 +154,21 @@ export function extractPayerIPCheck(payload: Record<string, unknown> | null | un
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const m = raw as Record<string, unknown>;
   if (m.checked !== true) return null;
-  return {
+  const out: Record<string, unknown> = {
     checked: true,
     matched: m.matched === true,
-    reason_code: String(m.reason_code ?? '').trim(),
-    reason: String(m.reason ?? '').trim(),
-    order_ip: String(m.order_ip ?? '').trim(),
-    payer_ip: String(m.payer_ip ?? '').trim(),
-    checked_at: String(m.checked_at ?? '').trim(),
   };
+  const reasonCode = String(m.reason_code ?? '').trim();
+  if (reasonCode) out.reason_code = reasonCode;
+  const reason = String(m.reason ?? '').trim();
+  if (reason) out.reason = reason;
+  const orderIp = String(m.order_ip ?? '').trim();
+  if (orderIp) out.order_ip = orderIp;
+  const payerIp = String(m.payer_ip ?? '').trim();
+  if (payerIp) out.payer_ip = payerIp;
+  const checkedAt = String(m.checked_at ?? '').trim();
+  if (checkedAt) out.checked_at = checkedAt;
+  return out;
 }
 
 export function redactAdminPayment(p: PaymentRow): Record<string, unknown> {
@@ -184,6 +191,7 @@ export function redactAdminPayment(p: PaymentRow): Record<string, unknown> {
     ...(p.exception_code ? { exception_code: p.exception_code } : {}),
     provider_ref: p.provider_ref,
     gateway_order_no: p.gateway_order_no,
+    provider_payload: null,
     pay_url: '',
     qr_code: '',
     created_at: p.created_at,
@@ -891,12 +899,7 @@ async function selectAutoSecretsForOrder(
   return selected;
 }
 
-async function markOrderPaidInTx(
-  tx: Tx,
-  order: OrderEntity,
-  nowIso: string,
-  fulfillmentIds: Map<number, number>,
-): Promise<void> {
+async function markOrderPaidInTx(tx: Tx, order: OrderEntity, nowIso: string): Promise<void> {
   if (!order) throw new ApiError(404, 'error.order_not_found');
   if (order.status !== ORDER_STATUS.pendingPayment && order.status !== ORDER_STATUS.paid) {
     throw new ApiError(400, 'error.order_status_invalid');
@@ -914,48 +917,17 @@ async function markOrderPaidInTx(
 
   if (order.children.length) {
     for (const child of order.children) {
-      const allAuto = child.items.length > 0 && child.items.every((it) => it.fulfillment_type.trim() === 'auto');
-      if (allAuto) {
-        const secrets = await selectAutoSecretsForOrder(tx, child.id, child.items);
-        const ids = secrets.map((r) => rowInt(r.id));
-        const placeholders = ids.map(() => '?').join(',');
-        await tx.run(
-          `UPDATE card_secrets SET status = 'used', order_id = ?, used_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-          [child.id, nowIso, nowIso, ...ids],
-        );
-        await tx.guard(
-          `(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND status = 'used' AND order_id = ${child.id}) = ${ids.length}`,
-        );
-        const payload = secrets.map((r) => rowString(r.secret)).join('\n');
-        const fulfillmentId = fulfillmentIds.get(child.id) ?? 0;
-        if (!fulfillmentId) throw new ApiError(500, 'error.payment_update_failed');
-        await tx.run(
-          `INSERT INTO fulfillments (id, order_id, type, status, payload, logistics_json, delivered_at, created_at, updated_at)
-           VALUES (?, ?, 'auto', 'delivered', ?, '{}', ?, ?, ?)`,
-          [fulfillmentId, child.id, payload, nowIso, nowIso, nowIso],
-        );
-        await tx.run(`UPDATE orders SET status = ?, paid_at = ?, updated_at = ? WHERE id = ?`, [
-          ORDER_STATUS.completed,
-          nowIso,
-          nowIso,
-          child.id,
-        ]);
-        child.status = ORDER_STATUS.completed;
-        child.paid_at = nowIso;
-        child.updated_at = nowIso;
-      } else {
-        const childStatus = shouldMarkFulfilling(child) ? ORDER_STATUS.fulfilling : ORDER_STATUS.paid;
-        await tx.run(`UPDATE orders SET status = ?, paid_at = ?, updated_at = ? WHERE id = ?`, [
-          childStatus,
-          nowIso,
-          nowIso,
-          child.id,
-        ]);
-        await consumeManualStockInTx(tx, child.items, nowIso);
-        child.status = childStatus;
-        child.paid_at = nowIso;
-        child.updated_at = nowIso;
-      }
+      const childStatus = shouldMarkFulfilling(child) ? ORDER_STATUS.fulfilling : ORDER_STATUS.paid;
+      await tx.run(`UPDATE orders SET status = ?, paid_at = ?, updated_at = ? WHERE id = ?`, [
+        childStatus,
+        nowIso,
+        nowIso,
+        child.id,
+      ]);
+      await consumeManualStockInTx(tx, child.items, nowIso);
+      child.status = childStatus;
+      child.paid_at = nowIso;
+      child.updated_at = nowIso;
     }
     const parentStatus = calculateParentStatus(order.children, ORDER_STATUS.paid);
     if (parentStatus && parentStatus !== ORDER_STATUS.paid) {
@@ -969,33 +941,97 @@ async function markOrderPaidInTx(
     }
     return;
   }
-
-  const allAuto = order.items.length > 0 && order.items.every((it) => it.fulfillment_type.trim() === 'auto');
-  if (allAuto) {
-    const secrets = await selectAutoSecretsForOrder(tx, order.id, order.items);
-    const ids = secrets.map((r) => rowInt(r.id));
-    const placeholders = ids.map(() => '?').join(',');
-    await tx.run(
-      `UPDATE card_secrets SET status = 'used', order_id = ?, used_at = ?, updated_at = ? WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-      [order.id, nowIso, nowIso, ...ids],
-    );
-    await tx.guard(
-      `(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND status = 'used' AND order_id = ${order.id}) = ${ids.length}`,
-    );
-    const payload = secrets.map((r) => rowString(r.secret)).join('\n');
-    const fulfillmentId = fulfillmentIds.get(order.id) ?? 0;
-    if (!fulfillmentId) throw new ApiError(500, 'error.payment_update_failed');
-    await tx.run(
-      `INSERT INTO fulfillments (id, order_id, type, status, payload, logistics_json, delivered_at, created_at, updated_at)
-       VALUES (?, ?, 'auto', 'delivered', ?, '{}', ?, ?, ?)`,
-      [fulfillmentId, order.id, payload, nowIso, nowIso, nowIso],
-    );
-    await tx.run(`UPDATE orders SET status = ?, updated_at = ? WHERE id = ?`, [ORDER_STATUS.completed, nowIso, order.id]);
-    order.status = ORDER_STATUS.completed;
-    order.updated_at = nowIso;
-    return;
-  }
   await consumeManualStockInTx(tx, order.items, nowIso);
+}
+
+async function autoFulfillOrder(db: Db, orderId: number, c?: Ctx): Promise<boolean> {
+  if (!orderId) return false;
+  const nowIso = new Date().toISOString();
+  const fulfillmentId = await db.nextId('fulfillments');
+  let fulfilled = false;
+  let orderRow: Record<string, unknown> | null = null;
+  try {
+    await db.tx(async (tx) => {
+      const row = await tx.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [orderId]);
+      if (!row) return;
+      orderRow = row;
+      if (rowString(row.status) !== ORDER_STATUS.paid) return;
+      const existing = await tx.get<Record<string, unknown>>(
+        'SELECT id FROM fulfillments WHERE order_id = ? AND deleted_at IS NULL LIMIT 1',
+        [orderId],
+      );
+      if (existing) return;
+      const itemRows = await tx.all<Record<string, unknown>>(
+        'SELECT * FROM order_items WHERE order_id = ? AND deleted_at IS NULL ORDER BY id ASC',
+        [orderId],
+      );
+      const items = itemRows.map(mapOrderItemRow);
+      if (!items.length) return;
+      if (!items.every((it) => (it.fulfillment_type || '').trim() === 'auto')) return;
+      const secrets = await selectAutoSecretsForOrder(tx, orderId, items);
+      const ids = secrets.map((r) => rowInt(r.id));
+      if (!ids.length) throw new ApiError(400, 'error.card_secret_insufficient');
+      const placeholders = ids.map(() => '?').join(',');
+      await tx.run(
+        `UPDATE card_secrets SET status = 'used', order_id = ?, used_at = ?, reserved_at = NULL, updated_at = ?
+         WHERE id IN (${placeholders}) AND status IN ('available', 'reserved') AND (order_id IS NULL OR order_id = ?) AND deleted_at IS NULL`,
+        [orderId, nowIso, nowIso, ...ids, orderId],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM card_secrets WHERE id IN (${ids.join(',')}) AND status = 'used' AND order_id = ${orderId}) = ${ids.length}`,
+      );
+      const payload = secrets.map((r) => rowString(r.secret)).join('\n');
+      await tx.run(
+        `INSERT INTO fulfillments (id, order_id, type, status, payload, logistics_json, delivered_at, created_at, updated_at)
+         VALUES (?, ?, 'auto', 'delivered', ?, NULL, ?, ?, ?)`,
+        [fulfillmentId, orderId, payload, nowIso, nowIso, nowIso],
+      );
+      await tx.guard(`(SELECT COUNT(*) FROM fulfillments WHERE order_id = ${orderId} AND deleted_at IS NULL) = 1`);
+      await tx.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [
+        ORDER_STATUS.completed,
+        nowIso,
+        orderId,
+      ]);
+      await tx.guard(`(SELECT status FROM orders WHERE id = ${orderId}) = '${ORDER_STATUS.completed}'`);
+      fulfilled = true;
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'error.card_secret_insufficient') {
+      console.warn('[payment] auto fulfill insufficient card secrets', orderId);
+      return false;
+    }
+    if (isTxGuardError(err)) {
+      console.warn('[payment] auto fulfill guard failed', orderId);
+      return false;
+    }
+    console.warn('[payment] auto fulfill failed', orderId, err);
+    return false;
+  }
+  if (!fulfilled) return false;
+  const row = orderRow as Record<string, unknown> | null;
+  const parentId = row ? rowIntOrNull(row.parent_id) : null;
+  const userId = row ? rowInt(row.user_id) : 0;
+  if (parentId) {
+    try {
+      const status = await syncParentStatusByDb(db, parentId, nowIso);
+      if (c && status && status !== ORDER_STATUS.canceled) {
+        await sendOrderStatusEmailForOrder(c, parentId, status);
+      }
+    } catch (err) {
+      console.warn('[payment] auto fulfill parent status sync failed', orderId, err);
+    }
+  } else if (c) {
+    try {
+      await sendOrderStatusEmailForOrder(c, orderId, ORDER_STATUS.completed);
+    } catch (err) {
+      console.warn('[payment] auto fulfill completed email failed', orderId, err);
+    }
+  }
+  if (c) {
+    await notifyBotOrderFulfilled(c, { id: parentId ?? orderId, user_id: userId });
+  }
+  await enqueueDownstreamCallback(db, orderId);
+  return true;
 }
 
 async function creditUnderpaidToWalletInTx(
@@ -1152,11 +1188,17 @@ async function enqueueOrderPaidAsync(db: Db, order: OrderEntity, payment: Paymen
   } catch (err) {
     console.warn('[affiliate] handleOrderPaid failed', err);
   }
+  const autoTargets: OrderEntity[] = order.children.length
+    ? order.children.filter((child) => shouldAutoFulfill(child))
+    : shouldAutoFulfill(order)
+      ? [order]
+      : [];
+  for (const target of autoTargets) {
+    await autoFulfillOrder(db, target.id, c);
+  }
   if (c) {
     try {
-      if (isOrderFullyAutoFulfill(order)) {
-        await sendOrderStatusEmailForOrder(c, order.id, ORDER_STATUS.completed);
-      } else {
+      if (!isOrderFullyAutoFulfill(order)) {
         await sendOrderStatusEmailForOrder(c, order.id, ORDER_STATUS.paid);
       }
     } catch (err) {
@@ -1276,21 +1318,7 @@ async function applyProviderPayment(
   try {
     result = await createGatewayPayment(providerType, channelType, channel.config_json, gatewayInput);
   } catch (err) {
-    if (order.id === 0) {
-      try {
-        await db.tx(async (tx) => {
-          const current = await getPaymentByIdTx(tx, payment.id);
-          if (!current) throw new ApiError(404, 'error.payment_not_found');
-          if (current.status !== PAYMENT_STATUS.initiated) return;
-          current.status = PAYMENT_STATUS.failed;
-          current.updated_at = new Date().toISOString();
-          await updatePaymentRowInTx(tx, current);
-        });
-      } catch (rollbackErr) {
-        console.error('[payment] provider failure rollback error', rollbackErr);
-      }
-      throw err;
-    }
+    if (order.id === 0) throw err;
     let takenOver: OrderEntity | null = null;
     const releaseTxnId = await db.nextId('wallet_transactions');
     try {
@@ -1370,7 +1398,7 @@ async function applyProviderPayment(
     await updatePaymentRowInTx(tx, updatedPayment);
   });
   if (order.id === 0) {
-    if (staleVirtual) throw new ApiError(400, 'error.payment_status_invalid');
+    if (staleVirtual) throw new ApiError(500, 'error.payment_create_failed');
     return { takenOver: null };
   }
   if (takenOver) {
@@ -1466,12 +1494,6 @@ export async function createPayment(
   const resellerConfirmDays = resellerCfg(c?.env ?? env).settlementConfirmDays;
   const profitLedgerId = preOrder.reseller_id ? await db.nextId('reseller_ledger_entries') : 0;
   const profitBalanceId = preOrder.reseller_id ? await db.nextId('reseller_balance_accounts') : 0;
-  const fulfillmentIds = new Map<number, number>();
-  const walletPaidTargets = preOrder.children.length ? preOrder.children : [preOrder];
-  for (const target of walletPaidTargets) {
-    const allAuto = target.items.length > 0 && target.items.every((it) => it.fulfillment_type.trim() === 'auto');
-    if (allAuto) fulfillmentIds.set(target.id, await db.nextId('fulfillments'));
-  }
 
   let payment: PaymentRow | null = null;
   let order: OrderEntity | null = null;
@@ -1584,7 +1606,7 @@ export async function createPayment(
         [paymentId, lockedOrder.id, formatMoney(walletPaidAmount), lockedOrder.currency, nowIso, nowIso, nowIso],
       );
       await supersedePendingByOrderId(tx, lockedOrder.id, paymentId, nowIso);
-      await markOrderPaidInTx(tx, lockedOrder, nowIso, fulfillmentIds);
+      await markOrderPaidInTx(tx, lockedOrder, nowIso);
       if (lockedOrder.reseller_id) {
         await postOrderProfitInTx(tx, lockedOrder, walletPayment, nowIso, profitLedgerId, profitBalanceId, resellerConfirmDays);
       }
@@ -1728,10 +1750,10 @@ export function createPaymentResponse(result: CreatePaymentResult, channelName =
     payable_amount: result.payment?.amount ?? '0.00',
     currency: result.payment?.currency ?? '',
     fee_amount: result.payment?.fee_amount ?? '0.00',
-    fee_policy: result.payment?.fee_policy ?? 'none',
   };
   if (result.payment) {
     const p = result.payment;
+    if (p.fee_policy) resp.fee_policy = p.fee_policy;
     const info = extractCryptoWalletInfo(p.provider_type, p.interaction_mode, p.provider_payload);
     resp.payment_id = p.id;
     resp.channel_id = p.channel_id;
@@ -1904,12 +1926,6 @@ export async function handleCallback(db: Db, input: PaymentCallbackInput, c?: Ct
   const resellerConfirmDays = resellerCfg(c?.env ?? {}).settlementConfirmDays;
   const profitLedgerId = order.reseller_id ? await db.nextId('reseller_ledger_entries') : 0;
   const profitBalanceId = order.reseller_id ? await db.nextId('reseller_balance_accounts') : 0;
-  const fulfillmentIds = new Map<number, number>();
-  const targets = order.children.length ? order.children : [order];
-  for (const target of targets) {
-    const allAuto = target.items.length > 0 && target.items.every((it) => it.fulfillment_type.trim() === 'auto');
-    if (allAuto && !target.fulfillment) fulfillmentIds.set(target.id, await db.nextId('fulfillments'));
-  }
   if (order.user_id > 0) await ensureWalletAccount(db, order.user_id);
 
   let updated: PaymentRow = payment;
@@ -2006,7 +2022,7 @@ export async function handleCallback(db: Db, input: PaymentCallbackInput, c?: Ct
       await expirePendingByOrderIds(tx, [lockedOrder.id], nowIso);
     }
     if (canFulfillOrder) {
-      await markOrderPaidInTx(tx, lockedOrder, nowIso, fulfillmentIds);
+      await markOrderPaidInTx(tx, lockedOrder, nowIso);
       if (lockedOrder.reseller_id) {
         await postOrderProfitInTx(tx, lockedOrder, lockedPayment, nowIso, profitLedgerId, profitBalanceId, resellerConfirmDays);
       }
@@ -2042,15 +2058,6 @@ function canApplyWalletRechargeCallback(paymentStatus: string, rechargeStatus: s
   if (paymentStatus === PAYMENT_STATUS.failed || rechargeStatus === 'failed') return false;
   if (paymentStatus === PAYMENT_STATUS.expired || rechargeStatus === 'expired') return false;
   return true;
-}
-
-function paymentDeadlinePassed(payment: PaymentRow, nowIso: string): boolean {
-  if (!payment.expired_at) return false;
-  const deadline = new Date(payment.expired_at).getTime();
-  if (Number.isNaN(deadline)) return false;
-  const now = new Date(nowIso).getTime();
-  if (Number.isNaN(now)) return false;
-  return deadline <= now;
 }
 
 async function handleWalletRechargeCallback(
@@ -2125,7 +2132,7 @@ async function handleWalletRechargeCallback(
       !ipMismatch &&
       (Boolean(input.manualConfirm) ||
         (rechargeStatus === 'pending' &&
-          !paymentDeadlinePassed(lockedPayment, nowIso) &&
+          lockedPayment.expired_at === null &&
           (lockedPayment.status === PAYMENT_STATUS.pending || lockedPayment.status === PAYMENT_STATUS.initiated)));
     let nextRechargeStatus = rechargeStatus;
     if (canCredit && rowString(lockedRecharge.currency).trim().toLowerCase() !== siteCurrency.toLowerCase()) {
@@ -2292,8 +2299,6 @@ export async function createWalletRechargePayment(
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const expireMinutes = await resolveExpireMinutes(db);
-  const expiresAt = new Date(now.getTime() + expireMinutes * 60000).toISOString();
   const paymentId = await db.nextId('payments');
   const rechargeId = await db.nextId('wallet_recharge_orders');
   const rechargeNo = generateRechargeNo();
@@ -2304,8 +2309,8 @@ export async function createWalletRechargePayment(
     await tx.run(
       `INSERT INTO payments (id, order_id, channel_id, provider_type, channel_type, interaction_mode, amount, fee_rate, fixed_fee,
         fee_amount, fee_policy, currency, status, exception_code, provider_ref, gateway_order_no, provider_payload, pay_url, qr_code,
-        created_at, updated_at, expired_at)
-       VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'initiated', '', '', ?, '{}', '', '', ?, ?, ?)`,
+        created_at, updated_at)
+       VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'initiated', '', '', ?, '{}', '', '', ?, ?)`,
       [
         paymentId,
         channel.id,
@@ -2321,7 +2326,6 @@ export async function createWalletRechargePayment(
         gatewayOrderNo,
         nowIso,
         nowIso,
-        expiresAt,
       ],
     );
     await tx.run(
@@ -2849,18 +2853,20 @@ export async function handleWebhook(
     if (!candidates.length) throw new ApiError(404, 'error.payment_channel_not_found');
     let lastErr: unknown = null;
     for (const candidate of candidates) {
+      let result;
       try {
-        const result = await parseWebhook(
+        result = await parseWebhook(
           candidate.provider_type,
           candidate.channel_type,
           candidate.config_json,
           input.headers,
           input.body,
         );
-        return await commitVerifiedWebhook(db, candidate, result, c);
       } catch (err) {
         lastErr = err;
+        continue;
       }
+      return await commitVerifiedWebhook(db, candidate, result, c);
     }
     throw lastErr ?? new ApiError(400, 'error.payment_provider_not_supported');
   }

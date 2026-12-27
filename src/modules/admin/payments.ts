@@ -130,8 +130,22 @@ function parseChannelIdParam(c: Ctx): number {
 }
 
 function parseOptionalMoney(value: unknown, fallback: string): string {
-  if (value === undefined || value === null || value === '') return fallback;
-  return formatMoney(parseMoney(value));
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(s)) throw badRequest('error.bad_request');
+    if (/[eE]/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n)) throw badRequest('error.bad_request');
+      return formatMoney(parseMoney(n));
+    }
+    return formatMoney(parseMoney(s));
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw badRequest('error.bad_request');
+    return formatMoney(parseMoney(value));
+  }
+  throw badRequest('error.bad_request');
 }
 
 function parseStringArray(value: unknown): string[] {
@@ -170,8 +184,12 @@ function parseOptionalIntField(value: unknown): number | undefined {
   return value;
 }
 
+function isObj(v: unknown): v is Record<string, any> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
 function parseConfigObject(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  if (!isObj(value)) return {};
   return value as Record<string, unknown>;
 }
 
@@ -286,6 +304,12 @@ export async function adminTestWechatPayPublicKey(c: Ctx): Promise<Response> {
 
 export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') throw badRequest('error.bad_request');
+  if (body.provider_type !== undefined && body.provider_type !== null && typeof body.provider_type !== 'string') throw badRequest('error.bad_request');
+  if (body.channel_type !== undefined && body.channel_type !== null && typeof body.channel_type !== 'string') throw badRequest('error.bad_request');
+  if (body.interaction_mode !== undefined && body.interaction_mode !== null && typeof body.interaction_mode !== 'string') throw badRequest('error.bad_request');
+  if (body.icon !== undefined && body.icon !== null && typeof body.icon !== 'string') throw badRequest('error.bad_request');
+  if (body.config_json !== undefined && body.config_json !== null && !isObj(body.config_json)) throw badRequest('error.bad_request');
   const name = String(body.name ?? '').trim();
   const providerType = String(body.provider_type ?? '').trim();
   const channelType = String(body.channel_type ?? '').trim();
@@ -348,20 +372,26 @@ export async function adminUpdatePaymentChannel(c: Ctx): Promise<Response> {
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM payment_channels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.payment_channel_not_found');
   const body = await readJson<any>(c);
+  if (body.name !== undefined && body.name !== null && typeof body.name !== 'string') throw badRequest('error.bad_request');
+  if (body.icon !== undefined && body.icon !== null && typeof body.icon !== 'string') throw badRequest('error.bad_request');
+  if (body.provider_type !== undefined && body.provider_type !== null && typeof body.provider_type !== 'string') throw badRequest('error.bad_request');
+  if (body.channel_type !== undefined && body.channel_type !== null && typeof body.channel_type !== 'string') throw badRequest('error.bad_request');
+  if (body.interaction_mode !== undefined && body.interaction_mode !== null && typeof body.interaction_mode !== 'string') throw badRequest('error.bad_request');
+  if (body.config_json !== undefined && body.config_json !== null && !isObj(body.config_json)) throw badRequest('error.bad_request');
   const channel = mapChannel(existing);
   if (typeof body.name === 'string' && body.name !== '') channel.name = body.name;
   if (body.icon !== undefined && body.icon !== null) channel.icon = String(body.icon);
   if (typeof body.provider_type === 'string' && body.provider_type !== '') channel.provider_type = body.provider_type;
   if (typeof body.channel_type === 'string' && body.channel_type !== '') channel.channel_type = body.channel_type;
   if (typeof body.interaction_mode === 'string' && body.interaction_mode !== '') channel.interaction_mode = body.interaction_mode;
-  if (body.fee_rate !== undefined && body.fee_rate !== null) channel.fee_rate = formatMoney(parseMoney(body.fee_rate));
-  if (body.fixed_fee !== undefined && body.fixed_fee !== null) channel.fixed_fee = formatMoney(parseMoney(body.fixed_fee));
-  if (body.min_amount !== undefined && body.min_amount !== null) channel.min_amount = formatMoney(parseMoney(body.min_amount));
-  if (body.max_amount !== undefined && body.max_amount !== null) channel.max_amount = formatMoney(parseMoney(body.max_amount));
+  channel.fee_rate = parseOptionalMoney(body.fee_rate, channel.fee_rate);
+  channel.fixed_fee = parseOptionalMoney(body.fixed_fee, channel.fixed_fee);
+  channel.min_amount = parseOptionalMoney(body.min_amount, channel.min_amount);
+  channel.max_amount = parseOptionalMoney(body.max_amount, channel.max_amount);
   if (body.payment_roles !== undefined && body.payment_roles !== null) channel.payment_roles = parseStringArray(body.payment_roles);
   if (body.member_levels !== undefined && body.member_levels !== null) channel.member_levels = parseNumberArray(body.member_levels);
   if (body.payment_types !== undefined && body.payment_types !== null) channel.payment_types = parseStringArray(body.payment_types);
-  if (body.config_json !== undefined && body.config_json !== null && typeof body.config_json === 'object' && !Array.isArray(body.config_json)) {
+  if (body.config_json !== undefined && body.config_json !== null) {
     channel.config_json = mergeChannelConfig(channel.config_json, body.config_json as Record<string, unknown>);
   }
   const isActiveField = parseOptionalBoolField(body.is_active);
@@ -457,7 +487,7 @@ function parseQueryUint(c: Ctx, key: string): number {
   if (!raw) return 0;
   if (!/^\d+$/.test(raw)) throw badRequest('error.bad_request');
   const n = Number(raw);
-  if (!Number.isSafeInteger(n)) throw badRequest('error.bad_request');
+  if (!Number.isSafeInteger(n) || n === 0) throw badRequest('error.bad_request');
   return n;
 }
 
@@ -620,11 +650,20 @@ export async function adminManualConfirmPayment(c: Ctx): Promise<Response> {
   const orderId = Number(rawOrderId);
   if (!Number.isSafeInteger(orderId) || orderId <= 0) throw new ApiError(400, 'error.order_item_invalid');
   const body = await readJson<any>(c);
-  const paymentId = Number(body.payment_id ?? 0) || 0;
-  if (paymentId <= 0) throw badRequest('error.bad_request');
-  const providerRef = String(body.provider_ref ?? '').trim();
-  const remark = String(body.remark ?? '').trim();
-  if (providerRef.length > 255 || remark.length > 500) throw badRequest('error.bad_request');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (typeof body.payment_id !== 'number' || !Number.isInteger(body.payment_id) || body.payment_id <= 0) {
+    throw badRequest('error.bad_request');
+  }
+  const paymentId = body.payment_id;
+  if (body.provider_ref !== undefined && body.provider_ref !== null && typeof body.provider_ref !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  const providerRef = (typeof body.provider_ref === 'string' ? body.provider_ref : '').trim();
+  const remark = (typeof body.remark === 'string' ? body.remark : '').trim();
+  if ([...providerRef].length > 255 || [...remark].length > 500) throw badRequest('error.bad_request');
   try {
     const payment = await manualConfirmPayment(
       c.db,

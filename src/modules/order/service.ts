@@ -1,11 +1,13 @@
 import type { Cache } from '../../core/cache';
 import { hmacSha256Hex } from '../../core/crypto';
 import {
+  isTxGuardError,
   jsonParam,
   rowBool,
   rowInt,
   rowIntOrNull,
   rowJson,
+  rowJsonOrNull,
   rowString,
   rowStringOrNull,
   rowTime,
@@ -13,6 +15,7 @@ import {
   type Tx,
 } from '../../core/db';
 import { ApiError, type Ctx } from '../../core/http';
+import { isValidEmailAddress } from '../../core/mailer';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import { getOrderConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
@@ -143,7 +146,7 @@ export interface FulfillmentRow {
   type: string;
   status: string;
   payload: string;
-  logistics_json: Record<string, unknown>;
+  logistics_json: Record<string, unknown> | null;
   delivered_by: number | null;
   delivered_at: string | null;
   created_at: string | null;
@@ -231,7 +234,7 @@ export function mapFulfillmentRow(row: Record<string, unknown>): FulfillmentRow 
     type: rowString(row.type),
     status: rowString(row.status),
     payload: rowString(row.payload),
-    logistics_json: rowJson<Record<string, unknown>>(row.logistics_json, {}),
+    logistics_json: rowJsonOrNull<Record<string, unknown>>(row.logistics_json),
     delivered_by: rowIntOrNull(row.delivered_by),
     delivered_at: rowTime(row.delivered_at),
     created_at: rowTime(row.created_at),
@@ -484,7 +487,8 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     let sku: SkuRow;
     try {
       sku = resolveProductSku(product, item.skuId);
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
       throw new ApiError(400, 'error.order_item_invalid');
     }
 
@@ -566,8 +570,8 @@ export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise
     let manualSchemaSnapshot: Record<string, unknown> = {};
     let manualSubmission: Record<string, unknown> = {};
     const schema = product.manual_form_schema ?? {};
-    const schemaHasFields = Array.isArray((schema as any).fields) && (schema as any).fields.length > 0;
-    if (!input.skipManualFormCheck && (fulfillmentType === 'manual' || (fulfillmentType === 'upstream' && schemaHasFields))) {
+    const schemaHasContent = schema && typeof schema === 'object' ? Object.keys(schema as Record<string, unknown>).length > 0 : false;
+    if (!input.skipManualFormCheck && (fulfillmentType === 'manual' || (fulfillmentType === 'upstream' && schemaHasContent))) {
       const submission = resolveManualFormSubmission(input.manualFormData, product.id, sku.id);
       const validated = validateAndNormalizeManualForm(schema, submission);
       manualSchemaSnapshot = validated.schema;
@@ -755,12 +759,10 @@ export async function previewOrder(db: Db, input: BuildOrderParams): Promise<Rec
 
 // ---------- Create ----------
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
 export function normalizeGuestEmail(raw: unknown): string {
   const email = String(raw ?? '').trim().toLowerCase();
   if (!email) throw new ApiError(400, 'error.guest_email_required');
-  if (!EMAIL_RE.test(email)) throw new ApiError(400, 'error.email_invalid');
+  if (!isValidEmailAddress(email)) throw new ApiError(400, 'error.email_invalid');
   return email;
 }
 
@@ -854,86 +856,46 @@ export async function createOrder(
     ? { profileId: null, code: '' }
     : await resolveOrderAffiliateSnapshot(db, userId, input.affiliateCode, input.affiliateVisitorKey);
 
-  await db.tx(async (tx: Tx) => {
-    if (!input.skipRiskControl) {
-      await checkPendingOrderAllowed(tx, buildRiskInput(input, risk), risk);
-    }
-    await tx.run(
-      `INSERT INTO orders (id, order_no, parent_id, user_id, guest_email, guest_password, guest_locale, status, currency,
-        original_amount, discount_amount, member_discount_amount, promotion_discount_amount, wholesale_discount_amount,
-        total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
-        affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
-        expires_at, created_at, updated_at)
-       VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        parentId,
-        orderNo,
-        userId,
-        input.isGuest ? input.guestEmail! : '',
-        guestPasswordHash,
-        input.isGuest ? input.guestLocale || '' : '',
-        ORDER_STATUS.pendingPayment,
-        result.currency,
-        formatMoney(result.originalAmount),
-        formatMoney(result.discountAmount),
-        formatMoney(result.memberDiscountAmount),
-        formatMoney(result.promotionDiscountAmount),
-        formatMoney(result.wholesaleDiscountAmount),
-        formatMoney(result.totalAmount),
-        '0.00',
-        formatMoney(result.totalAmount),
-        '0.00',
-        result.memberLevelId,
-        couponId,
-        result.orderPromotionId,
-        affiliateSnapshot.profileId,
-        affiliateSnapshot.code,
-        resellerPricing ? resellerPricing.resellerId : null,
-        resellerPricing ? resellerPricing.domain : '',
-        resellerPricing ? formatMoney(resellerPricing.effectiveProfit) : '0.00',
-        (input.clientIp || '').trim(),
-        risk.riskIp,
-        expiresAt,
-        nowIso,
-        nowIso,
-      ],
-    );
-
-    for (let i = 0; i < result.plans.length; i++) {
-      const plan = result.plans[i];
-      const childId = childIds[i];
-      const childTotal = plan.totalAmount - plan.couponDiscount < 0n ? 0n : plan.totalAmount - plan.couponDiscount;
+  let couponGuardStage = '';
+  let orderGuardStage = '';
+  try {
+    await db.tx(async (tx: Tx) => {
+      if (!input.skipRiskControl) {
+        await checkPendingOrderAllowed(tx, buildRiskInput(input, risk), risk);
+      }
       await tx.run(
         `INSERT INTO orders (id, order_no, parent_id, user_id, guest_email, guest_password, guest_locale, status, currency,
           original_amount, discount_amount, member_discount_amount, promotion_discount_amount, wholesale_discount_amount,
           total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
           affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
           expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, '', ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          childId,
-          buildChildOrderNo(orderNo, i + 1),
           parentId,
+          orderNo,
           userId,
           input.isGuest ? input.guestEmail! : '',
           guestPasswordHash,
           input.isGuest ? input.guestLocale || '' : '',
           ORDER_STATUS.pendingPayment,
-          plan.currency,
-          formatMoney(plan.totalAmount),
-          formatMoney(plan.couponDiscount),
-          formatMoney(plan.memberDiscount),
-          formatMoney(plan.promotionDiscount),
-          formatMoney(plan.wholesaleDiscount),
-          formatMoney(childTotal),
+          result.currency,
+          formatMoney(result.originalAmount),
+          formatMoney(result.discountAmount),
+          formatMoney(result.memberDiscountAmount),
+          formatMoney(result.promotionDiscountAmount),
+          formatMoney(result.wholesaleDiscountAmount),
+          formatMoney(result.totalAmount),
           '0.00',
-          formatMoney(childTotal),
+          formatMoney(result.totalAmount),
           '0.00',
-          couponId && plan.couponDiscount > 0n ? couponId : null,
-          plan.item.promotionId,
+          result.memberLevelId,
+          couponId,
+          result.orderPromotionId,
+          affiliateSnapshot.profileId,
+          affiliateSnapshot.code,
           resellerPricing ? resellerPricing.resellerId : null,
           resellerPricing ? resellerPricing.domain : '',
-          resellerPricing && resellerPricing.profitEligible ? formatMoney(resellerPricing.items[i]?.profitAmount ?? 0n) : '0.00',
+          resellerPricing ? formatMoney(resellerPricing.effectiveProfit) : '0.00',
           (input.clientIp || '').trim(),
           risk.riskIp,
           expiresAt,
@@ -941,6 +903,51 @@ export async function createOrder(
           nowIso,
         ],
       );
+
+      for (let i = 0; i < result.plans.length; i++) {
+        const plan = result.plans[i];
+        const childId = childIds[i];
+        const childTotal = plan.totalAmount - plan.couponDiscount < 0n ? 0n : plan.totalAmount - plan.couponDiscount;
+        await tx.run(
+          `INSERT INTO orders (id, order_no, parent_id, user_id, guest_email, guest_password, guest_locale, status, currency,
+            original_amount, discount_amount, member_discount_amount, promotion_discount_amount, wholesale_discount_amount,
+            total_amount, wallet_paid_amount, online_paid_amount, refunded_amount, member_level_id, coupon_id, promotion_id,
+            affiliate_profile_id, affiliate_code, reseller_id, reseller_domain, reseller_profit_amount, client_ip, risk_ip,
+            expires_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            childId,
+            buildChildOrderNo(orderNo, i + 1),
+            parentId,
+            userId,
+            input.isGuest ? input.guestEmail! : '',
+            guestPasswordHash,
+            input.isGuest ? input.guestLocale || '' : '',
+            ORDER_STATUS.pendingPayment,
+            plan.currency,
+            formatMoney(plan.totalAmount),
+            formatMoney(plan.couponDiscount),
+            formatMoney(plan.memberDiscount),
+            formatMoney(plan.promotionDiscount),
+            formatMoney(plan.wholesaleDiscount),
+            formatMoney(childTotal),
+            '0.00',
+            formatMoney(childTotal),
+            '0.00',
+            couponId && plan.couponDiscount > 0n ? couponId : null,
+            plan.item.promotionId,
+            affiliateSnapshot.profileId,
+            affiliateSnapshot.code,
+            resellerPricing ? resellerPricing.resellerId : null,
+            resellerPricing ? resellerPricing.domain : '',
+            resellerPricing && resellerPricing.profitEligible ? formatMoney(resellerPricing.items[i]?.profitAmount ?? 0n) : '0.00',
+            (input.clientIp || '').trim(),
+            risk.riskIp,
+            expiresAt,
+            nowIso,
+            nowIso,
+          ],
+        );
       const it = plan.item;
       await tx.run(
         `INSERT INTO order_items (id, order_id, product_id, sku_id, title_json, sku_snapshot_json, tags,
@@ -985,10 +992,12 @@ export async function createOrder(
          WHERE id IN (${placeholders}) AND status = 'available' AND deleted_at IS NULL`,
         [res.childId, nowIso, nowIso, ...res.ids],
       );
+      orderGuardStage = 'card';
       await tx.guard(
         `(SELECT COUNT(*) FROM card_secrets WHERE order_id = ${res.childId} AND status = 'reserved') = ${res.ids.length}`,
       );
     }
+    orderGuardStage = '';
 
     for (const res of manualReservations) {
       await tx.run(
@@ -996,10 +1005,27 @@ export async function createOrder(
          WHERE id = ? AND deleted_at IS NULL AND manual_stock_total >= 0 AND manual_stock_total >= ?`,
         [res.quantity, res.quantity, res.skuId, res.quantity],
       );
+      orderGuardStage = 'manual';
       await tx.guard(`(SELECT manual_stock_total FROM product_skus WHERE id = ${res.skuId}) = ${res.expectedTotal}`);
     }
+    orderGuardStage = '';
 
     if (couponSnapshot) {
+      const lockedCoupon = await tx.get<Record<string, unknown>>('SELECT * FROM coupons WHERE id = ? AND deleted_at IS NULL', [
+        couponSnapshot.id,
+      ]);
+      if (!lockedCoupon) throw new ApiError(400, 'error.coupon_not_found');
+      const usageLimit = rowInt(lockedCoupon.usage_limit);
+      const usedCount = rowInt(lockedCoupon.used_count);
+      const perUserLimit = rowInt(lockedCoupon.per_user_limit);
+      if (usageLimit > 0 && usedCount >= usageLimit) throw new ApiError(400, 'error.coupon_usage_limit');
+      if (perUserLimit > 0 && userId > 0) {
+        const countRow = await tx.get<{ cnt: unknown }>(
+          'SELECT COUNT(*) AS cnt FROM coupon_usages WHERE coupon_id = ? AND user_id = ? AND deleted_at IS NULL',
+          [couponSnapshot.id, userId],
+        );
+        if (rowInt(countRow?.cnt) >= perUserLimit) throw new ApiError(400, 'error.coupon_per_user_limit');
+      }
       await tx.run(
         `INSERT INTO coupon_usages (id, coupon_id, user_id, order_id, discount_amount, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1010,14 +1036,17 @@ export async function createOrder(
          WHERE id = ? AND deleted_at IS NULL AND (usage_limit = 0 OR used_count < usage_limit)`,
         [nowIso, couponSnapshot.id],
       );
+      couponGuardStage = 'usage';
       await tx.guard(
-        `(SELECT used_count FROM coupons WHERE id = ${couponSnapshot.id}) <= (SELECT CASE WHEN usage_limit = 0 THEN 2147483647 ELSE usage_limit END FROM coupons WHERE id = ${couponSnapshot.id})`,
+        `COALESCE((SELECT used_count FROM coupons WHERE id = ${couponSnapshot.id} AND deleted_at IS NULL), -1) >= (SELECT COUNT(*) FROM coupon_usages WHERE coupon_id = ${couponSnapshot.id} AND deleted_at IS NULL)`,
       );
-      if (couponSnapshot.per_user_limit > 0 && userId > 0) {
+      if (perUserLimit > 0 && userId > 0) {
+        couponGuardStage = 'per_user';
         await tx.guard(
-          `(SELECT COUNT(*) FROM coupon_usages WHERE coupon_id = ${couponSnapshot.id} AND user_id = ${userId} AND deleted_at IS NULL) <= ${couponSnapshot.per_user_limit}`,
+          `(SELECT COUNT(*) FROM coupon_usages WHERE coupon_id = ${couponSnapshot.id} AND user_id = ${userId} AND deleted_at IS NULL) <= ${perUserLimit}`,
         );
       }
+      couponGuardStage = '';
     }
 
     if (resellerPricing) {
@@ -1048,6 +1077,15 @@ export async function createOrder(
       );
     }
   });
+  } catch (err) {
+    if (isTxGuardError(err)) {
+      if (couponGuardStage === 'usage') throw new ApiError(400, 'error.coupon_usage_limit');
+      if (couponGuardStage === 'per_user') throw new ApiError(400, 'error.coupon_per_user_limit');
+      if (orderGuardStage === 'card') throw new ApiError(400, 'error.card_secret_insufficient');
+      if (orderGuardStage === 'manual') throw new ApiError(400, 'error.manual_stock_insufficient');
+    }
+    throw err;
+  }
 
   const created = await getOrderById(db, parentId);
   if (!created) throw new ApiError(500, 'error.order_create_failed');
@@ -1147,14 +1185,18 @@ export async function cancelOrderWithChildren(
   const walletTxnId =
     order.user_id > 0 && parseMoney(order.wallet_paid_amount) > 0n ? await db.nextId('wallet_transactions') : 0;
 
-  await db.tx(async (tx: Tx) => {
+  let cancelStatusGuard = false;
+  try {
+    await db.tx(async (tx: Tx) => {
     await tx.run(
       `UPDATE orders SET status = ?, canceled_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND status = ?`,
       [ORDER_STATUS.canceled, nowIso, nowIso, order.id, ORDER_STATUS.pendingPayment],
     );
+    cancelStatusGuard = true;
     await tx.guard(
       `(SELECT status FROM orders WHERE id = ${order.id}) = '${ORDER_STATUS.canceled}' AND (SELECT canceled_at FROM orders WHERE id = ${order.id}) = '${nowIso}'`,
     );
+    cancelStatusGuard = false;
     for (const childId of childIds) {
       await tx.run(`UPDATE orders SET status = ?, canceled_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, [
         ORDER_STATUS.canceled,
@@ -1206,6 +1248,10 @@ export async function cancelOrderWithChildren(
       await releaseOrderWalletBalanceInTx(tx, order, 'order_refund', '订单取消退回余额', nowIso, walletTxnId);
     }
   });
+  } catch (err) {
+    if (isTxGuardError(err) && cancelStatusGuard) throw new ApiError(400, 'error.order_cancel_not_allowed');
+    throw err;
+  }
 
   if (notifyAffiliate) {
     await handleOrderCanceled(db, order.id, reason).catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));

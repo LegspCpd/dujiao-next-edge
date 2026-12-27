@@ -19,12 +19,26 @@ function parsePositiveId(raw: unknown): number {
 }
 
 export async function adminRunReconciliation(c: Ctx): Promise<Response> {
-  const body = await readJson<Record<string, unknown>>(c);
-  const connectionId = parsePositiveId(body.connection_id);
+  const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  const connectionRaw = body.connection_id;
+  if (typeof connectionRaw !== 'number' || !Number.isInteger(connectionRaw) || connectionRaw <= 0) {
+    throw badRequest('error.bad_request');
+  }
+  const connectionId = connectionRaw;
+  if (body.type !== undefined && body.type !== null && typeof body.type !== 'string') throw badRequest('error.bad_request');
   const type = typeof body.type === 'string' ? body.type.trim() : '';
+  if (body.time_range_start !== undefined && body.time_range_start !== null && typeof body.time_range_start !== 'string') {
+    throw badRequest('error.bad_request');
+  }
+  if (body.time_range_end !== undefined && body.time_range_end !== null && typeof body.time_range_end !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const startRaw = typeof body.time_range_start === 'string' ? body.time_range_start.trim() : '';
   const endRaw = typeof body.time_range_end === 'string' ? body.time_range_end.trim() : '';
   if (!connectionId || !type || !startRaw || !endRaw) throw badRequest('error.bad_request');
+  const rfc3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+  if (!rfc3339.test(startRaw) || !rfc3339.test(endRaw)) throw badRequest('error.bad_request');
   const start = new Date(startRaw);
   const end = new Date(endRaw);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) throw badRequest('error.bad_request');
@@ -87,7 +101,11 @@ export async function adminGetReconciliationJob(c: Ctx): Promise<Response> {
 export async function adminResolveReconciliationItem(c: Ctx): Promise<Response> {
   const id = parsePositiveId(c.params.id);
   if (!id) throw badRequest('error.bad_request');
-  const body = await readJson<Record<string, unknown>>(c);
+  const body = await readJson<any>(c);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badRequest('error.bad_request');
+  if (body.remark !== undefined && body.remark !== null && typeof body.remark !== 'string') {
+    throw badRequest('error.bad_request');
+  }
   const remark = typeof body.remark === 'string' ? body.remark : '';
   const adminId = c.admin?.adminId ?? 0;
   if (!adminId) throw new ApiError(401, 'error.unauthorized');

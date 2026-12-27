@@ -201,8 +201,59 @@ export function channelFail(
 
 // ---------- Request helpers ----------
 
-export async function readBodyBytes(c: Ctx): Promise<Uint8Array> {
-  if (c.rawBody) return c.rawBody;
+export class BodyTooLargeError extends Error {
+  constructor(message = 'request body too large') {
+    super(message);
+    this.name = 'BodyTooLargeError';
+  }
+}
+
+export async function readBodyBytes(c: Ctx, maxBytes?: number): Promise<Uint8Array> {
+  if (c.rawBody) {
+    if (maxBytes !== undefined && c.rawBody.byteLength > maxBytes) throw new BodyTooLargeError();
+    return c.rawBody;
+  }
+  if (maxBytes !== undefined) {
+    const lenHeader = (c.request.headers.get('Content-Length') || '').trim();
+    if (/^\d+$/.test(lenHeader) && Number(lenHeader) > maxBytes) throw new BodyTooLargeError();
+    const stream = c.request.body;
+    if (stream) {
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try {
+              await reader.cancel();
+            } catch {
+              /* ignore */
+            }
+            throw new BodyTooLargeError();
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          /* ignore */
+        }
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      c.rawBody = out;
+      return out;
+    }
+  }
   const buf = await c.request.arrayBuffer();
   c.rawBody = new Uint8Array(buf);
   return c.rawBody;

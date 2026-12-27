@@ -48,13 +48,15 @@ export function resolveProductSku(product: ProductRow, rawSkuId: number, skus?: 
   const list = skus ?? product.skus;
   if (rawSkuId > 0) {
     const sku = list.find((s) => s.id === rawSkuId);
-    if (!sku || sku.product_id !== product.id || !sku.is_active) throw new ApiError(400, 'error.order_item_invalid');
+    if (!sku || sku.product_id !== product.id || !sku.is_active) {
+      throw new ApiError(400, 'error.order_item_invalid', 200, { sku_error: 'invalid' });
+    }
     return sku;
   }
   const active = list.filter((s) => s.is_active);
   if (active.length === 1) return active[0];
-  if (active.length === 0) throw new ApiError(400, 'error.order_item_invalid');
-  throw new ApiError(400, 'error.order_item_invalid');
+  if (active.length === 0) throw new ApiError(400, 'error.order_item_invalid', 200, { sku_error: 'invalid' });
+  throw new ApiError(400, 'error.order_item_invalid', 200, { sku_error: 'required' });
 }
 
 export function manualSkuAvailable(sku: SkuRow): number {

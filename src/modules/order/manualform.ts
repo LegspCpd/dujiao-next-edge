@@ -1,8 +1,8 @@
 import { ApiError } from '../../core/http';
+import { isValidEmailAddress } from '../../core/mailer';
 
 const FIELD_KEY_RE = /^[a-z0-9_]{1,64}$/;
 const PHONE_RE = /^\+?[0-9\-()\s]{6,20}$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SUPPORTED_TYPES = new Set(['text', 'textarea', 'phone', 'email', 'number', 'select', 'radio', 'checkbox']);
 
 interface ManualFormField {
@@ -193,7 +193,7 @@ function normalizeFieldValue(field: ManualFormField, rawValue: unknown): { value
       const text = rawValue.trim();
       if (!text) return { hasValue: false };
       if (field.maxLen !== undefined && Array.from(text).length > field.maxLen) throw fieldInvalid();
-      if (!EMAIL_RE.test(text)) throw fieldInvalid();
+      if (!isValidEmailAddress(text)) throw fieldInvalid();
       if (field.regex && !compileRegex(field.regex).test(text)) throw fieldInvalid();
       return { value: sanitizeText(text), hasValue: true };
     }
@@ -216,15 +216,8 @@ function normalizeFieldValue(field: ManualFormField, rawValue: unknown): { value
       return { value, hasValue: true };
     }
     case 'checkbox': {
-      let values: string[];
-      if (Array.isArray(rawValue)) {
-        if (!rawValue.every((v) => typeof v === 'string')) throw typeInvalid();
-        values = rawValue.map((v) => String(v).trim()).filter(Boolean);
-      } else if (typeof rawValue === 'string') {
-        values = rawValue.split(',').map((v) => v.trim()).filter(Boolean);
-      } else {
-        throw typeInvalid();
-      }
+      if (!Array.isArray(rawValue) || !rawValue.every((v) => typeof v === 'string')) throw typeInvalid();
+      const values = rawValue.map((v) => String(v).trim()).filter(Boolean);
       if (!values.length) return { hasValue: false };
       const normalized: string[] = [];
       const seen = new Set<string>();

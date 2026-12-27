@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,7 +16,24 @@ function run(cmd, args) {
   if (res.status !== 0) process.exit(res.status ?? 1);
 }
 
-run(process.execPath, ['scripts/build-frontend.mjs']);
+const adminPath = (process.env.ADMIN_PATH || '/admin').trim() || '/admin';
+
+function updateEdgeOneRewrites() {
+  const file = resolve(root, 'edgeone.json');
+  const config = JSON.parse(readFileSync(file, 'utf8'));
+  const rewrites = Array.isArray(config.rewrites) ? config.rewrites : [];
+  const rest = rewrites.filter((r) => !(r && typeof r.source === 'string' && r.destination === '/admin/index.html'));
+  config.rewrites = [
+    { source: adminPath, destination: '/admin/index.html' },
+    { source: `${adminPath}/`, destination: '/admin/index.html' },
+    { source: `${adminPath}/*`, destination: '/admin/index.html' },
+    ...rest,
+  ];
+  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`);
+}
+
+updateEdgeOneRewrites();
+run(process.execPath, ['scripts/build-frontend.mjs', '--static-admin-base']);
 run(process.execPath, ['scripts/build.mjs', '--target=edgeone']);
 
 if (process.env.DATABASE_URL) {

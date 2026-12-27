@@ -1,4 +1,4 @@
-import { ok, type Ctx, type Router } from '../../core/http';
+import { ApiError, ok, type Ctx, type Router } from '../../core/http';
 import { buildPublicConfig } from '../../core/settings';
 import { listPublicPaymentChannels } from '../payment/channels';
 import { getProfileByID, getSiteConfigByResellerID } from '../reseller/management';
@@ -121,7 +121,7 @@ export async function getPublicConfig(c: Ctx): Promise<Response> {
     data.payment_channels = await listPublicPaymentChannels(c.db);
   } catch (err) {
     console.error('[public-config] payment channels failed', err);
-    data.payment_channels = [];
+    throw new ApiError(500, 'error.config_fetch_failed');
   }
   data = await applyResellerOverlay(c, data, tenant);
   return ok(c, data);

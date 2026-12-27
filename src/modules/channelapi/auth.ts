@@ -1,5 +1,5 @@
 import { nowIso } from '../../core/db';
-import { channelFail, readBodyBytes, type Ctx, type Middleware } from '../../core/http';
+import { BodyTooLargeError, channelFail, readBodyBytes, type Ctx, type Middleware } from '../../core/http';
 import { t } from '../../core/i18n';
 import { isTimestampValid, parseTimestamp, verifyUpstreamSignature } from '../upstream/adapter';
 import { decryptChannelSecret, findChannelClientByKey } from '../channelclient/routes';
@@ -35,7 +35,13 @@ export function requireChannel(): Middleware {
     const timestamp = parseTimestamp(tsRaw);
     if (!timestamp) return channelUnauthorized(c);
 
-    const body = await readBodyBytes(c);
+    let body: Uint8Array;
+    try {
+      body = await readBodyBytes(c, 10 * 1024 * 1024);
+    } catch (err) {
+      if (err instanceof BodyTooLargeError) return channelBadRequest(c);
+      throw err;
+    }
     if (!isTimestampValid(timestamp)) return channelUnauthorized(c);
 
     const client = await findChannelClientByKey(c.db, key);

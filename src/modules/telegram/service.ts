@@ -352,12 +352,10 @@ function uniqueUintIds(source: unknown): number[] {
   const seen = new Set<number>();
   const result: number[] = [];
   for (const raw of source) {
-    const n = Number(raw);
-    if (!Number.isFinite(n)) continue;
-    const id = Math.trunc(n);
-    if (id <= 0 || seen.has(id)) continue;
-    seen.add(id);
-    result.push(id);
+    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0) continue;
+    if (raw <= 0 || seen.has(raw)) continue;
+    seen.add(raw);
+    result.push(raw);
   }
   return result;
 }
@@ -395,6 +393,11 @@ export async function createBroadcast(c: Ctx, input: CreateBroadcastInput): Prom
 
   await resolveActiveBotToken(c);
 
+  if (input.filters !== undefined && input.filters !== null) {
+    if (typeof input.filters !== 'object' || Array.isArray(input.filters)) {
+      throw new TelegramBroadcastError('invalid');
+    }
+  }
   const filtersSnapshot: Record<string, unknown> =
     input.filters && typeof input.filters === 'object' && !Array.isArray(input.filters)
       ? { ...(input.filters as Record<string, unknown>) }

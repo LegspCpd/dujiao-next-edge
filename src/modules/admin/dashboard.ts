@@ -74,6 +74,13 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(',');
 }
 
+function localizedTitleSqlExpr(dialect: string, column: string): string {
+  if (dialect === 'postgres') {
+    return `COALESCE((${column}::jsonb ->> 'zh-CN'), (${column}::jsonb ->> 'zh-TW'), (${column}::jsonb ->> 'en-US'), '')`;
+  }
+  return `COALESCE(json_extract(${column}, '$."zh-CN"'), json_extract(${column}, '$."zh-TW"'), json_extract(${column}, '$."en-US"'), '')`;
+}
+
 function formatPercent(numerator: bigint, denominator: bigint): string {
   if (denominator <= 0n) return '0.00';
   return ((Number(numerator) / Number(denominator)) * 100).toFixed(2);
@@ -308,7 +315,7 @@ export async function dashboardOverview(c: Ctx): Promise<Response> {
     from: formatRfc3339InZone(window.startAt, window.timezone),
     to: formatRfc3339InZone(new Date(window.endAt.getTime() - 1000), window.timezone),
     timezone: window.timezone,
-    currency: String(overview.currency || ''),
+    ...(String(overview.currency || '') ? { currency: String(overview.currency || '') } : {}),
     kpi: {
       orders_total: overview.ordersTotal,
       paid_orders: overview.paidOrders,
@@ -538,28 +545,6 @@ export async function dashboardTrends(c: Ctx): Promise<Response> {
   return ok(c, data);
 }
 
-function localizedTitleText(raw: unknown): string {
-  let parsed: unknown = raw;
-  if (typeof raw === 'string') {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-  }
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const obj = parsed as Record<string, unknown>;
-    for (const key of ['zh-CN', 'zh-TW', 'en-US']) {
-      const value = obj[key];
-      if (typeof value === 'string' && value.trim()) return value.trim();
-    }
-    for (const value of Object.values(obj)) {
-      if (typeof value === 'string' && value.trim()) return value.trim();
-    }
-  }
-  return '';
-}
-
 export async function dashboardRankings(c: Ctx): Promise<Response> {
   const window = resolveWindow(c);
   const forceRefresh = parseQueryBool(c, 'force_refresh');
@@ -574,16 +559,17 @@ export async function dashboardRankings(c: Ctx): Promise<Response> {
 
   const dialect = c.db.dialect;
   const productRange = timeRangeSql(dialect, 'o.created_at', window.startAt, window.endAt);
+  const titleExpr = localizedTitleSqlExpr(dialect, 'oi.title_json');
   const productRows = await c.db.all<Record<string, unknown>>(
     `SELECT oi.product_id, oi.sku_id, COALESCE(ps.sku_code, '') AS sku_code, ps.spec_values_json AS sku_spec_values_json,
-      oi.title_json, COUNT(DISTINCT oi.order_id) AS paid_orders, COALESCE(SUM(oi.quantity), 0) AS quantity,
+      ${titleExpr} AS title, COUNT(DISTINCT oi.order_id) AS paid_orders, COALESCE(SUM(oi.quantity), 0) AS quantity,
       COALESCE(SUM(oi.total_price - oi.coupon_discount), 0) AS paid_amount,
       COALESCE(SUM(CASE WHEN oi.cost_price > 0 THEN oi.cost_price * oi.quantity ELSE 0 END), 0) AS total_cost
      FROM order_items oi
      JOIN orders o ON o.id = oi.order_id
      LEFT JOIN product_skus ps ON ps.id = oi.sku_id AND ps.deleted_at IS NULL
      WHERE oi.deleted_at IS NULL AND o.deleted_at IS NULL AND ${productRange.sql} AND o.status IN (${placeholders(PAID_ORDER_STATUSES.length)})
-     GROUP BY oi.product_id, oi.sku_id, ps.id, oi.title_json
+     GROUP BY oi.product_id, oi.sku_id, ps.id, title
      ORDER BY paid_amount DESC, quantity DESC LIMIT ?`,
     [...productRange.params, ...PAID_ORDER_STATUSES, setting.topProductsLimit],
   );
@@ -608,12 +594,10 @@ export async function dashboardRankings(c: Ctx): Promise<Response> {
     top_products: productRows.map((r) => {
       const paid = parseMoney(r.paid_amount);
       const cost = parseMoney(r.total_cost);
-      const title = localizedTitleText(r.title_json) || '-';
+      const title = rowString(r.title) || '-';
       const skuSpecValues = rowJson<Record<string, unknown>>(r.sku_spec_values_json, {});
       const item: Record<string, unknown> = {
         product_id: rowInt(r.product_id),
-        sku_id: rowInt(r.sku_id),
-        sku_code: rowString(r.sku_code),
         title,
         paid_orders: rowInt(r.paid_orders),
         quantity: rowInt(r.quantity),
@@ -621,6 +605,10 @@ export async function dashboardRankings(c: Ctx): Promise<Response> {
         total_cost: formatMoney(cost),
         profit: formatMoney(paid - cost),
       };
+      const skuId = rowInt(r.sku_id);
+      if (skuId) item.sku_id = skuId;
+      const skuCode = rowString(r.sku_code);
+      if (skuCode) item.sku_code = skuCode;
       if (skuSpecValues && Object.keys(skuSpecValues).length) item.sku_spec_values = skuSpecValues;
       return item;
     }),

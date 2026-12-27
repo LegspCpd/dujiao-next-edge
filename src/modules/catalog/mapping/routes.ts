@@ -22,6 +22,27 @@ function parseIds(body: any): number[] {
   return ids;
 }
 
+function parseAtoi(raw: string): number {
+  if (!/^[+-]?\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : 0;
+}
+
+function parseLooseQueryUint(raw: string): number {
+  const s = raw.trim();
+  if (!s || !/^\d+$/.test(s)) return 0;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : 0;
+}
+
+function parseStrictQueryUint(c: Ctx, key: string): number {
+  const raw = q(c, key).trim();
+  if (!raw || !/^\d+$/.test(raw)) throw badRequest('error.bad_request');
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw badRequest('error.bad_request');
+  return n;
+}
+
 function mapImportError(err: unknown): ApiError {
   if (err instanceof ApiError) return err;
   return new ApiError(500, 'error.mapping_import_failed');
@@ -38,7 +59,7 @@ export async function adminListProductMappings(c: Ctx): Promise<Response> {
     throw new ApiError(400, 'error.invalid_product_status');
   }
   const { rows, total } = await listMappings(c, {
-    connectionId: Number(q(c, 'connection_id')) || 0,
+    connectionId: parseLooseQueryUint(q(c, 'connection_id')),
     upstreamStatus,
     productStatus,
     search: q(c, 'search').trim(),
@@ -180,12 +201,11 @@ export async function adminBatchDeleteProductMappings(c: Ctx): Promise<Response>
 }
 
 export async function adminListUpstreamProducts(c: Ctx): Promise<Response> {
-  const connectionId = Number(q(c, 'connection_id')) || 0;
-  if (!connectionId) throw badRequest('error.bad_request');
-  let page = Number(q(c, 'page')) || 1;
+  const connectionId = parseStrictQueryUint(c, 'connection_id');
+  let page = c.query.has('page') ? parseAtoi(q(c, 'page')) : 1;
   if (page < 1) page = 1;
-  let pageSize = Number(q(c, 'page_size')) || 50;
-  if (pageSize <= 0) pageSize = 50;
+  let pageSize = c.query.has('page_size') ? parseAtoi(q(c, 'page_size')) : 50;
+  if (pageSize <= 0) pageSize = 20;
   if (pageSize > 200) pageSize = 200;
   try {
     const result = await listUpstreamProducts(c, connectionId, page, pageSize);
@@ -198,8 +218,7 @@ export async function adminListUpstreamProducts(c: Ctx): Promise<Response> {
 }
 
 export async function adminListUpstreamCategories(c: Ctx): Promise<Response> {
-  const connectionId = Number(q(c, 'connection_id')) || 0;
-  if (!connectionId) throw badRequest('error.bad_request');
+  const connectionId = parseStrictQueryUint(c, 'connection_id');
   try {
     const result = await listUpstreamCategories(c, connectionId);
     return ok(c, { supported: result.supported, categories: result.categories });
@@ -210,8 +229,7 @@ export async function adminListUpstreamCategories(c: Ctx): Promise<Response> {
 }
 
 export async function adminListUpstreamCategoryCounts(c: Ctx): Promise<Response> {
-  const connectionId = Number(q(c, 'connection_id')) || 0;
-  if (!connectionId) throw badRequest('error.bad_request');
+  const connectionId = parseStrictQueryUint(c, 'connection_id');
   try {
     const result = await listUpstreamCategoryCounts(c, connectionId);
     return ok(c, result);
