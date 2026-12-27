@@ -242,10 +242,25 @@ function isPhotoAttachment(rawUrl: string, displayName: string): boolean {
       // not an absolute URL; use raw value
     }
     const ext = extensionOf(value);
-    if (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp' || ext === '.gif') return true;
+    if (TELEGRAM_IMAGE_EXTENSIONS.has(ext)) return true;
   }
   return false;
 }
+
+const TELEGRAM_IMAGE_EXTENSIONS = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.svg',
+  '.svgz',
+  '.tif',
+  '.tiff',
+  '.avif',
+]);
 
 function localUploadKey(rawUrl: string): string {
   const value = rawUrl.trim();

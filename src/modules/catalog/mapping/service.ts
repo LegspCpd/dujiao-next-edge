@@ -1,5 +1,5 @@
 import { randomHex } from '../../../core/crypto';
-import { nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../../core/db';
+import { localizedLikeCondition, nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../../core/db';
 import { ApiError, type Ctx } from '../../../core/http';
 import { formatMoney, parseMoney } from '../../../core/money';
 import { getSetting, parseBool, SETTING_KEYS } from '../../../core/settings';
@@ -54,6 +54,26 @@ export interface SkuMappingRow {
   stock_synced_at: string | null;
   created_at: string | null;
   updated_at: string | null;
+}
+
+const MAPPING_IMPORT_ERROR_TEXT: Record<string, string> = {
+  'error.mapping_not_found': 'product mapping not found',
+  'error.mapping_already_exists': 'product mapping already exists for this upstream product',
+  'error.upstream_product_not_found': 'upstream product not found',
+  'error.mapping_inactive': 'product mapping is inactive',
+  'error.upstream_stock_insufficient': 'upstream stock insufficient',
+  'error.mapping_batch_import_in_progress': 'batch import already running for this connection',
+  'error.mapping_upstream_no_category': 'upstream product has no category, select a local category manually',
+  'error.upstream_category_unavailable': 'upstream category tree unavailable, prices not recalculated',
+};
+
+function mappingImportErrorText(err: unknown): string {
+  if (err instanceof ApiError) {
+    const mapped = MAPPING_IMPORT_ERROR_TEXT[err.message];
+    if (mapped) return mapped;
+    return err.message;
+  }
+  return err instanceof Error ? err.message : String(err);
 }
 
 function toMapping(row: Record<string, unknown>): MappingRow {
@@ -282,10 +302,11 @@ export async function listMappings(c: Ctx, filter: MappingListFilter): Promise<{
     params.push(0);
   }
   if (filter.search) {
+    const cond = localizedLikeCondition(c.db.dialect, [], ['title_json'], `%${filter.search}%`);
     where.push(
-      'local_product_id IN (SELECT id FROM products WHERE deleted_at IS NULL AND title_json LIKE ?)',
+      `local_product_id IN (SELECT id FROM products WHERE deleted_at IS NULL AND (${cond.sql}))`,
     );
-    params.push(`%${filter.search}%`);
+    params.push(...cond.params);
   }
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM product_mappings WHERE ${whereSql}`, params);
@@ -998,8 +1019,7 @@ export async function batchImportUpstreamProducts(
         results.push({ upstream_product_id: id, success: true });
         successCount++;
       } catch (err) {
-        const message = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
-        results.push({ upstream_product_id: id, success: false, error: message });
+        results.push({ upstream_product_id: id, success: false, error: mappingImportErrorText(err) });
       }
     }
     return { results, total: upstreamProductIds.length, success_count: successCount };
@@ -1045,7 +1065,7 @@ export async function batchImportByCategory(
       products = await listAllUpstreamProducts(adapter);
     }
     const targetProducts = products.filter((p) => rowInt(p.category_id) === upstreamCategoryId);
-    if (!targetProducts.length) return { total: 0, success_count: 0, category_id: categoryId };
+    if (!targetProducts.length) return { total: 0, success_count: 0 };
 
     let catMap: Map<number, UpstreamCategory> | null = null;
     if (needCatMap) {
@@ -1081,7 +1101,7 @@ export async function batchImportByCategory(
         }
         errors.push({
           upstream_product_id: rowInt(p.id),
-          error: err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err),
+          error: mappingImportErrorText(err),
         });
       }
     }
@@ -1097,24 +1117,32 @@ export async function batchImportByCategory(
 // ---------- sync ----------
 
 async function markUpstreamUnavailable(c: Ctx, mapping: MappingRow, status: string, now: string): Promise<void> {
-  const product = await c.db.get<Record<string, unknown>>('SELECT * FROM products WHERE deleted_at IS NULL AND id = ?', [
-    mapping.local_product_id,
-  ]);
-  if (product && rowBool(product.is_active)) {
-    await c.db.run('UPDATE products SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, mapping.local_product_id]);
-  }
-  const skuMappings = await listSkuMappings(c.db, mapping.id);
-  for (const sm of skuMappings) {
-    await c.db.run(
-      'UPDATE sku_mappings SET upstream_is_active = FALSE, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
-      [now, now, sm.id],
-    );
-    const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
-      sm.local_sku_id,
+  try {
+    const product = await c.db.get<Record<string, unknown>>('SELECT * FROM products WHERE deleted_at IS NULL AND id = ?', [
+      mapping.local_product_id,
     ]);
-    if (localSku && rowBool(localSku.is_active)) {
-      await c.db.run('UPDATE product_skus SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
+    if (product && rowBool(product.is_active)) {
+      await c.db.run('UPDATE products SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, mapping.local_product_id]);
     }
+  } catch (err) {
+    console.warn('[mapping] mark product unavailable failed', mapping.local_product_id, err);
+  }
+  try {
+    const skuMappings = await listSkuMappings(c.db, mapping.id);
+    for (const sm of skuMappings) {
+      await c.db.run(
+        'UPDATE sku_mappings SET upstream_is_active = FALSE, upstream_stock = 0, stock_synced_at = ?, updated_at = ? WHERE id = ?',
+        [now, now, sm.id],
+      );
+      const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
+        sm.local_sku_id,
+      ]);
+      if (localSku && rowBool(localSku.is_active)) {
+        await c.db.run('UPDATE product_skus SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
+      }
+    }
+  } catch (err) {
+    console.warn('[mapping] mark skus unavailable failed', mapping.id, err);
   }
   const isActive = status === UPSTREAM_STATUS.deleted ? false : mapping.is_active;
   await c.db.run(
@@ -1205,7 +1233,12 @@ async function syncProductFromData(
   ]);
   if (!localProduct) return;
 
-  if (upProduct.manual_form_schema && Object.keys(upProduct.manual_form_schema).length) {
+  if (
+    upProduct.manual_form_schema !== undefined &&
+    upProduct.manual_form_schema !== null &&
+    typeof upProduct.manual_form_schema === 'object' &&
+    !Array.isArray(upProduct.manual_form_schema)
+  ) {
     await c.db.run('UPDATE products SET manual_form_schema_json = ?, updated_at = ? WHERE id = ?', [
       JSON.stringify(upProduct.manual_form_schema),
       now,

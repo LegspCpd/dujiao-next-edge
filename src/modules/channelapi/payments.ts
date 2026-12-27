@@ -204,7 +204,7 @@ export async function channelGetPaymentChannels(c: Ctx): Promise<Response> {
   let channels: PaymentChannel[];
 
   if (contextParam === 'recharge') {
-    channels = await listActiveChannels(c.db);
+    channels = (await listActiveChannels(c.db)).slice(0, 200);
     if (walletCfg.wallet_recharge_channel_ids.length) {
       const allowedSet = new Set(walletCfg.wallet_recharge_channel_ids);
       channels = channels.filter((ch) => allowedSet.has(ch.id));
@@ -229,7 +229,7 @@ export async function channelGetPaymentChannels(c: Ctx): Promise<Response> {
   } else if (orderNo) {
     const channelUserID = channelUserIdFromQuery(c);
     if (!channelUserID) {
-      channels = await listActiveChannels(c.db);
+      channels = (await listActiveChannels(c.db)).slice(0, 50);
     } else {
       let resolved: PaymentChannel[] | null = null;
       try {
@@ -238,15 +238,15 @@ export async function channelGetPaymentChannels(c: Ctx): Promise<Response> {
         const allItems = [...order.items, ...order.children.flatMap((child) => child.items)];
         const productIds = Array.from(new Set(allItems.map((item) => item.product_id).filter((id) => id > 0)));
         const allowed = await getAllowedChannelsForProducts(c.db, productIds, walletCfg.wallet_only_payment);
-        resolved = filterOrderEligibleChannels(allowed, order);
+        resolved = filterOrderEligibleChannels(allowed, order).slice(0, 200);
       } catch (err) {
         console.warn('[channel] payment channels order filter failed', orderNo, err);
         resolved = null;
       }
-      channels = resolved ?? (await listActiveChannels(c.db));
+      channels = resolved ?? (await listActiveChannels(c.db)).slice(0, 50);
     }
   } else {
-    channels = await listActiveChannels(c.db);
+    channels = (await listActiveChannels(c.db)).slice(0, 50);
   }
 
   const items = channels

@@ -298,7 +298,9 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
   if (cached) {
     return { ...cached, server_time: Date.now(), app_version: appVersion };
   }
-  const site = await getSiteConfig(db);
+  const storedSite = await getSetting(db, SETTING_KEYS.siteConfig);
+  const site = storedSite ? ({ ...defaultSiteConfig(), ...storedSite } as SiteConfig) : defaultSiteConfig();
+  const hasStoredContact = !!storedSite && Object.prototype.hasOwnProperty.call(storedSite, 'contact');
   const registration = await getRegistrationConfig(db);
   const wallet = await getWalletConfig(db);
   const checkout = await getCheckoutConfig(db);
@@ -329,7 +331,9 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
     currency: site.currency ?? 'CNY',
     storefront_template: site.storefront_template ?? 'classic',
     default_theme: site.default_theme ?? 'light',
-    contact: site.contact ?? { telegram: '', whatsapp: '' },
+    contact: hasStoredContact
+      ? (site.contact ?? { telegram: '', whatsapp: '' })
+      : { telegram: 'https://telegram.me/dujiaoka', whatsapp: 'https://wa.me/1234567890' },
     scripts: site.scripts ?? [],
     payment_channels: [],
     default_payment_channel_id: checkout.default_payment_channel_id,
@@ -363,7 +367,8 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
 }
 
 export function publicCaptchaSetting(captcha: SettingMap): SettingMap {
-  const provider = String(captcha.provider || 'none').toLowerCase();
+  let provider = String(captcha.provider || 'none').trim().toLowerCase();
+  if (!['image', 'turnstile', 'none'].includes(provider)) provider = 'none';
   const scenesRaw = captcha.scenes;
   const scenes: Record<string, boolean> = {
     login: false,
@@ -373,38 +378,83 @@ export function publicCaptchaSetting(captcha: SettingMap): SettingMap {
     gift_card_redeem: false,
   };
   if (Array.isArray(scenesRaw)) {
-    for (const s of scenesRaw) scenes[String(s)] = true;
+    for (const s of scenesRaw) {
+      const key = String(s).trim().toLowerCase();
+      if (key in scenes) scenes[key] = true;
+    }
   } else if (scenesRaw && typeof scenesRaw === 'object') {
     for (const key of Object.keys(scenes)) scenes[key] = parseBool((scenesRaw as Record<string, unknown>)[key], false);
   }
   const out: SettingMap = { provider, scenes };
   if (provider === 'turnstile') {
-    const turnstile = captcha.turnstile ?? {};
+    const turnstile = captcha.turnstile && typeof captcha.turnstile === 'object' ? (captcha.turnstile as SettingMap) : {};
     out.turnstile = {
-      site_key: String(turnstile.site_key || captcha.turnstile_site_key || captcha.site_key || ''),
-    };
-  }
-  if (provider === 'image') {
-    const image = captcha.image ?? {};
-    out.image = {
-      height: Number(image.height ?? 80),
-      width: Number(image.width ?? 240),
-      length: Number(image.length ?? 5),
-      noise_count: Number(image.noise_count ?? 2),
-      show_line: Number(image.show_line ?? 2),
+      site_key: String(turnstile.site_key || captcha.turnstile_site_key || captcha.site_key || '').trim(),
     };
   }
   return out;
 }
 
-export function publicAffiliateSetting(affiliate: SettingMap): SettingMap {
+function parseSettingFloat(value: unknown, fallback: number): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function parseSettingInt(value: unknown, fallback: number): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : fallback;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? Math.trunc(n) : fallback;
+  }
+  return fallback;
+}
+
+export function normalizeAffiliateSetting(raw: SettingMap): SettingMap {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  let commissionRate = round2(parseSettingFloat(src.commission_rate, 0));
+  if (commissionRate < 0) commissionRate = 0;
+  if (commissionRate > 100) commissionRate = 100;
+  let confirmDays = parseSettingInt(src.confirm_days, 0);
+  if (confirmDays < 0) confirmDays = 0;
+  if (confirmDays > 3650) confirmDays = 3650;
+  let minWithdraw = round2(parseSettingFloat(src.min_withdraw_amount, 0));
+  if (minWithdraw < 0) minWithdraw = 0;
+  const channels: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(src.withdraw_channels)) {
+    for (const item of src.withdraw_channels) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const value = Array.from(trimmed).slice(0, 50).join('');
+      if (!value) continue;
+      const key = value.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      channels.push(value);
+      if (channels.length >= 20) break;
+    }
+  }
   return {
-    enabled: parseBool(affiliate.enabled, false),
-    commission_rate: Number(affiliate.commission_rate ?? 0) || 0,
-    confirm_days: Number(affiliate.confirm_days ?? 0) || 0,
-    min_withdraw_amount: Number(affiliate.min_withdraw_amount ?? 0) || 0,
-    withdraw_channels: parseStringArray(affiliate.withdraw_channels),
+    enabled: parseBool(src.enabled, false),
+    commission_rate: commissionRate,
+    confirm_days: confirmDays,
+    min_withdraw_amount: minWithdraw,
+    withdraw_channels: channels,
   };
+}
+
+export function publicAffiliateSetting(affiliate: SettingMap): SettingMap {
+  return normalizeAffiliateSetting(affiliate);
 }
 
 export async function invalidatePublicConfigCache(cache: Cache): Promise<void> {

@@ -4,6 +4,7 @@ import { isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/maile
 import {
   getSetting,
   invalidatePublicConfigCache,
+  normalizeAffiliateSetting,
   parseBool,
   parseNumberArray,
   parseStringArray,
@@ -786,39 +787,14 @@ export async function adminUpdateGoogleAuth(c: Ctx): Promise<Response> {
 
 // ---------- Affiliate ----------
 
-function normalizeAffiliate(raw: SettingMap): SettingMap {
-  const src = isObj(raw) ? raw : {};
-  const round2 = (n: number) => Math.round(n * 100) / 100;
-  let rate = Number(src.commission_rate ?? 0);
-  if (!Number.isFinite(rate)) rate = 0;
-  rate = Math.min(Math.max(round2(rate), 0), 100);
-  let confirmDays = intOr(src.confirm_days, 0);
-  confirmDays = Math.min(Math.max(confirmDays, 0), 3650);
-  let minWithdraw = Number(src.min_withdraw_amount ?? 0);
-  if (!Number.isFinite(minWithdraw) || minWithdraw < 0) minWithdraw = 0;
-  minWithdraw = round2(minWithdraw);
-  const channels: string[] = [];
-  const seen = new Set<string>();
-  for (const rawChannel of parseStringArray(src.withdraw_channels)) {
-    const value = rawChannel.slice(0, 50);
-    if (!value) continue;
-    const key = value.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    channels.push(value);
-    if (channels.length >= 20) break;
-  }
-  return { enabled: parseBool(src.enabled, false), commission_rate: rate, confirm_days: confirmDays, min_withdraw_amount: minWithdraw, withdraw_channels: channels };
-}
-
 export async function adminGetAffiliate(c: Ctx): Promise<Response> {
   const stored = await getSetting(c.db, SETTING_KEYS.affiliateConfig);
-  return ok(c, normalizeAffiliate(stored ?? {}));
+  return ok(c, normalizeAffiliateSetting(stored ?? {}));
 }
 
 export async function adminUpdateAffiliate(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
-  const normalized = normalizeAffiliate(isObj(body) ? body : {});
+  const normalized = normalizeAffiliateSetting(isObj(body) ? body : {});
   await setSetting(c.db, SETTING_KEYS.affiliateConfig, normalized);
   await invalidatePublicConfigCache(c.cache);
   return ok(c, normalized);

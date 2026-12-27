@@ -75,6 +75,8 @@ export function validateOkpayConfig(cfg: OkpayConfig, channelType = ''): void {
   if (channelType && !isSupportedOkpayChannelType(channelType)) throw providerNotSupported();
   if (!cfg.merchantId) throw configInvalid();
   if (!cfg.merchantToken) throw configInvalid();
+  if (!cfg.returnUrl) throw configInvalid();
+  if (!cfg.callbackUrl) throw configInvalid();
   if (!cfg.gatewayUrl) throw configInvalid();
   const rate = parseDec(cfg.exchangeRate);
   if (!rate || !decIsPositive(rate)) throw configInvalid();

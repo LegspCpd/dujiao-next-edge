@@ -321,6 +321,13 @@ async function verifyWechatSignature(
   }
 }
 
+function wechatTimestampFresh(timestamp: string): boolean {
+  if (!/^\d+$/.test(timestamp)) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts)) return false;
+  return Math.abs(Math.floor(Date.now() / 1000) - ts) <= WEBHOOK_TOLERANCE_SECONDS;
+}
+
 async function verifyWechatResponseSignature(
   cfg: WechatpayConfig,
   headers: Headers,
@@ -330,7 +337,8 @@ async function verifyWechatResponseSignature(
   const signature = str(headers.get('Wechatpay-Signature'));
   const timestamp = str(headers.get('Wechatpay-Timestamp'));
   const nonce = str(headers.get('Wechatpay-Nonce'));
-  if (!serial || !signature || !timestamp || !nonce) return;
+  if (!serial || !signature || !timestamp || !nonce) throw signatureInvalid();
+  if (!wechatTimestampFresh(timestamp)) throw signatureInvalid();
   const message = `${timestamp}\n${nonce}\n${body}\n`;
   const ok = await verifyWechatSignature(cfg, serial, message, signature);
   if (!ok) throw signatureInvalid();
@@ -585,6 +593,9 @@ export async function testWechatPayPublicKey(config: Record<string, any>): Promi
   const respNonce = str(res.headers.get('Wechatpay-Nonce'));
   const respSignature = str(res.headers.get('Wechatpay-Signature'));
   if (!respSerial || !respTimestamp || !respNonce || !respSignature) {
+    throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
+  }
+  if (!wechatTimestampFresh(respTimestamp)) {
     throw new ApiError(400, 'error.wechatpay_key_test_response_invalid');
   }
   const verifyMessage = `${respTimestamp}\n${respNonce}\n${res.text}\n`;

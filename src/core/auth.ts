@@ -2,6 +2,7 @@ import { verifyJwt, signJwt, sha256Hex, type JwtClaims } from './crypto';
 import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from './db';
 import {
   ApiError,
+  clientIp,
   forbidden,
   unauthorized,
   type AdminAuth,
@@ -413,7 +414,7 @@ async function authenticateAdminApiToken(c: Ctx, secret: string): Promise<AdminA
   };
   const whitelist = rowJson<unknown>(token.ip_whitelist, []);
   const entries = Array.isArray(whitelist) ? whitelist.map((x) => String(x)) : [];
-  const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
+  const sourceIp = clientIp(c);
   if (!ipAllowedByWhitelist(entries, sourceIp)) {
     await recordAdminApiTokenAudit(c, admin, admin.apiTokenId!, {
       token_id: admin.apiTokenId,
@@ -444,7 +445,7 @@ export function requireAdmin(): Middleware {
       c.admin = apiAdmin;
       const postLimited = await adminApiTokenRateLimit(true)(c, async () => new Response(null, { status: 204 }));
       if (postLimited.status === 429) return postLimited;
-      const sourceIp = c.request.headers.get('CF-Connecting-IP') || c.request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || c.ip || '';
+      const sourceIp = clientIp(c);
       let res: Response | null = null;
       let failure: unknown = null;
       try {

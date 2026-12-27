@@ -79,6 +79,8 @@ export function validateEpayConfig(cfg: EpayConfig, channelType = ''): void {
   if (channelType && !resolveEpayPayType(channelType)) throw providerNotSupported();
   if (!cfg.gatewayUrl) throw configInvalid();
   if (!cfg.merchantId) throw configInvalid();
+  if (!cfg.notifyUrl) throw configInvalid();
+  if (!cfg.returnUrl) throw configInvalid();
   if (cfg.epayVersion === 'v2') {
     if (!cfg.privateKey) throw configInvalid();
     if (!cfg.publicKey) throw configInvalid();

@@ -1,6 +1,7 @@
-import { isTxGuardError, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { isTxGuardError, localizedLikeCondition, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
+import { parseRfc3339Strict } from '../../core/reporting';
 import { getOrderConfig, getSetting, SETTING_KEYS } from '../../core/settings';
 import {
   attachOrderRelations,
@@ -21,6 +22,31 @@ import { extractPayerIPCheck, getPaymentById, mapPayment } from '../payment/serv
 import { creditWalletInTx, ensureWalletAccount } from '../wallet/helpers';
 import { handleOrderRefunded } from '../affiliate/service';
 import { handleRefundDeduct } from '../reseller/accounting';
+
+function parseOrderParamId(c: Ctx, errKey: string): number {
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw badRequest(errKey);
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest(errKey);
+  return id;
+}
+
+function parseOrderQueryTime(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = parseRfc3339Strict(trimmed);
+  if (!parsed) throw badRequest('error.bad_request');
+  return parsed;
+}
+
+function parseOptionalOrderQueryUint(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  if (!/^\d+$/.test(trimmed)) throw badRequest('error.bad_request');
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) throw badRequest('error.bad_request');
+  return parsed;
+}
 
 function adminOrderBase(order: OrderEntity): Record<string, unknown> {
   return {
@@ -158,38 +184,45 @@ export async function adminListOrders(c: Ctx): Promise<Response> {
   }
   const orderNo = q(c, 'order_no').trim();
   if (orderNo) {
-    where.push('o.order_no LIKE ?');
-    params.push(`%${orderNo}%`);
+    where.push('o.order_no = ?');
+    params.push(orderNo);
   }
   const guestEmail = q(c, 'guest_email').trim();
   if (guestEmail) {
     where.push('o.guest_email = ?');
-    params.push(guestEmail.toLowerCase());
+    params.push(guestEmail);
   }
-  const userId = q(c, 'user_id').trim();
-  if (userId && Number(userId) > 0) {
+  const userIdRaw = q(c, 'user_id').trim();
+  const userId = /^\d+$/.test(userIdRaw) ? Number(userIdRaw) : 0;
+  if (userId > 0 && Number.isSafeInteger(userId)) {
     where.push('o.user_id = ?');
-    params.push(Number(userId));
+    params.push(userId);
   }
   const userKeyword = q(c, 'user_keyword').trim();
   if (userKeyword) {
-    where.push('o.user_id IN (SELECT id FROM users WHERE deleted_at IS NULL AND (email LIKE ? OR display_name LIKE ?))');
-    params.push(`%${userKeyword}%`, `%${userKeyword}%`);
+    const like = `%${userKeyword}%`;
+    where.push(
+      `o.user_id IN (SELECT users.id FROM users WHERE users.deleted_at IS NULL AND (users.email LIKE ? OR users.display_name LIKE ? OR EXISTS (SELECT 1 FROM user_oauth_identities WHERE user_oauth_identities.user_id = users.id AND (user_oauth_identities.provider LIKE ? OR user_oauth_identities.provider_user_id LIKE ? OR user_oauth_identities.username LIKE ?))))`,
+    );
+    params.push(like, like, like, like, like);
   }
   const productKeyword = q(c, 'product_keyword').trim();
   if (productKeyword) {
+    const like = `%${productKeyword}%`;
+    const cond1 = localizedLikeCondition(c.db.dialect, [], ['oi.title_json'], like);
+    const cond2 = localizedLikeCondition(c.db.dialect, [], ['oi2.title_json'], like);
     where.push(
-      `(o.id IN (SELECT oi.order_id FROM order_items oi WHERE oi.deleted_at IS NULL AND oi.title_json LIKE ?)
-        OR o.id IN (SELECT ch.parent_id FROM orders ch JOIN order_items oi2 ON oi2.order_id = ch.id WHERE ch.parent_id IS NOT NULL AND oi2.deleted_at IS NULL AND oi2.title_json LIKE ?))`,
+      `(o.id IN (SELECT DISTINCT oi.order_id FROM order_items oi WHERE oi.deleted_at IS NULL AND oi.order_id IN (SELECT o2.id FROM orders o2 WHERE o2.deleted_at IS NULL AND o2.parent_id IS NULL) AND (${cond1.sql}))
+        OR o.id IN (SELECT DISTINCT o3.parent_id FROM orders o3 WHERE o3.deleted_at IS NULL AND o3.parent_id IS NOT NULL AND o3.id IN (SELECT DISTINCT oi2.order_id FROM order_items oi2 WHERE oi2.deleted_at IS NULL AND ${cond2.sql})))`,
     );
-    params.push(`%${productKeyword}%`, `%${productKeyword}%`);
+    params.push(...cond1.params, ...cond2.params);
   }
-  const createdFrom = q(c, 'created_from').trim();
+  const createdFrom = parseOrderQueryTime(q(c, 'created_from'));
   if (createdFrom) {
     where.push('o.created_at >= ?');
     params.push(createdFrom);
   }
-  const createdTo = q(c, 'created_to').trim();
+  const createdTo = parseOrderQueryTime(q(c, 'created_to'));
   if (createdTo) {
     where.push('o.created_at <= ?');
     params.push(createdTo);
@@ -220,7 +253,7 @@ export async function adminListOrders(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetOrder(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.order_item_invalid');
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(c.db, mapOrderRow(row) as OrderEntity);
@@ -322,7 +355,7 @@ async function reloadAdminOrder(c: Ctx, id: number): Promise<Record<string, unkn
 }
 
 export async function adminUpdateOrderStatus(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.order_item_invalid');
   const body = await readJson<any>(c);
   const target = String(body.status ?? '').trim();
   if (!target) throw new ApiError(400, 'error.order_status_invalid');
@@ -484,62 +517,54 @@ export async function adminListOrderRefunds(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['r.deleted_at IS NULL'];
   const params: unknown[] = [];
-  const orderId = q(c, 'order_id').trim();
-  if (orderId && Number(orderId) > 0) {
-    where.push('r.order_id = ?');
-    params.push(Number(orderId));
-  }
-  const userId = q(c, 'user_id').trim();
-  if (userId && Number(userId) > 0) {
-    where.push('r.user_id = ?');
-    params.push(Number(userId));
-  }
-  const type = q(c, 'type').trim();
-  if (type) {
-    where.push('r.type = ?');
-    params.push(type);
-  }
-  const orderNo = q(c, 'order_no').trim();
-  if (orderNo) {
-    where.push('r.order_id IN (SELECT id FROM orders WHERE deleted_at IS NULL AND order_no LIKE ?)');
-    params.push(`%${orderNo}%`);
-  }
-  const guestEmail = q(c, 'guest_email').trim();
-  if (guestEmail) {
-    where.push(
-      '(r.guest_email LIKE ? OR (COALESCE(r.guest_email, \'\') = \'\' AND r.order_id IN (SELECT id FROM orders WHERE deleted_at IS NULL AND guest_email LIKE ?)))',
-    );
-    params.push(`%${guestEmail}%`, `%${guestEmail}%`);
+  const userId = parseOptionalOrderQueryUint(q(c, 'user_id'));
+  if (userId > 0) {
+    where.push('o.user_id = ?');
+    params.push(userId);
   }
   const userKeyword = q(c, 'user_keyword').trim();
   if (userKeyword) {
+    const like = `%${userKeyword}%`;
     where.push(
-      '(r.user_id IN (SELECT id FROM users WHERE deleted_at IS NULL AND (email LIKE ? OR display_name LIKE ?)) OR r.order_id IN (SELECT id FROM orders WHERE deleted_at IS NULL AND user_id IN (SELECT id FROM users WHERE deleted_at IS NULL AND (email LIKE ? OR display_name LIKE ?))))',
+      `o.user_id IN (SELECT users.id FROM users WHERE users.deleted_at IS NULL AND (users.email LIKE ? OR users.display_name LIKE ? OR EXISTS (SELECT 1 FROM user_oauth_identities WHERE user_oauth_identities.user_id = users.id AND (user_oauth_identities.provider LIKE ? OR user_oauth_identities.provider_user_id LIKE ? OR user_oauth_identities.username LIKE ?))))`,
     );
-    params.push(`%${userKeyword}%`, `%${userKeyword}%`, `%${userKeyword}%`, `%${userKeyword}%`);
+    params.push(like, like, like, like, like);
   }
-  const productKeyword = (q(c, 'product_keyword').trim() || q(c, 'product_name').trim());
+  const orderNo = q(c, 'order_no').trim();
+  if (orderNo) {
+    where.push('o.order_no = ?');
+    params.push(orderNo);
+  }
+  const guestEmail = q(c, 'guest_email').trim();
+  if (guestEmail) {
+    where.push('(r.guest_email = ? OR o.guest_email = ?)');
+    params.push(guestEmail, guestEmail);
+  }
+  const productKeyword = q(c, 'product_keyword').trim() || q(c, 'product_name').trim();
   if (productKeyword) {
+    const like = `%${productKeyword}%`;
+    const cond = localizedLikeCondition(c.db.dialect, [], ['oi.title_json'], like);
     where.push(
-      'r.order_id IN (SELECT oi.order_id FROM order_items oi WHERE oi.deleted_at IS NULL AND oi.title_json LIKE ? UNION SELECT ch.parent_id FROM orders ch JOIN order_items oi2 ON oi2.order_id = ch.id WHERE ch.parent_id IS NOT NULL AND oi2.deleted_at IS NULL AND oi2.title_json LIKE ?)',
+      `EXISTS (SELECT 1 FROM order_items oi WHERE oi.deleted_at IS NULL AND oi.order_id = r.order_id AND (${cond.sql}))`,
     );
-    params.push(`%${productKeyword}%`, `%${productKeyword}%`);
+    params.push(...cond.params);
   }
-  const createdFrom = q(c, 'created_from').trim();
+  const createdFrom = parseOrderQueryTime(q(c, 'created_from'));
   if (createdFrom) {
     where.push('r.created_at >= ?');
     params.push(createdFrom);
   }
-  const createdTo = q(c, 'created_to').trim();
+  const createdTo = parseOrderQueryTime(q(c, 'created_to'));
   if (createdTo) {
     where.push('r.created_at <= ?');
     params.push(createdTo);
   }
   const whereSql = where.join(' AND ');
-  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM order_refund_records r WHERE ${whereSql}`, params);
+  const fromSql = 'FROM order_refund_records r LEFT JOIN orders o ON o.id = r.order_id AND o.deleted_at IS NULL';
+  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total ${fromSql} WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT r.* FROM order_refund_records r WHERE ${whereSql} ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?`,
+    `SELECT r.* ${fromSql} WHERE ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
   const items: Array<Record<string, unknown>> = [];
@@ -548,7 +573,7 @@ export async function adminListOrderRefunds(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetOrderRefund(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.bad_request');
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.order_not_found');
   return ok(c, await buildAdminRefundItem(c, row));
@@ -884,7 +909,7 @@ async function applyRefund(
 }
 
 export async function adminRefundOrderToWallet(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.order_item_invalid');
   const body = await readJson<any>(c);
   const amount = String(body.amount ?? '').trim();
   if (!amount) throw badRequest('error.bad_request');
@@ -896,7 +921,7 @@ export async function adminRefundOrderToWallet(c: Ctx): Promise<Response> {
 }
 
 export async function adminManualRefundOrder(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.order_item_invalid');
   const body = await readJson<any>(c);
   const amount = String(body.amount ?? '').trim();
   if (!amount) throw badRequest('error.bad_request');
@@ -908,7 +933,7 @@ export async function adminManualRefundOrder(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdateOrderRefundPaymentFee(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseOrderParamId(c, 'error.bad_request');
   const body = await readJson<any>(c);
   if (body.payment_fee_refunded === undefined) throw badRequest('error.bad_request');
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ? AND deleted_at IS NULL', [id]);

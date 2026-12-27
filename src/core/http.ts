@@ -251,14 +251,116 @@ export function pageParams(c: Ctx, defaultSize = 20, maxSize = 200): { page: num
   return { page, pageSize, offset: (page - 1) * pageSize };
 }
 
+function ipv4ToBigInt(ip: string): bigint | null {
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  let value = 0n;
+  for (let i = 1; i <= 4; i++) {
+    const n = Number(m[i]);
+    if (n > 255) return null;
+    value = (value << 8n) | BigInt(n);
+  }
+  return value;
+}
+
+function ipv6ToBigInt(ip: string): bigint | null {
+  let value = ip.trim().toLowerCase();
+  if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1);
+  const zone = value.indexOf('%');
+  if (zone >= 0) value = value.slice(0, zone);
+  if (!value.includes(':')) return null;
+  const mapped = value.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  if (mapped) return ipv4ToBigInt(mapped[1]);
+  const parts = value.split('::');
+  if (parts.length > 2) return null;
+  const parseGroups = (raw: string): number[] | null => {
+    if (!raw) return [];
+    const out: number[] = [];
+    for (const group of raw.split(':')) {
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+      out.push(parseInt(group, 16));
+    }
+    return out;
+  };
+  const head = parseGroups(parts[0]);
+  const tail = parts.length === 2 ? parseGroups(parts[1]) : [];
+  if (!head || !tail) return null;
+  let groups: number[];
+  if (parts.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 0) return null;
+    groups = [...head, ...new Array<number>(missing).fill(0), ...tail];
+  } else {
+    if (head.length !== 8) return null;
+    groups = head;
+  }
+  let result = 0n;
+  for (const group of groups) result = (result << 16n) | BigInt(group);
+  return result;
+}
+
+function ipInCidr(ip: string, entry: string): boolean {
+  const slash = entry.indexOf('/');
+  const network = (slash >= 0 ? entry.slice(0, slash) : entry).trim();
+  const prefixRaw = slash >= 0 ? entry.slice(slash + 1).trim() : '';
+  const ip4 = ipv4ToBigInt(ip);
+  const net4 = ipv4ToBigInt(network);
+  if (ip4 !== null && net4 !== null) {
+    const bits = 32;
+    const prefix = prefixRaw === '' ? bits : Number(prefixRaw);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) return false;
+    const shift = BigInt(bits - prefix);
+    return ip4 >> shift === net4 >> shift;
+  }
+  const ip6 = ipv6ToBigInt(ip);
+  const net6 = ipv6ToBigInt(network);
+  if (ip6 !== null && net6 !== null) {
+    const bits = 128;
+    const prefix = prefixRaw === '' ? bits : Number(prefixRaw);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > bits) return false;
+    const shift = BigInt(bits - prefix);
+    return ip6 >> shift === net6 >> shift;
+  }
+  return false;
+}
+
+export function trustedProxyList(env: Record<string, unknown>): string[] {
+  const raw = String(env.TRUSTED_PROXIES ?? '').trim();
+  if (!raw) return ['127.0.0.1/32', '::1/128'];
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+export function isTrustedProxyIp(ip: string, env: Record<string, unknown>): boolean {
+  if (!ip) return false;
+  return trustedProxyList(env).some((entry) => ipInCidr(ip, entry));
+}
+
 export function clientIp(c: Ctx): string {
-  const cf = c.request.headers.get('CF-Connecting-IP');
-  if (cf) return cf.trim();
-  const xff = c.request.headers.get('X-Forwarded-For');
-  if (xff) return xff.split(',')[0].trim();
-  const real = c.request.headers.get('X-Real-IP');
-  if (real) return real.trim();
-  return c.ip || '127.0.0.1';
+  const peer = (c.ip || '').trim();
+  if (typeof __EDGE_TARGET__ !== 'undefined' && __EDGE_TARGET__ === 'cloudflare') {
+    const cf = c.request.headers.get('CF-Connecting-IP');
+    if (cf && cf.trim()) return cf.trim();
+    return peer || '127.0.0.1';
+  }
+  if (peer && isTrustedProxyIp(peer, c.env)) {
+    const xff = c.request.headers.get('X-Forwarded-For');
+    if (xff) {
+      const chain = xff
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+      for (let i = chain.length - 1; i >= 0; i--) {
+        if (!isTrustedProxyIp(chain[i], c.env)) return chain[i];
+      }
+      if (chain.length) return chain[0];
+    }
+    const real = c.request.headers.get('X-Real-IP');
+    if (real && real.trim()) return real.trim();
+  }
+  return peer || '127.0.0.1';
 }
 
 export function bearerToken(c: Ctx): string {

@@ -454,17 +454,7 @@ function isUpstreamTransitionAllowed(current: string, upstreamStatus: string): b
   return true;
 }
 
-async function rollbackLocalOrderOnProcurementFailure(c: Ctx, procOrder: ProcurementRow, errMsg: string): Promise<void> {
-  const localOrder = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [
-    procOrder.local_order_id,
-  ]);
-  if (!localOrder) return;
-  if (rowString(localOrder.status) === ORDER_STATUS.fulfilling) {
-    const now = nowIso();
-    await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [ORDER_STATUS.paid, now, procOrder.local_order_id]);
-    const parentId = rowIntOrNull(localOrder.parent_id);
-    if (parentId) await syncParentStatus(c, parentId, now);
-  }
+async function notifyProcurementFailure(c: Ctx, procOrder: ProcurementRow, errMsg: string): Promise<void> {
   console.error('[procurement] failure', procOrder.id, errMsg);
   await enqueueNotificationEvent(c, {
     eventType: 'exception_alert',
@@ -476,6 +466,19 @@ async function rollbackLocalOrderOnProcurementFailure(c: Ctx, procOrder: Procure
       error: errMsg,
     },
   });
+}
+
+async function rollbackLocalOrderOnProcurementFailure(c: Ctx, procOrder: ProcurementRow, errMsg: string): Promise<void> {
+  const localOrder = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [
+    procOrder.local_order_id,
+  ]);
+  if (localOrder && rowString(localOrder.status) === ORDER_STATUS.fulfilling) {
+    const now = nowIso();
+    await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [ORDER_STATUS.paid, now, procOrder.local_order_id]);
+    const parentId = rowIntOrNull(localOrder.parent_id);
+    if (parentId) await syncParentStatus(c, parentId, now);
+  }
+  await notifyProcurementFailure(c, procOrder, errMsg);
 }
 
 export async function handleUpstreamCallback(
@@ -500,6 +503,7 @@ export async function handleUpstreamCallback(
     if (res.changes !== 1) return;
     if (!delivered) {
       console.error('[procurement] upstream delivered after local order refunded/canceled', procOrder.id, procOrder.local_order_id);
+      await notifyProcurementFailure(c, procOrder, 'upstream delivered after local order was refunded or canceled');
       return;
     }
     const localOrder = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [
@@ -730,6 +734,14 @@ export async function submitProcurementOrder(c: Ctx, procOrderId: number): Promi
         procOrder.id,
       ],
     );
+    const current = await getProcurementRowByID(c.db, procOrder.id);
+    if (current && current.status === PROCUREMENT_STATUS.canceled) {
+      await notifyProcurementFailure(
+        c,
+        current,
+        `procurement canceled locally but upstream order ${rowString(resp.order_no)} was created and paid`,
+      );
+    }
     return;
   }
   await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND status = ?', [
@@ -740,10 +752,37 @@ export async function submitProcurementOrder(c: Ctx, procOrderId: number): Promi
   ]);
 }
 
+function formatAcceptedDuration(ms: number): string {
+  const hours = Math.max(1, Math.round(ms / 3600000));
+  return `${hours}h0m0s`;
+}
+
+async function maybeAlertAcceptedTimeout(c: Ctx, procOrder: ProcurementRow, upstreamStatus: string): Promise<void> {
+  const updatedAt = new Date(procOrder.updated_at || '').getTime();
+  if (!Number.isFinite(updatedAt)) return;
+  const elapsed = Date.now() - updatedAt;
+  if (elapsed <= 24 * 3600 * 1000) return;
+  const alertKey = `procurement:accepted_timeout_alert:${procOrder.id}`;
+  try {
+    const existing = await c.cache.get(alertKey);
+    if (existing) return;
+    await c.cache.set(alertKey, '1', 24 * 3600);
+  } catch {
+    /* cache unavailable: still alert */
+  }
+  console.warn('[procurement] accepted timeout', procOrder.id, procOrder.upstream_order_id, upstreamStatus);
+  await notifyProcurementFailure(
+    c,
+    procOrder,
+    `procurement order stuck in accepted for ${formatAcceptedDuration(elapsed)}, upstream status: ${upstreamStatus}`,
+  );
+}
+
 export async function pollProcurementOrder(c: Ctx, procOrderId: number): Promise<void> {
   const procOrder = await getProcurementRowByID(c.db, procOrderId);
   if (!procOrder) return;
   if (procOrder.status !== PROCUREMENT_STATUS.accepted) return;
+  if (!procOrder.upstream_order_id) return;
   const conn = await getConnectionByID(c.db, procOrder.connection_id);
   if (!conn) return;
   let detail: UpstreamOrderDetail;
@@ -757,7 +796,9 @@ export async function pollProcurementOrder(c: Ctx, procOrderId: number): Promise
   const mapped = mapProcurementUpstreamStatus(detail.status);
   if (['delivered', 'canceled', 'refunded', 'partially_refunded'].includes(mapped)) {
     await handleUpstreamCallback(c, procOrder.id, mapped, mapped === 'canceled' ? null : detail.fulfillment ?? null);
+    return;
   }
+  await maybeAlertAcceptedTimeout(c, procOrder, detail.status);
 }
 
 export function mapProcurementUpstreamStatus(status: string): string {
@@ -890,35 +931,52 @@ export async function syncAcceptedProcurementOrders(c: Ctx): Promise<void> {
   }
   // Requeue stalled pending/failed submissions
   const cutoff = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const pageSize = 200;
   for (const status of [PROCUREMENT_STATUS.pending, PROCUREMENT_STATUS.failed]) {
-    const rows = await c.db.all(
-      `SELECT * FROM procurement_orders WHERE deleted_at IS NULL AND status = ? ORDER BY id ASC LIMIT 200`,
-      [status],
-    );
-    for (const row of rows) {
-      const order = toProcurement(row);
-      const dueAt = order.next_retry_at || order.updated_at || '';
-      if (dueAt && dueAt > cutoff) continue;
-      try {
-        await submitProcurementOrder(c, order.id);
-        await pollProcurementOrder(c, order.id);
-      } catch (err) {
-        console.error('[procurement] requeue stalled failed', order.id, err);
+    for (let page = 1; ; page++) {
+      const countRow = await c.db.get<{ total: unknown }>(
+        'SELECT COUNT(*) AS total FROM procurement_orders WHERE deleted_at IS NULL AND status = ?',
+        [status],
+      );
+      const total = rowInt(countRow?.total);
+      const rows = await c.db.all(
+        `SELECT * FROM procurement_orders WHERE deleted_at IS NULL AND status = ? ORDER BY id ASC LIMIT ? OFFSET ?`,
+        [status, pageSize, (page - 1) * pageSize],
+      );
+      for (const row of rows) {
+        const order = toProcurement(row);
+        const dueAt = order.next_retry_at || order.updated_at || '';
+        if (dueAt && dueAt > cutoff) continue;
+        try {
+          await submitProcurementOrder(c, order.id);
+          await pollProcurementOrder(c, order.id);
+        } catch (err) {
+          console.error('[procurement] requeue stalled failed', order.id, err);
+        }
       }
+      if (rows.length < pageSize || page * pageSize >= total) break;
     }
   }
   // Poll accepted orders
-  const accepted = await c.db.all(
-    `SELECT * FROM procurement_orders WHERE deleted_at IS NULL AND status = ? ORDER BY id ASC LIMIT 200`,
-    [PROCUREMENT_STATUS.accepted],
-  );
-  for (const row of accepted) {
-    const order = toProcurement(row);
-    try {
-      await pollProcurementOrder(c, order.id);
-    } catch (err) {
-      console.error('[procurement] poll accepted failed', order.id, err);
+  for (let page = 1; ; page++) {
+    const countRow = await c.db.get<{ total: unknown }>(
+      'SELECT COUNT(*) AS total FROM procurement_orders WHERE deleted_at IS NULL AND status = ?',
+      [PROCUREMENT_STATUS.accepted],
+    );
+    const total = rowInt(countRow?.total);
+    const accepted = await c.db.all(
+      `SELECT * FROM procurement_orders WHERE deleted_at IS NULL AND status = ? ORDER BY id ASC LIMIT ? OFFSET ?`,
+      [PROCUREMENT_STATUS.accepted, pageSize, (page - 1) * pageSize],
+    );
+    for (const row of accepted) {
+      const order = toProcurement(row);
+      try {
+        await pollProcurementOrder(c, order.id);
+      } catch (err) {
+        console.error('[procurement] poll accepted failed', order.id, err);
+      }
     }
+    if (accepted.length < pageSize || page * pageSize >= total) break;
   }
 }
 

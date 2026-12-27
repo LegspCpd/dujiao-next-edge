@@ -67,6 +67,8 @@ export function normalizeBepusdtConfig(raw: Record<string, any>): BepusdtConfig 
 export function validateBepusdtConfig(cfg: BepusdtConfig, channelType = ''): void {
   if (!cfg.gatewayUrl) throw configInvalid();
   if (!cfg.authToken) throw configInvalid();
+  if (!cfg.notifyUrl) throw configInvalid();
+  if (!cfg.returnUrl) throw configInvalid();
   if (cfg.orderMode !== 'transaction' && cfg.orderMode !== 'cashier') throw configInvalid();
   const normalizedChannelType = str(channelType).toLowerCase();
   if (!normalizedChannelType) return;

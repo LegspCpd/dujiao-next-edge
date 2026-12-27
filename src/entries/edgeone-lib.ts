@@ -34,7 +34,7 @@ export async function handle(context: any): Promise<Response> {
   const env = buildEnv(context);
   const incoming: Request = context.request;
   const url = new URL(incoming.url);
-  const ip = String(context.clientIp || incoming.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || '');
+  const ip = String(context.clientIp || '');
 
   if (url.pathname === '/api/cron/tick' || url.pathname === '/api/scheduled/tick') {
     const app = await getApp(env);

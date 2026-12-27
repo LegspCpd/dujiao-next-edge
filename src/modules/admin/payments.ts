@@ -135,13 +135,39 @@ function parseOptionalMoney(value: unknown, fallback: string): string {
 }
 
 function parseStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => String(item ?? ''));
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw badRequest('error.bad_request');
+  for (const item of value) {
+    if (typeof item !== 'string') throw badRequest('error.bad_request');
+  }
+  return value as string[];
 }
 
 function parseNumberArray(value: unknown): number[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((item) => Number(item) || 0).filter((n) => n > 0);
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw badRequest('error.bad_request');
+  const out: number[] = [];
+  for (const item of value) {
+    if (typeof item !== 'number' || !Number.isInteger(item) || item < 0 || !Number.isSafeInteger(item)) {
+      throw badRequest('error.bad_request');
+    }
+    if (item > 0) out.push(item);
+  }
+  return out;
+}
+
+function parseOptionalBoolField(value: unknown): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') throw badRequest('error.bad_request');
+  return value;
+}
+
+function parseOptionalIntField(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || !Number.isSafeInteger(value)) {
+    throw badRequest('error.bad_request');
+  }
+  return value;
 }
 
 function parseConfigObject(value: unknown): Record<string, unknown> {
@@ -276,13 +302,13 @@ export async function adminCreatePaymentChannel(c: Ctx): Promise<Response> {
     fixed_fee: parseOptionalMoney(body.fixed_fee, '0.00'),
     min_amount: parseOptionalMoney(body.min_amount, '0.00'),
     max_amount: parseOptionalMoney(body.max_amount, '0.00'),
-    hide_amount_out_range: Boolean(body.hide_amount_out_range),
+    hide_amount_out_range: parseOptionalBoolField(body.hide_amount_out_range) ?? false,
     payment_roles: parseStringArray(body.payment_roles),
     member_levels: parseNumberArray(body.member_levels),
     payment_types: parseStringArray(body.payment_types),
     config_json: parseConfigObject(body.config_json),
-    is_active: body.is_active === undefined || body.is_active === null ? true : Boolean(body.is_active),
-    sort_order: Number(body.sort_order ?? 0) || 0,
+    is_active: parseOptionalBoolField(body.is_active) ?? true,
+    sort_order: parseOptionalIntField(body.sort_order) ?? 0,
   };
   await validateChannel(channel);
   const now = new Date().toISOString();
@@ -332,17 +358,18 @@ export async function adminUpdatePaymentChannel(c: Ctx): Promise<Response> {
   if (body.fixed_fee !== undefined && body.fixed_fee !== null) channel.fixed_fee = formatMoney(parseMoney(body.fixed_fee));
   if (body.min_amount !== undefined && body.min_amount !== null) channel.min_amount = formatMoney(parseMoney(body.min_amount));
   if (body.max_amount !== undefined && body.max_amount !== null) channel.max_amount = formatMoney(parseMoney(body.max_amount));
-  if (Array.isArray(body.payment_roles)) channel.payment_roles = parseStringArray(body.payment_roles);
-  if (Array.isArray(body.member_levels)) channel.member_levels = parseNumberArray(body.member_levels);
-  if (Array.isArray(body.payment_types)) channel.payment_types = parseStringArray(body.payment_types);
+  if (body.payment_roles !== undefined && body.payment_roles !== null) channel.payment_roles = parseStringArray(body.payment_roles);
+  if (body.member_levels !== undefined && body.member_levels !== null) channel.member_levels = parseNumberArray(body.member_levels);
+  if (body.payment_types !== undefined && body.payment_types !== null) channel.payment_types = parseStringArray(body.payment_types);
   if (body.config_json !== undefined && body.config_json !== null && typeof body.config_json === 'object' && !Array.isArray(body.config_json)) {
     channel.config_json = mergeChannelConfig(channel.config_json, body.config_json as Record<string, unknown>);
   }
-  if (body.is_active !== undefined && body.is_active !== null) channel.is_active = Boolean(body.is_active);
-  if (body.hide_amount_out_range !== undefined && body.hide_amount_out_range !== null) {
-    channel.hide_amount_out_range = Boolean(body.hide_amount_out_range);
-  }
-  if (body.sort_order !== undefined && body.sort_order !== null) channel.sort_order = Number(body.sort_order) || 0;
+  const isActiveField = parseOptionalBoolField(body.is_active);
+  if (isActiveField !== undefined) channel.is_active = isActiveField;
+  const hideRangeField = parseOptionalBoolField(body.hide_amount_out_range);
+  if (hideRangeField !== undefined) channel.hide_amount_out_range = hideRangeField;
+  const sortOrderField = parseOptionalIntField(body.sort_order);
+  if (sortOrderField !== undefined) channel.sort_order = sortOrderField;
 
   await validateChannel(channel);
   const now = new Date().toISOString();

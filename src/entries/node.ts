@@ -112,7 +112,7 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
       const origin = `http://${host}`;
       const request = await toRequest(req, origin);
       const url = new URL(request.url);
-      const ip = String(req.headers['cf-connecting-ip'] || (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || req.socket.remoteAddress || '127.0.0.1');
+      const ip = String(req.socket.remoteAddress || '127.0.0.1');
 
       if (url.pathname === '/api/cron/tick') {
         const cronCtx = createBaseCtx({ request, env, db: app.runtime.db, cache: app.runtime.cache, storage: app.runtime.storage, ip });

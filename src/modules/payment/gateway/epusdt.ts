@@ -61,6 +61,8 @@ export function validateEpusdtConfig(cfg: EpusdtConfig): void {
   if (!cfg.gatewayUrl) throw configInvalid();
   if (!cfg.pid) throw configInvalid();
   if (!cfg.secretKey) throw configInvalid();
+  if (!cfg.notifyUrl) throw configInvalid();
+  if (!cfg.returnUrl) throw configInvalid();
   if (cfg.orderMode !== 'transaction' && cfg.orderMode !== 'cashier') throw configInvalid();
   if (cfg.orderMode === 'transaction') {
     if (!cfg.token) throw configInvalid();

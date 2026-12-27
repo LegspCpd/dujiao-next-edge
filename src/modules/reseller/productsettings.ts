@@ -1,4 +1,4 @@
-import { nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db, type Tx } from '../../core/db';
+import { localizedLikeCondition, nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db, type Tx } from '../../core/db';
 import { ApiError, badRequest, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 import {
@@ -434,12 +434,18 @@ export async function listUserProductSettings(
   if (keyword) {
     const like = `%${keyword}%`;
     const numericId = /^\d+$/.test(keyword) ? Number(keyword) : 0;
+    const cond = localizedLikeCondition(
+      c.db.dialect,
+      ['products.slug'],
+      ['products.title_json', 'products.description_json'],
+      like,
+    );
     if (numericId > 0) {
-      where.push('(products.slug LIKE ? OR products.title_json LIKE ? OR products.description_json LIKE ? OR products.id = ?)');
-      params.push(like, like, like, numericId);
+      where.push(`(${cond.sql} OR products.id = ?)`);
+      params.push(...cond.params, numericId);
     } else {
-      where.push('(products.slug LIKE ? OR products.title_json LIKE ? OR products.description_json LIKE ?)');
-      params.push(like, like, like);
+      where.push(`(${cond.sql})`);
+      params.push(...cond.params);
     }
   }
   const configured = (input.configured || '').trim().toLowerCase();

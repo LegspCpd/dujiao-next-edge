@@ -116,15 +116,30 @@ export async function getCart(c: Ctx): Promise<Response> {
   return ok(c, { items: out });
 }
 
+function parseCartBodyUint(raw: unknown, required: boolean): number {
+  if (raw === undefined || raw === null) {
+    if (required) throw badRequest('error.bad_request');
+    return 0;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || !Number.isSafeInteger(raw)) {
+    throw badRequest('error.bad_request');
+  }
+  if (required && raw === 0) throw badRequest('error.bad_request');
+  return raw;
+}
+
 export async function upsertCartItem(c: Ctx): Promise<Response> {
   const userId = c.user!.userId;
   const body = await readJson<any>(c);
-  const productId = Number(body.product_id ?? 0) || 0;
-  const skuId = Number(body.sku_id ?? 0) || 0;
-  const quantity = Number(body.quantity ?? 0) || 0;
-  if (!productId) throw badRequest('error.order_item_invalid');
+  const productId = parseCartBodyUint(body.product_id, true);
+  const skuId = parseCartBodyUint(body.sku_id, false);
+  if (typeof body.quantity !== 'number' || !Number.isInteger(body.quantity) || !Number.isSafeInteger(body.quantity)) {
+    throw badRequest('error.bad_request');
+  }
+  if (body.quantity === 0) throw badRequest('error.bad_request');
+  const quantity = body.quantity;
 
-  if (quantity <= 0) {
+  if (quantity < 0) {
     await softDeleteCartItem(c.db, userId, productId, skuId);
     return ok(c, { updated: true });
   }
@@ -169,9 +184,17 @@ export async function upsertCartItem(c: Ctx): Promise<Response> {
 
 export async function deleteCartItem(c: Ctx): Promise<Response> {
   const userId = c.user!.userId;
-  const productId = Number(c.params.product_id ?? 0) || 0;
-  const skuId = Number(c.query.get('sku_id') ?? 0) || 0;
-  if (!productId) throw badRequest('error.order_item_invalid');
+  const rawProductId = String(c.params.product_id ?? '').trim();
+  if (!/^\d+$/.test(rawProductId)) throw badRequest('error.order_item_invalid');
+  const productId = Number(rawProductId);
+  if (!Number.isSafeInteger(productId) || productId <= 0) throw badRequest('error.order_item_invalid');
+  const rawSkuId = String(c.query.get('sku_id') ?? '').trim();
+  let skuId = 0;
+  if (rawSkuId) {
+    if (!/^\d+$/.test(rawSkuId)) throw badRequest('error.order_item_invalid');
+    skuId = Number(rawSkuId);
+    if (!Number.isSafeInteger(skuId)) throw badRequest('error.order_item_invalid');
+  }
   await softDeleteCartItem(c.db, userId, productId, skuId);
   return ok(c, { deleted: true });
 }

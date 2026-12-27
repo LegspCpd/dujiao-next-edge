@@ -286,7 +286,6 @@ export async function channelPreviewOrder(c: Ctx): Promise<Response> {
       clientIp: clientIp(c),
       cache: c.cache,
       ctx: c,
-      skipIpRiskControl: true,
       manualFormData,
       affiliateCode: str(body.affiliate_code),
       affiliateVisitorKey: str(body.affiliate_visitor_key),

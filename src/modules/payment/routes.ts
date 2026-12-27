@@ -1,5 +1,6 @@
 import { requireUser } from '../../core/auth';
 import { callbackRateLimit, guestReadRateLimit, guestWriteRateLimit } from '../../core/ratelimit';
+import { readBodyBytes } from '../../core/http';
 import { base64UrlDecode, fromUtf8 } from '../../core/crypto';
 import { rowInt, rowString, type Db } from '../../core/db';
 import {
@@ -11,7 +12,6 @@ import {
   q,
   qInt,
   readJson,
-  readText,
   type Ctx,
   type Router,
 } from '../../core/http';
@@ -67,13 +67,39 @@ function requestScheme(c: Ctx): string {
   return c.url.protocol.replace(':', '') || 'https';
 }
 
+function parsePaymentBodyUint(raw: unknown, required: boolean): number {
+  if (raw === undefined || raw === null) {
+    if (required) throw badRequest('error.bad_request');
+    return 0;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || !Number.isSafeInteger(raw)) {
+    throw badRequest('error.bad_request');
+  }
+  if (required && raw === 0) throw badRequest('error.bad_request');
+  return raw;
+}
+
+function parsePaymentBodyBool(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return false;
+  if (typeof raw !== 'boolean') throw badRequest('error.bad_request');
+  return raw;
+}
+
+function parsePaymentParamId(c: Ctx): number {
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw badRequest('error.payment_invalid');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.payment_invalid');
+  return id;
+}
+
 export async function createUserPayment(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const orderNo = String(body.order_no ?? '').trim();
   if (!orderNo) throw badRequest('error.bad_request');
+  const channelId = parsePaymentBodyUint(body.channel_id, false);
+  const useBalance = parsePaymentBodyBool(body.use_balance);
   const order = await getOrderByUserOrderNo(c.db, orderNo, c.user!.userId, tenantFromCtx(c));
-  const channelId = Number(body.channel_id ?? 0) || 0;
-  const useBalance = Boolean(body.use_balance);
   const result = await createPayment(
     c.db,
     c.env,
@@ -95,10 +121,9 @@ export async function createGuestPayment(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const orderNo = String(body.order_no ?? '').trim();
   if (!orderNo) throw badRequest('error.bad_request');
+  const channelId = parsePaymentBodyUint(body.channel_id, true);
   const { email, password } = guestCredentials(c);
   const order = await getGuestOrderByOrderNo(c.db, c.env, orderNo, email, password, false, tenantFromCtx(c));
-  const channelId = Number(body.channel_id ?? 0) || 0;
-  if (!channelId) throw badRequest('error.bad_request');
   const result = await createPayment(
     c.db,
     c.env,
@@ -147,8 +172,7 @@ function guestCredentialSecret(env: Record<string, unknown>): string {
 }
 
 export async function captureUserPayment(c: Ctx): Promise<Response> {
-  const paymentId = Number(c.params.id ?? 0) || 0;
-  if (!paymentId) throw badRequest('error.payment_invalid');
+  const paymentId = parsePaymentParamId(c);
   const payment = await getPaymentById(c.db, paymentId);
   if (!payment) throw new ApiError(404, 'error.payment_not_found');
   await requireUserOrderById(c, payment.order_id);
@@ -157,8 +181,7 @@ export async function captureUserPayment(c: Ctx): Promise<Response> {
 }
 
 export async function captureGuestPayment(c: Ctx): Promise<Response> {
-  const paymentId = Number(c.params.id ?? 0) || 0;
-  if (!paymentId) throw badRequest('error.payment_invalid');
+  const paymentId = parsePaymentParamId(c);
   const { email, password } = guestCredentials(c);
   const payment = await getPaymentById(c.db, paymentId);
   if (!payment) throw new ApiError(404, 'error.payment_not_found');
@@ -327,8 +350,20 @@ async function processBodyCallback(c: Ctx, body: string, spec: BodyCallbackSpec)
   }
 }
 
+const MAX_PAYMENT_BODY_BYTES = 1 << 20;
+
 export async function paymentCallback(c: Ctx): Promise<Response> {
-  const bodyText = c.method === 'POST' ? await readText(c) : '';
+  const rawBytes = c.method === 'POST' ? await readBodyBytes(c) : new Uint8Array();
+  if (rawBytes.length > MAX_PAYMENT_BODY_BYTES) {
+    console.warn('[payment] callback body too large', c.method, clientIp(c));
+    await enqueuePaymentExceptionAlert(c, {
+      alert_type: 'callback_unrecognized',
+      alert_level: 'warning',
+      message: '支付回调请求无法匹配已支持的回调格式',
+    });
+    return new Response(null, { status: 404 });
+  }
+  const bodyText = c.method === 'POST' ? new TextDecoder().decode(rawBytes) : '';
   const headers = headersToRecord(c.request.headers);
   const channelId = qInt(c, 'channel_id', 0);
 
@@ -562,7 +597,9 @@ async function handleWebhookProvider(
   alertType: string,
   providerLabel: string,
 ): Promise<Response> {
-  const bodyText = await readText(c);
+  const rawBytes = await readBodyBytes(c);
+  if (rawBytes.length > MAX_PAYMENT_BODY_BYTES) throw badRequest('error.bad_request');
+  const bodyText = new TextDecoder().decode(rawBytes);
   const headers = headersToRecord(c.request.headers);
   try {
     const result = await handleWebhook(c.db, providerType, channelType, { channelId, headers, body: bodyText }, c);

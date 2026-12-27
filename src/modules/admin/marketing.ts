@@ -4,6 +4,7 @@ import { csvLine } from '../../core/csv';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowStringOrNull, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
+import { parseRfc3339Strict } from '../../core/reporting';
 import { getSiteConfig } from '../../core/settings';
 import { ensureWalletAccount, creditWalletInTx } from '../wallet/helpers';
 
@@ -18,9 +19,35 @@ function str(v: unknown): string {
 function parseOptionalTime(v: unknown): string | null {
   const text = str(v);
   if (!text) return null;
-  const d = new Date(text);
-  if (Number.isNaN(d.getTime())) throw badRequest('error.bad_request');
-  return d.toISOString();
+  const parsed = parseRfc3339Strict(text);
+  if (!parsed) throw badRequest('error.bad_request');
+  return parsed;
+}
+
+function parseQueryUintStrict(raw: string, zeroInvalid: boolean): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  if (!/^\d+$/.test(trimmed)) throw badRequest('error.bad_request');
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) throw badRequest('error.bad_request');
+  if (zeroInvalid && parsed === 0) throw badRequest('error.bad_request');
+  return parsed;
+}
+
+function parseQueryBoolStrict(raw: string): boolean | null {
+  const value = raw.trim();
+  if (!value) return null;
+  if (['1', 't', 'T', 'TRUE', 'true', 'True'].includes(value)) return true;
+  if (['0', 'f', 'F', 'FALSE', 'false', 'False'].includes(value)) return false;
+  throw badRequest('error.bad_request');
+}
+
+function parseParamIdStrict(c: Ctx): number {
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw badRequest('error.bad_request');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
+  return id;
 }
 
 function parseIdList(v: unknown): number[] {
@@ -36,10 +63,6 @@ function parseIdList(v: unknown): number[] {
     }
   }
   return [];
-}
-
-function csvEscape(v: unknown): string {
-  return `"${String(v ?? '').replace(/"/g, '""')}"`;
 }
 
 // ==================== Coupons ====================
@@ -162,24 +185,24 @@ export async function adminListCoupons(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
-  const id = Number(q(c, 'id')) || 0;
+  const id = parseQueryUintStrict(q(c, 'id'), true);
   if (id > 0) {
     where.push('id = ?');
     params.push(id);
   }
   const code = q(c, 'code').trim();
   if (code) {
-    where.push('code LIKE ?');
-    params.push(`%${code}%`);
+    where.push('code = ?');
+    params.push(code);
   }
-  const scopeRefId = Number(q(c, 'scope_ref_id')) || 0;
+  const scopeRefId = parseQueryUintStrict(q(c, 'scope_ref_id'), true);
   if (scopeRefId > 0) {
-    where.push('scope_ref_ids LIKE ?');
-    params.push(`%${scopeRefId}%`);
+    where.push('(scope_ref_ids = ? OR scope_ref_ids LIKE ? OR scope_ref_ids LIKE ? OR scope_ref_ids LIKE ?)');
+    params.push(`[${scopeRefId}]`, `[${scopeRefId},%`, `%,${scopeRefId},%`, `%,${scopeRefId}]`);
   }
-  const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
+  const isActive = parseQueryBoolStrict(q(c, 'is_active'));
+  if (isActive === true) where.push('is_active = TRUE');
+  else if (isActive === false) where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM coupons WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -193,7 +216,7 @@ export async function adminListCoupons(c: Ctx): Promise<Response> {
 export async function adminCreateCoupon(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const input = parseCouponBody(body);
-  const existing = await c.db.get('SELECT id FROM coupons WHERE code = ?', [input.code]);
+  const existing = await c.db.get('SELECT id FROM coupons WHERE code = ? AND deleted_at IS NULL', [input.code]);
   if (existing) throw new ApiError(400, 'error.coupon_invalid');
   await validateCouponScopeSkus(c.db, input.scopeRefIds, input.scopeSkuIds);
   const now = new Date().toISOString();
@@ -231,13 +254,13 @@ export async function adminCreateCoupon(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdateCoupon(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM coupons WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.coupon_not_found');
   const body = await readJson<any>(c);
   const input = parseCouponBody(body);
   if (input.code !== rowString(existing.code)) {
-    const dup = await c.db.get('SELECT id FROM coupons WHERE code = ? AND id <> ?', [input.code, id]);
+    const dup = await c.db.get('SELECT id FROM coupons WHERE code = ? AND id <> ? AND deleted_at IS NULL', [input.code, id]);
     if (dup) throw new ApiError(400, 'error.coupon_invalid');
   }
   await validateCouponScopeSkus(c.db, input.scopeRefIds, input.scopeSkuIds);
@@ -275,7 +298,7 @@ export async function adminUpdateCoupon(c: Ctx): Promise<Response> {
 }
 
 export async function adminDeleteCoupon(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get('SELECT id FROM coupons WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.coupon_not_found');
   await c.db.run('UPDATE coupons SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), id]);
@@ -340,24 +363,25 @@ export async function adminListPromotions(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
-  const id = Number(q(c, 'id')) || 0;
+  const id = parseQueryUintStrict(q(c, 'id'), true);
   if (id > 0) {
     where.push('id = ?');
     params.push(id);
   }
   const name = q(c, 'name').trim();
   if (name) {
-    where.push('name LIKE ?');
+    where.push('LOWER(name) LIKE LOWER(?)');
     params.push(`%${name}%`);
   }
-  const scopeRefId = Number(q(c, 'scope_ref_id')) || 0;
-  if (scopeRefId > 0) {
+  const scopeRefRaw = q(c, 'scope_ref_id').trim();
+  const scopeRefId = /^\d+$/.test(scopeRefRaw) ? Number(scopeRefRaw) : 0;
+  if (scopeRefId > 0 && Number.isSafeInteger(scopeRefId)) {
     where.push('scope_ref_id = ?');
     params.push(scopeRefId);
   }
-  const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
+  const isActive = parseQueryBoolStrict(q(c, 'is_active'));
+  if (isActive === true) where.push('is_active = TRUE');
+  else if (isActive === false) where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM promotions WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -395,7 +419,7 @@ export async function adminCreatePromotion(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdatePromotion(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM promotions WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.promotion_not_found');
   const body = await readJson<any>(c);
@@ -411,7 +435,7 @@ export async function adminUpdatePromotion(c: Ctx): Promise<Response> {
 }
 
 export async function adminDeletePromotion(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get('SELECT id FROM promotions WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.promotion_not_found');
   await c.db.run('UPDATE promotions SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), id]);
@@ -441,9 +465,9 @@ export async function adminListMemberLevels(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 50, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
-  const isActiveRaw = q(c, 'is_active').trim().toLowerCase();
-  if (isActiveRaw === 'true' || isActiveRaw === '1') where.push('is_active = TRUE');
-  else if (isActiveRaw === 'false' || isActiveRaw === '0') where.push('is_active = FALSE');
+  const isActive = parseQueryBoolStrict(q(c, 'is_active'));
+  if (isActive === true) where.push('is_active = TRUE');
+  else if (isActive === false) where.push('is_active = FALSE');
   const whereSql = where.join(' AND ');
   const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM member_levels WHERE ${whereSql}`, params);
   const total = rowInt(countRow?.total);
@@ -457,7 +481,7 @@ export async function adminListMemberLevels(c: Ctx): Promise<Response> {
 function parseMemberLevelBody(body: any): Record<string, unknown> {
   const name = isObj(body.name) ? body.name : {};
   const slug = str(body.slug);
-  if (!slug) throw new ApiError(400, 'error.bad_request');
+  if (!slug || Object.keys(name).length === 0) throw new ApiError(400, 'error.bad_request');
   return {
     name_json: JSON.stringify({
       'zh-CN': str(name['zh-CN']),
@@ -487,7 +511,7 @@ async function ensureSortOrderAvailable(db: Db, sortOrder: number, excludeId: nu
 export async function adminCreateMemberLevel(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const input = parseMemberLevelBody(body);
-  const dup = await c.db.get('SELECT id FROM member_levels WHERE slug = ?', [input.slug]);
+  const dup = await c.db.get('SELECT id FROM member_levels WHERE slug = ? AND deleted_at IS NULL', [input.slug]);
   if (dup) throw new ApiError(400, 'error.member_level_slug_exists');
   const isActive = input.is_active === undefined ? true : Boolean(input.is_active);
   await ensureSortOrderAvailable(c.db, Number(input.sort_order), 0, isActive);
@@ -519,12 +543,12 @@ export async function adminCreateMemberLevel(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdateMemberLevel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM member_levels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.member_level_not_found');
   const body = await readJson<any>(c);
   const input = parseMemberLevelBody(body);
-  const dup = await c.db.get('SELECT id FROM member_levels WHERE slug = ? AND id <> ?', [input.slug, id]);
+  const dup = await c.db.get('SELECT id FROM member_levels WHERE slug = ? AND id <> ? AND deleted_at IS NULL', [input.slug, id]);
   if (dup) throw new ApiError(400, 'error.member_level_slug_exists');
   const isActive = input.is_active === undefined ? rowBool(existing.is_active) : Boolean(input.is_active);
   await ensureSortOrderAvailable(c.db, Number(input.sort_order), id, isActive);
@@ -553,7 +577,7 @@ export async function adminUpdateMemberLevel(c: Ctx): Promise<Response> {
 }
 
 export async function adminDeleteMemberLevel(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM member_levels WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.member_level_not_found');
   if (rowBool(existing.is_default)) throw new ApiError(400, 'error.member_level_cannot_delete_default');
@@ -562,10 +586,10 @@ export async function adminDeleteMemberLevel(c: Ctx): Promise<Response> {
 }
 
 export async function adminGetMemberLevelPrices(c: Ctx): Promise<Response> {
-  const productId = Number(q(c, 'product_id')) || 0;
+  const productId = parseQueryUintStrict(q(c, 'product_id'), false);
   if (!productId) throw badRequest('error.bad_request');
   const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM member_level_prices WHERE product_id = ? AND deleted_at IS NULL ORDER BY id ASC',
+    'SELECT * FROM member_level_prices WHERE product_id = ? AND deleted_at IS NULL ORDER BY member_level_id ASC, sku_id ASC',
     [productId],
   );
   return ok(
@@ -592,6 +616,9 @@ export async function adminBatchUpsertMemberLevelPrices(c: Ctx): Promise<Respons
     const productId = Number(p.product_id ?? 0) || 0;
     const skuId = Number(p.sku_id ?? 0) || 0;
     if (!levelId || !productId) throw badRequest('error.bad_request');
+    if (p.price_amount === undefined || p.price_amount === null || Number(p.price_amount) === 0) {
+      throw badRequest('error.bad_request');
+    }
     const price = formatMoney(parseMoney(p.price_amount));
     const existing = await c.db.get<Record<string, unknown>>(
       'SELECT id FROM member_level_prices WHERE member_level_id = ? AND product_id = ? AND sku_id = ?',
@@ -616,13 +643,13 @@ export async function adminBatchUpsertMemberLevelPrices(c: Ctx): Promise<Respons
 }
 
 export async function adminDeleteMemberLevelPrice(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   await c.db.run('UPDATE member_level_prices SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), id]);
   return ok(c, { deleted: true });
 }
 
 export async function adminGetUserPrices(c: Ctx): Promise<Response> {
-  const userId = Number(q(c, 'user_id')) || 0;
+  const userId = parseQueryUintStrict(q(c, 'user_id'), false);
   if (!userId) throw badRequest('error.bad_request');
   const { page, pageSize, offset } = pageParams(c, 50, 200);
   const countRow = await c.db.get<{ total: unknown }>(
@@ -631,7 +658,7 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
   );
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM user_product_prices WHERE user_id = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+    'SELECT * FROM user_product_prices WHERE user_id = ? AND deleted_at IS NULL ORDER BY product_id ASC, sku_id ASC LIMIT ? OFFSET ?',
     [userId, pageSize, offset],
   );
   const productIds = [...new Set(rows.map((r) => rowInt(r.product_id)))];
@@ -640,14 +667,14 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
   const skuMap = new Map<number, Record<string, unknown>>();
   if (productIds.length) {
     const prs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, title_json, slug, is_active, price_amount FROM products WHERE id IN (${productIds.map(() => '?').join(',')})`,
+      `SELECT id, title_json, slug, is_active, price_amount FROM products WHERE deleted_at IS NULL AND id IN (${productIds.map(() => '?').join(',')})`,
       productIds,
     );
     for (const p of prs) productMap.set(rowInt(p.id), p);
   }
   if (skuIds.length) {
     const srs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, code, spec_values_json, price_amount FROM product_skus WHERE id IN (${skuIds.map(() => '?').join(',')})`,
+      `SELECT id, code, spec_values_json, price_amount FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
       skuIds,
     );
     for (const s of srs) skuMap.set(rowInt(s.id), s);
@@ -664,14 +691,14 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
       sku_id: skuId,
       price_amount: formatMoney(parseMoney(r.price_amount)),
       discount_rate: formatMoney(parseMoney(r.discount_rate)),
+      product_active: product ? rowBool(product.is_active) : false,
+      product_price_amount: product ? formatMoney(parseMoney(product.price_amount)) : '0.00',
       created_at: rowTime(r.created_at),
       updated_at: rowTime(r.updated_at),
     };
     if (product) {
       out.product_title = rowJson(product.title_json, {});
       out.product_slug = rowString(product.slug);
-      out.product_active = rowBool(product.is_active);
-      out.product_price_amount = formatMoney(parseMoney(product.price_amount));
     }
     if (sku && skuId > 0) {
       out.sku_code = rowString(sku.code);
@@ -740,7 +767,7 @@ export async function adminBatchUpsertUserPrices(c: Ctx): Promise<Response> {
 }
 
 export async function adminDeleteUserPrice(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   await c.db.run('UPDATE user_product_prices SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), id]);
   return ok(c, { deleted: true });
 }
@@ -782,7 +809,7 @@ export async function publicListMemberLevels(c: Ctx): Promise<Response> {
 export async function userListMyProductPrices(c: Ctx): Promise<Response> {
   const userId = c.user!.userId;
   const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM user_product_prices WHERE user_id = ? AND deleted_at IS NULL ORDER BY id ASC',
+    'SELECT * FROM user_product_prices WHERE user_id = ? AND deleted_at IS NULL ORDER BY product_id ASC, sku_id ASC',
     [userId],
   );
   const productIds = [...new Set(rows.map((r) => rowInt(r.product_id)))];
@@ -791,14 +818,14 @@ export async function userListMyProductPrices(c: Ctx): Promise<Response> {
   const skuMap = new Map<number, Record<string, unknown>>();
   if (productIds.length) {
     const prs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, title_json, slug, is_active FROM products WHERE id IN (${productIds.map(() => '?').join(',')})`,
+      `SELECT id, title_json, slug, is_active FROM products WHERE deleted_at IS NULL AND id IN (${productIds.map(() => '?').join(',')})`,
       productIds,
     );
     for (const p of prs) productMap.set(rowInt(p.id), p);
   }
   if (skuIds.length) {
     const srs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, code, spec_values_json FROM product_skus WHERE id IN (${skuIds.map(() => '?').join(',')})`,
+      `SELECT id, code, spec_values_json FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
       skuIds,
     );
     for (const s of srs) skuMap.set(rowInt(s.id), s);
@@ -808,17 +835,17 @@ export async function userListMyProductPrices(c: Ctx): Promise<Response> {
     const productId = rowInt(r.product_id);
     const skuId = rowInt(r.sku_id);
     if (skuId > 0 && !skuMap.has(skuId)) continue;
+    const product = productMap.get(productId);
     const out: Record<string, unknown> = {
       product_id: productId,
       sku_id: skuId,
       price_amount: formatMoney(parseMoney(r.price_amount)),
       discount_rate: formatMoney(parseMoney(r.discount_rate)),
+      product_active: product ? rowBool(product.is_active) : false,
     };
-    const product = productMap.get(productId);
     if (product) {
       out.product_slug = rowString(product.slug);
       out.product_title = rowJson(product.title_json, {});
-      out.product_active = rowBool(product.is_active);
     }
     const sku = skuMap.get(skuId);
     if (sku && skuId > 0) {
@@ -871,13 +898,6 @@ function generateCardSecretBatchNo(): string {
   const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
   const rand = randomBytes(2).reduce((s, b) => (s * 256 + b) % 10000, 0);
   return `BATCH-${stamp}-${pad(rand, 4)}`;
-}
-
-function generateBatchNo(prefix: string): string {
-  const d = new Date();
-  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
-  const stamp = `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
-  return `${prefix}${stamp}${randomBytes(3).reduce((s, b) => s + b.toString(16).padStart(2, '0'), '')}`;
 }
 
 function parseStrictUint(v: unknown): number {
@@ -1594,15 +1614,59 @@ function mapGiftCard(row: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-function generateGiftCardCode(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = randomBytes(16);
-  let out = '';
-  for (let i = 0; i < 16; i++) {
-    out += alphabet[bytes[i] % alphabet.length];
-    if (i === 3 || i === 7 || i === 11) out += '-';
+function giftCardStamp(now: Date): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+}
+
+function randomHexUpper(bytes: number): string {
+  return randomBytes(bytes).reduce((acc, b) => acc + b.toString(16).padStart(2, '0'), '').toUpperCase();
+}
+
+function generateGiftCardBatchNo(now: Date): string {
+  return `GCB${giftCardStamp(now)}${randomHexUpper(4)}`;
+}
+
+function generateGiftCardCode(now: Date, index: number): string {
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+  const shortStamp = `${pad(now.getUTCFullYear() % 100)}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+  return `GC${shortStamp}${String(index % 10000).padStart(4, '0')}${randomHexUpper(5)}`;
+}
+
+function mapGiftCardBatch(row: Record<string, unknown>): Record<string, unknown> {
+  return {
+    id: rowInt(row.id),
+    batch_no: rowString(row.batch_no),
+    name: rowString(row.name),
+    amount: formatMoney(parseMoney(row.amount)),
+    currency: rowString(row.currency) || 'CNY',
+    quantity: rowInt(row.quantity),
+    expires_at: rowTime(row.expires_at),
+    ...(rowIntOrNull(row.created_by) !== null ? { created_by: rowIntOrNull(row.created_by) } : {}),
+    created_at: rowTime(row.created_at),
+    updated_at: rowTime(row.updated_at),
+  };
+}
+
+async function loadGiftCardBatchMap(db: Db, rows: Array<Record<string, unknown>>): Promise<Map<number, Record<string, unknown>>> {
+  const batchIds = [...new Set(rows.map((r) => rowInt(r.batch_id)).filter((x) => x > 0))];
+  const map = new Map<number, Record<string, unknown>>();
+  if (!batchIds.length) return map;
+  const batches = await db.all<Record<string, unknown>>(
+    `SELECT * FROM gift_card_batches WHERE deleted_at IS NULL AND id IN (${batchIds.map(() => '?').join(',')})`,
+    batchIds,
+  );
+  for (const b of batches) map.set(rowInt(b.id), b);
+  return map;
+}
+
+function attachGiftCardBatch(card: Record<string, unknown>, batchMap: Map<number, Record<string, unknown>>): Record<string, unknown> {
+  const batchId = rowIntOrNull(card.batch_id);
+  if (batchId !== null) {
+    const batch = batchMap.get(batchId);
+    if (batch) card.batch = mapGiftCardBatch(batch);
   }
-  return out;
+  return card;
 }
 
 export async function adminGenerateGiftCards(c: Ctx): Promise<Response> {
@@ -1612,16 +1676,16 @@ export async function adminGenerateGiftCards(c: Ctx): Promise<Response> {
   const amount = parseMoney(body.amount);
   if (!name || quantity <= 0 || quantity > 10000 || amount <= 0n) throw new ApiError(400, 'error.gift_card_invalid');
   const expiresAt = parseOptionalTime(body.expires_at);
-  if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) throw new ApiError(400, 'error.gift_card_invalid');
   const site = await getSiteConfig(c.db);
   const currency = site.currency || 'CNY';
-  const now = new Date().toISOString();
-  const batchNo = generateBatchNo('GC');
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const batchNo = generateGiftCardBatchNo(nowDate);
   const batchId = await c.db.nextId('gift_card_batches');
   const cardIds: number[] = [];
   for (let i = 0; i < quantity; i++) cardIds.push(await c.db.nextId('gift_cards'));
   const codes: string[] = [];
-  for (let i = 0; i < quantity; i++) codes.push(generateGiftCardCode());
+  for (let i = 0; i < quantity; i++) codes.push(generateGiftCardCode(nowDate, i));
   await c.db.tx(async (tx) => {
     await tx.run(
       `INSERT INTO gift_card_batches (id, batch_no, name, amount, currency, quantity, expires_at, created_by, created_at, updated_at)
@@ -1678,11 +1742,12 @@ export async function adminListGiftCards(c: Ctx): Promise<Response> {
   }
   const batchNo = q(c, 'batch_no').trim().toUpperCase();
   if (batchNo) {
-    where.push('b.batch_no LIKE ?');
+    where.push('b.deleted_at IS NULL AND b.batch_no LIKE ?');
     params.push(`%${batchNo}%`);
   }
-  const redeemedUserId = Number(q(c, 'redeemed_user_id')) || 0;
-  if (redeemedUserId > 0) {
+  const redeemedUserRaw = q(c, 'redeemed_user_id').trim();
+  if (redeemedUserRaw) {
+    const redeemedUserId = parseQueryUintStrict(redeemedUserRaw, true);
     where.push('g.redeemed_user_id = ?');
     params.push(redeemedUserId);
   }
@@ -1694,10 +1759,10 @@ export async function adminListGiftCards(c: Ctx): Promise<Response> {
     ['expires_from', 'g.expires_at', '>='],
     ['expires_to', 'g.expires_at', '<='],
   ] as const) {
-    const raw = q(c, param).trim();
-    if (raw) {
+    const parsed = parseOptionalTime(q(c, param));
+    if (parsed) {
       where.push(`${col} ${op} ?`);
-      params.push(raw);
+      params.push(parsed);
     }
   }
   const whereSql = where.join(' AND ');
@@ -1711,17 +1776,18 @@ export async function adminListGiftCards(c: Ctx): Promise<Response> {
     [...params, pageSize, offset],
   );
   const now = Date.now();
+  const batchMap = await loadGiftCardBatchMap(c.db, rows);
   const userIds = [...new Set(rows.map((r) => rowInt(r.redeemed_user_id)).filter((x) => x > 0))];
   const userMap = new Map<number, Record<string, unknown>>();
   if (userIds.length) {
     const users = await c.db.all<Record<string, unknown>>(
-      `SELECT id, email, display_name FROM users WHERE id IN (${userIds.map(() => '?').join(',')})`,
+      `SELECT id, email, display_name FROM users WHERE deleted_at IS NULL AND id IN (${userIds.map(() => '?').join(',')})`,
       userIds,
     );
     for (const u of users) userMap.set(rowInt(u.id), u);
   }
   const items = rows.map((r) => {
-    const card = mapGiftCard(r);
+    const card = attachGiftCardBatch(mapGiftCard(r), batchMap);
     const expiresAt = rowTime(r.expires_at);
     card.is_expired = Boolean(expiresAt && new Date(expiresAt).getTime() < now);
     const uid = rowInt(r.redeemed_user_id);
@@ -1735,24 +1801,24 @@ export async function adminListGiftCards(c: Ctx): Promise<Response> {
 }
 
 export async function adminUpdateGiftCard(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.gift_card_not_found');
   const body = await readJson<any>(c);
   let name = rowString(existing.name);
-  if (body.name !== undefined) {
+  if (body.name !== undefined && body.name !== null) {
     name = str(body.name);
     if (!name) throw new ApiError(400, 'error.gift_card_invalid');
   }
   let status = rowString(existing.status);
-  if (body.status !== undefined) {
+  if (body.status !== undefined && body.status !== null) {
     const next = str(body.status).toLowerCase();
     if (next !== 'active' && next !== 'disabled') throw new ApiError(400, 'error.gift_card_invalid');
     if (status === 'redeemed') throw new ApiError(400, 'error.gift_card_invalid');
     status = next;
   }
   let expiresAt = rowTime(existing.expires_at);
-  if (body.expires_at !== undefined) {
+  if (body.expires_at !== undefined && body.expires_at !== null) {
     const raw = str(body.expires_at);
     if (!raw) expiresAt = null;
     else {
@@ -1769,11 +1835,12 @@ export async function adminUpdateGiftCard(c: Ctx): Promise<Response> {
     id,
   ]);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ?', [id]);
-  return ok(c, mapGiftCard(row!));
+  const batchMap = await loadGiftCardBatchMap(c.db, row ? [row] : []);
+  return ok(c, attachGiftCardBatch(mapGiftCard(row!), batchMap));
 }
 
 export async function adminDeleteGiftCard(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseParamIdStrict(c);
   const existing = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!existing) throw new ApiError(404, 'error.gift_card_not_found');
   if (rowString(existing.status) === 'redeemed') throw new ApiError(400, 'error.gift_card_invalid');
@@ -1805,7 +1872,7 @@ export async function adminExportGiftCards(c: Ctx): Promise<Response> {
   const format = str(body.format).toLowerCase();
   if (!ids.length || (format !== 'csv' && format !== 'txt')) throw new ApiError(400, 'error.gift_card_invalid');
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT g.*, b.batch_no AS batch_no FROM gift_cards g LEFT JOIN gift_card_batches b ON b.id = g.batch_id
+    `SELECT g.*, b.batch_no AS batch_no FROM gift_cards g LEFT JOIN gift_card_batches b ON b.id = g.batch_id AND b.deleted_at IS NULL
      WHERE g.id IN (${ids.map(() => '?').join(',')}) AND g.deleted_at IS NULL ORDER BY g.id ASC`,
     ids,
   );
@@ -1816,10 +1883,10 @@ export async function adminExportGiftCards(c: Ctx): Promise<Response> {
     content = rows.map((r) => rowString(r.code).trim()).join('\n');
     contentType = 'text/plain; charset=utf-8';
   } else {
-    const lines = ['id,batch_no,name,code,amount,currency,status,redeemed_user_id,redeemed_at,expires_at,created_at'];
+    const lines = [csvLine(['id', 'batch_no', 'name', 'code', 'amount', 'currency', 'status', 'redeemed_user_id', 'redeemed_at', 'expires_at', 'created_at'])];
     for (const r of rows) {
       lines.push(
-        [
+        csvLine([
           rowInt(r.id),
           rowString(r.batch_no),
           rowString(r.name),
@@ -1828,17 +1895,17 @@ export async function adminExportGiftCards(c: Ctx): Promise<Response> {
           rowString(r.currency),
           rowString(r.status),
           rowIntOrNull(r.redeemed_user_id) ?? '',
-          rowTime(r.redeemed_at) ?? '',
-          rowTime(r.expires_at) ?? '',
-          rowTime(r.created_at) ?? '',
-        ]
-          .map(csvEscape)
-          .join(','),
+          rfc3339(rowTime(r.redeemed_at)),
+          rfc3339(rowTime(r.expires_at)),
+          rfc3339(rowTime(r.created_at)),
+        ]),
       );
     }
-    content = lines.join('\n');
+    content = lines.join('\n') + '\n';
   }
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const nowDate = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${nowDate.getUTCFullYear()}${pad(nowDate.getUTCMonth() + 1)}${pad(nowDate.getUTCDate())}_${pad(nowDate.getUTCHours())}${pad(nowDate.getUTCMinutes())}${pad(nowDate.getUTCSeconds())}`;
   return new Response(content, {
     status: 200,
     headers: {
