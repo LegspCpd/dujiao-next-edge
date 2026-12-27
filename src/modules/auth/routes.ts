@@ -10,8 +10,10 @@ import {
   decryptSecret,
   encryptSecret,
   hashPassword,
+  randomBytes,
   randomHex,
   signJwt,
+  timingSafeEqual,
   uuid,
   verifyJwt,
   verifyPassword,
@@ -23,9 +25,12 @@ import { addDaysIso, addSecondsIso, jsonParam, rowInt, rowJson, rowString, rowTi
 import {
   ApiError,
   badRequest,
+  buildPagination,
   forbidden,
   notFound,
   ok,
+  okPage,
+  pageParams,
   q,
   readJson,
   unauthorized,
@@ -38,10 +43,11 @@ import {
   getRegistrationConfig,
   getSiteConfig,
   getSmtpConfig,
+  getTelegramAuthConfig,
   invalidatePublicConfigCache,
   parseBool,
 } from '../../core/settings';
-import { t } from '../../core/i18n';
+import { t, type Locale } from '../../core/i18n';
 import { registerOAuthRoutes } from './oauth';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -89,10 +95,16 @@ export async function recordUserLogin(
 ): Promise<void> {
   try {
     const id = await c.db.nextId('user_login_logs');
+    const cleanEmail = String(email ?? '').trim().toLowerCase();
+    const cleanStatus = String(status ?? '').trim().toLowerCase() === 'success' ? 'success' : 'failed';
+    let cleanReason = String(failReason ?? '').trim().toLowerCase();
+    if (cleanStatus === 'success') cleanReason = '';
+    else if (!cleanReason) cleanReason = 'internal_error';
+    const cleanSource = String(source ?? '').trim().toLowerCase() || 'web';
     await c.db.run(
-      `INSERT INTO user_login_logs (id, user_id, email, status, fail_reason, client_ip, user_agent, login_source, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, userId, email, status, failReason, c.ip || '', c.userAgent || '', source, new Date().toISOString()],
+      `INSERT INTO user_login_logs (id, user_id, email, status, fail_reason, client_ip, user_agent, login_source, request_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, userId, cleanEmail, cleanStatus, cleanReason, c.ip || '', c.userAgent || '', cleanSource, c.requestId || '', new Date().toISOString()],
     );
   } catch (err) {
     console.error('[auth] record login log failed', err);
@@ -130,7 +142,7 @@ export async function sendVerifyCode(c: Ctx, email: string, purpose: string, loc
   const length = Math.min(Math.max(Number(vc.length ?? 6) || 6, 4), 10);
 
   const latest = await c.db.get<Record<string, unknown>>(
-    `SELECT * FROM email_verify_codes WHERE email = ? AND purpose = ? AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`,
+    `SELECT * FROM email_verify_codes WHERE email = ? AND purpose = ? AND deleted_at IS NULL ORDER BY sent_at DESC, id DESC LIMIT 1`,
     [email, purpose],
   );
   if (latest) {
@@ -141,7 +153,14 @@ export async function sendVerifyCode(c: Ctx, email: string, purpose: string, loc
   }
 
   let code = '';
-  for (let i = 0; i < length; i++) code += String(Math.floor(Math.random() * 10));
+  while (code.length < length) {
+    const bytes = randomBytes(length * 2);
+    for (const b of bytes) {
+      if (b >= 250) continue;
+      code += String(b % 10);
+      if (code.length >= length) break;
+    }
+  }
   const now = new Date();
   const id = await c.db.nextId('email_verify_codes');
   await c.db.run(
@@ -169,20 +188,26 @@ export async function verifyEmailCode(c: Ctx, email: string, purpose: string, co
   const clean = String(code ?? '').trim();
   if (!clean) throw badRequest('error.verify_code_invalid');
   const row = await c.db.get<Record<string, unknown>>(
-    `SELECT * FROM email_verify_codes WHERE email = ? AND purpose = ? AND verified_at IS NULL AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`,
+    `SELECT * FROM email_verify_codes WHERE email = ? AND purpose = ? AND deleted_at IS NULL ORDER BY sent_at DESC, id DESC LIMIT 1`,
     [email, purpose],
   );
   if (!row) throw badRequest('error.verify_code_invalid');
+  if (rowTime(row.verified_at)) throw badRequest('error.verify_code_invalid');
   const expiresAt = rowTime(row.expires_at);
   if (expiresAt && new Date(expiresAt).getTime() < Date.now()) throw badRequest('error.verify_code_expired');
   const smtp = (await getSmtpConfig(c.db)) as SmtpConfig;
   const maxAttempts = Number(smtp.verify_code?.max_attempts ?? 5) || 5;
-  if (rowInt(row.attempt_count) >= maxAttempts) throw badRequest('error.verify_code_attempts_exceeded');
-  if (rowString(row.code) !== clean) {
-    await c.db.run('UPDATE email_verify_codes SET attempt_count = attempt_count + 1 WHERE id = ?', [rowInt(row.id)]);
-    throw badRequest('error.verify_code_invalid');
-  }
-  await c.db.run('UPDATE email_verify_codes SET verified_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(row.id)]);
+  const reserved = await c.db.run(
+    'UPDATE email_verify_codes SET attempt_count = attempt_count + 1 WHERE id = ? AND deleted_at IS NULL AND verified_at IS NULL AND attempt_count < ?',
+    [rowInt(row.id), maxAttempts],
+  );
+  if (reserved.changes !== 1) throw badRequest('error.verify_code_attempts_exceeded');
+  if (!timingSafeEqual(rowString(row.code).trim(), clean)) throw badRequest('error.verify_code_invalid');
+  const marked = await c.db.run(
+    'UPDATE email_verify_codes SET verified_at = ? WHERE id = ? AND deleted_at IS NULL AND verified_at IS NULL',
+    [new Date().toISOString(), rowInt(row.id)],
+  );
+  if (marked.changes !== 1) throw badRequest('error.verify_code_invalid');
 }
 
 // ---------- User auth handlers ----------
@@ -263,7 +288,10 @@ export async function userLogin(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const emailRaw = String(body.email ?? '').trim().toLowerCase();
   const password = String(body.password ?? '');
-  if (!emailRaw || !password) throw badRequest('error.bad_request');
+  if (!emailRaw || !password) {
+    await recordUserLogin(c, emailRaw, 0, 'failed', 'bad_request');
+    throw badRequest('error.bad_request');
+  }
   try {
     await verifyCaptcha(c, 'login', body.captcha_payload);
   } catch (err) {
@@ -283,37 +311,37 @@ export async function userLogin(c: Ctx): Promise<Response> {
     await recordUserLogin(c, email, 0, 'failed', 'invalid_credentials');
     throw new ApiError(401, 'error.login_invalid');
   }
-  const okPass = await verifyPassword(rowString(user.password_hash), password);
-  if (!okPass) {
-    await recordUserLogin(c, email, rowInt(user.id), 'failed', 'invalid_credentials');
-    throw new ApiError(401, 'error.login_invalid');
-  }
   if (rowString(user.status).toLowerCase() !== 'active') {
-    await recordUserLogin(c, email, rowInt(user.id), 'failed', 'user_disabled');
+    await recordUserLogin(c, email, 0, 'failed', 'user_disabled');
     throw new ApiError(401, 'error.user_disabled');
   }
-  const reg = await getRegistrationConfig(c.db);
-  if (reg.email_verification_enabled && !user.email_verified_at) {
-    await recordUserLogin(c, email, rowInt(user.id), 'failed', 'email_not_verified');
+  if (!user.email_verified_at) {
+    await recordUserLogin(c, email, 0, 'failed', 'email_not_verified');
     throw new ApiError(401, 'error.email_not_verified');
+  }
+  const okPass = await verifyPassword(rowString(user.password_hash), password);
+  if (!okPass) {
+    await recordUserLogin(c, email, 0, 'failed', 'invalid_credentials');
+    throw new ApiError(401, 'error.login_invalid');
   }
 
   if (user.totp_enabled_at) {
     const jti = uuid();
-    const exp = Math.floor(Date.now() / 1000) + 600;
+    const exp = Math.floor(Date.now() / 1000) + 300;
     const challengeToken = await signJwt(
       {
         user_id: rowInt(user.id),
         jti,
         purpose: 'login',
         remember_me: Boolean(body.remember_me),
+        login_source: 'web',
         typ: '2fa_challenge',
         iat: Math.floor(Date.now() / 1000),
         exp,
       },
       serverConfig(c.env).userJwtSecret,
     );
-    await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify({ fails: 0, revoked: false }), 600);
+    await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify({ fails: 0, revoked: false }), 300);
     await recordUserLogin(c, email, rowInt(user.id), 'success', 'password_ok_2fa_pending');
     return ok(c, {
       requires_totp: true,
@@ -358,6 +386,12 @@ async function consumeRecoveryCode(c: Ctx, userId: number, rawCodes: string, cod
   return false;
 }
 
+function challengeLoginSource(claims: Record<string, unknown>): string {
+  const raw = String(claims.login_source ?? '').trim().toLowerCase();
+  if (raw === 'google' || raw === 'telegram') return raw;
+  return 'web';
+}
+
 export async function userVerify2FA(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const challengeToken = String(body.challenge_token ?? '').trim();
@@ -367,44 +401,48 @@ export async function userVerify2FA(c: Ctx): Promise<Response> {
   if (!code && !recoveryCode) throw badRequest('error.totp_code_required');
   const claims = await verifyJwt(challengeToken, serverConfig(c.env).userJwtSecret);
   if (!claims || claims.typ !== '2fa_challenge' || claims.purpose !== 'login' || !claims.user_id || !claims.jti) {
-    throw badRequest('error.totp_challenge_invalid');
+    await recordUserLogin(c, '', 0, 'failed', 'challenge_invalid');
+    throw new ApiError(401, 'error.totp_challenge_invalid');
   }
   const jti = String(claims.jti);
+  const source = challengeLoginSource(claims as unknown as Record<string, unknown>);
   const stateRaw = await c.cache.get(`2fa:user:challenge:${jti}`);
   const state = stateRaw ? JSON.parse(stateRaw) : { fails: 0, revoked: false };
-  if (state.revoked) throw badRequest('error.totp_challenge_invalid');
-  if (state.fails >= 5) throw badRequest('error.totp_too_many_attempts');
+  if (state.revoked) {
+    await recordUserLogin(c, '', Number(claims.user_id), 'failed', 'challenge_invalid', source);
+    throw new ApiError(401, 'error.totp_challenge_invalid');
+  }
   const user = await findUserById(c.db, Number(claims.user_id));
   if (!user) throw unauthorized('error.token_invalid');
   if (rowString(user.status).toLowerCase() !== 'active') throw unauthorized('error.user_disabled');
 
   let verified = false;
+  let failReason = 'invalid_totp_code';
   if (recoveryCode) {
     verified = await consumeRecoveryCode(c, rowInt(user.id), rowString(user.recovery_codes), recoveryCode);
-    if (!verified) {
-      state.fails += 1;
-      await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify(state), 600);
-      await recordUserLogin(c, rowString(user.email), rowInt(user.id), 'failed', 'invalid_recovery_code');
-      throw badRequest('error.recovery_code_invalid');
-    }
+    failReason = 'invalid_recovery_code';
   } else {
     const secret = await decryptSecret(serverConfig(c.env).appSecretKey, rowString(user.totp_secret));
     verified = await verifyTotp(secret, code);
-    if (!verified) {
-      state.fails += 1;
-      await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify(state), 600);
-      await recordUserLogin(c, rowString(user.email), rowInt(user.id), 'failed', 'invalid_totp_code');
-      throw badRequest('error.totp_code_invalid');
-    }
   }
-  await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 600);
+  if (!verified) {
+    state.fails = Number(state.fails ?? 0) + 1;
+    await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify(state), 300);
+    await recordUserLogin(c, rowString(user.email), rowInt(user.id), 'failed', failReason, source);
+    if (state.fails >= 5) {
+      await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 300);
+      throw new ApiError(401, 'error.totp_too_many_attempts');
+    }
+    throw new ApiError(401, recoveryCode ? 'error.recovery_code_invalid' : 'error.totp_code_invalid');
+  }
+  await c.cache.set(`2fa:user:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 300);
   const { token, expiresAt } = await issueUserToken(
     c,
     { id: rowInt(user.id), email: rowString(user.email), token_version: rowInt(user.token_version) },
     { rememberMe: Boolean(claims.remember_me), resellerId: c.reseller?.resellerId ?? 0 },
   );
   await c.db.run('UPDATE users SET last_login_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(user.id)]);
-  await recordUserLogin(c, rowString(user.email), rowInt(user.id), 'success', '');
+  await recordUserLogin(c, rowString(user.email), rowInt(user.id), 'success', '', source);
   return ok(c, {
     requires_totp: false,
     user: {
@@ -423,12 +461,21 @@ export async function userSendVerifyCode(c: Ctx): Promise<Response> {
   const reg = await getRegistrationConfig(c.db);
   if (!reg.email_verification_enabled) throw forbidden('error.email_verification_disabled');
   const purpose = String(body.purpose ?? '').trim().toLowerCase();
-  if (!['register', 'reset', 'change_email_old', 'change_email_new'].includes(purpose)) {
+  if (!['register', 'reset', 'telegram_bind'].includes(purpose)) {
     throw badRequest('error.verify_purpose_invalid');
   }
   if (purpose === 'register' && !reg.registration_enabled) throw forbidden('error.registration_disabled');
+  if (purpose === 'register') await verifyCaptcha(c, 'register_send_code', body.captcha_payload);
+  if (purpose === 'reset') await verifyCaptcha(c, 'reset_send_code', body.captcha_payload);
   const email = normalizeEmail(body.email);
+  let locale: Locale = c.locale;
   if (purpose === 'register') {
+    if (reg.invite_only_enabled) {
+      const inviteCode = String(body.invite_code ?? '').trim().toUpperCase();
+      if (!inviteCode) throw badRequest('error.invite_code_required');
+      const invite = await c.db.get<Record<string, unknown>>('SELECT * FROM invite_codes WHERE code = ?', [inviteCode]);
+      if (!invite || !inviteCodeUsable(invite)) throw badRequest('error.invite_code_invalid');
+    }
     if (reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
       const domain = email.split('@')[1] || '';
       if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
@@ -439,10 +486,16 @@ export async function userSendVerifyCode(c: Ctx): Promise<Response> {
   if (purpose === 'reset') {
     const user = await findUserByEmail(c.db, email);
     if (!user) throw notFound('error.user_not_found');
+    if (rowString(user.locale).trim()) locale = rowString(user.locale).trim() as Locale;
   }
-  if (purpose === 'register') await verifyCaptcha(c, 'register_send_code', body.captcha_payload);
-  if (purpose === 'reset') await verifyCaptcha(c, 'reset_send_code', body.captcha_payload);
-  await sendVerifyCode(c, email, purpose, c.locale);
+  if (purpose === 'telegram_bind') {
+    const tg = await getTelegramAuthConfig(c.db);
+    if (!parseBool(tg.enabled, false)) throw forbidden('error.telegram_auth_disabled');
+    const user = await findUserByEmail(c.db, email);
+    if (!user) throw notFound('error.user_not_found');
+    if (rowString(user.locale).trim()) locale = rowString(user.locale).trim() as Locale;
+  }
+  await sendVerifyCode(c, email, purpose, locale);
   return ok(c, { sent: true });
 }
 
@@ -549,23 +602,28 @@ export async function userUpdateProfile(c: Ctx): Promise<Response> {
 }
 
 export async function userLoginLogs(c: Ctx): Promise<Response> {
-  const rows = await c.db.all<Record<string, unknown>>(
-    'SELECT * FROM user_login_logs WHERE user_id = ? ORDER BY id DESC LIMIT 50',
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
+  const countRow = await c.db.get<{ total: unknown }>(
+    'SELECT COUNT(*) AS total FROM user_login_logs WHERE user_id = ?',
     [c.user!.userId],
   );
-  return ok(
+  const total = rowInt(countRow?.total);
+  const rows = await c.db.all<Record<string, unknown>>(
+    'SELECT * FROM user_login_logs WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
+    [c.user!.userId, pageSize, offset],
+  );
+  return okPage(
     c,
     rows.map((r) => ({
       id: rowInt(r.id),
-      user_id: rowInt(r.user_id),
       email: rowString(r.email),
       status: rowString(r.status),
-      fail_reason: rowString(r.fail_reason),
       client_ip: rowString(r.client_ip),
       user_agent: rowString(r.user_agent),
       login_source: rowString(r.login_source),
       created_at: rowTime(r.created_at),
     })),
+    buildPagination(page, pageSize, total),
   );
 }
 
@@ -588,6 +646,10 @@ async function totpStatus(c: Ctx, subject: TotpSubject) {
   };
 }
 
+function totpEnableFailKey(subject: TotpSubject): string {
+  return `2fa:${subject.table === 'users' ? 'user' : 'admin'}:enable:${subject.id}:fails`;
+}
+
 async function totpSetup(c: Ctx, subject: TotpSubject) {
   if (subject.row.totp_enabled_at) throw badRequest('error.totp_already_enabled');
   const cfg = serverConfig(c.env);
@@ -599,6 +661,7 @@ async function totpSetup(c: Ctx, subject: TotpSubject) {
     expiresAt,
     subject.id,
   ]);
+  await c.cache.delete(totpEnableFailKey(subject));
   return { secret, otpauth_url: totpOtpauthUrl(cfg.totpIssuer, subject.accountName, secret), expires_at: expiresAt };
 }
 
@@ -619,15 +682,34 @@ async function totpEnable(c: Ctx, subject: TotpSubject, code: string) {
   const pending = rowString(subject.row.totp_pending_secret);
   const pendingExp = rowTime(subject.row.totp_pending_expires_at);
   if (!pending || !pendingExp || new Date(pendingExp).getTime() < Date.now()) throw badRequest('error.totp_pending_expired');
+  const failKey = totpEnableFailKey(subject);
+  const failsRaw = await c.cache.get(failKey);
+  const fails = Number(failsRaw || 0) || 0;
+  if (fails >= 5) {
+    await c.db.run(`UPDATE ${subject.table} SET totp_pending_secret = '', totp_pending_expires_at = NULL WHERE id = ?`, [subject.id]);
+    await c.cache.delete(failKey);
+    throw badRequest('error.totp_too_many_attempts');
+  }
   const secret = await decryptSecret(serverConfig(c.env).appSecretKey, pending);
-  if (!(await verifyTotp(secret, code))) throw badRequest('error.totp_code_invalid');
+  if (!(await verifyTotp(secret, code))) {
+    await c.cache.set(failKey, String(fails + 1), 600);
+    throw badRequest('error.totp_code_invalid');
+  }
   const encrypted = await encryptSecret(serverConfig(c.env).appSecretKey, secret);
   const { plain, json } = await generateRecoveryCodes(10);
   const now = new Date().toISOString();
-  await c.db.run(
-    `UPDATE ${subject.table} SET totp_secret = ?, totp_enabled_at = ?, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = ?, updated_at = ? WHERE id = ?`,
-    [encrypted, now, json, now, subject.id],
-  );
+  if (subject.table === 'users') {
+    await c.db.run(
+      `UPDATE users SET totp_secret = ?, totp_enabled_at = ?, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = ?, token_version = token_version + 1, token_invalid_before = ?, updated_at = ? WHERE id = ?`,
+      [encrypted, now, json, now, now, subject.id],
+    );
+  } else {
+    await c.db.run(
+      `UPDATE admins SET totp_secret = ?, totp_enabled_at = ?, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = ?, updated_at = ? WHERE id = ?`,
+      [encrypted, now, json, now, subject.id],
+    );
+  }
+  await c.cache.delete(failKey);
   return { enabled_at: now, recovery_codes: plain };
 }
 
@@ -649,9 +731,10 @@ async function totpDisable(c: Ctx, subject: TotpSubject, code: string, recoveryC
     const secret = await decryptSecret(serverConfig(c.env).appSecretKey, rowString(subject.row.totp_secret));
     if (!(await verifyTotp(secret, code))) throw badRequest('error.totp_code_invalid');
   }
+  const now = new Date().toISOString();
   await c.db.run(
-    `UPDATE ${subject.table} SET totp_secret = '', totp_enabled_at = NULL, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = '', updated_at = ? WHERE id = ?`,
-    [new Date().toISOString(), subject.id],
+    `UPDATE ${subject.table} SET totp_secret = '', totp_enabled_at = NULL, totp_pending_secret = '', totp_pending_expires_at = NULL, recovery_codes = '', token_version = token_version + 1, token_invalid_before = ?, updated_at = ? WHERE id = ?`,
+    [now, now, subject.id],
   );
 }
 
@@ -706,7 +789,7 @@ export async function adminLogin(c: Ctx): Promise<Response> {
   }
   if (admin.totp_enabled_at) {
     const jti = uuid();
-    const exp = Math.floor(Date.now() / 1000) + 600;
+    const exp = Math.floor(Date.now() / 1000) + 300;
     const challengeToken = await signJwt(
       {
         admin_id: rowInt(admin.id),
@@ -718,7 +801,7 @@ export async function adminLogin(c: Ctx): Promise<Response> {
       },
       serverConfig(c.env).jwtSecret,
     );
-    await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify({ fails: 0, revoked: false }), 600);
+    await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify({ fails: 0, revoked: false }), 300);
     await recordAdminLogin(c, rowInt(admin.id), username, 'login_password', 'success', '');
     return ok(c, {
       requires_totp: true,
@@ -750,15 +833,15 @@ export async function adminVerify2FA(c: Ctx): Promise<Response> {
   if (!code && !recoveryCode) throw badRequest('error.totp_code_required');
   const claims = await verifyJwt(challengeToken, serverConfig(c.env).jwtSecret);
   if (!claims || claims.typ !== '2fa_challenge' || claims.purpose !== '2fa' || !claims.admin_id || !claims.jti) {
-    throw badRequest('error.totp_challenge_invalid');
+    throw new ApiError(401, 'error.totp_challenge_invalid');
   }
   const jti = String(claims.jti);
   const stateRaw = await c.cache.get(`2fa:admin:challenge:${jti}`);
   const state = stateRaw ? JSON.parse(stateRaw) : { fails: 0, revoked: false };
-  if (state.revoked) throw badRequest('error.totp_challenge_invalid');
-  if (state.fails >= 5) throw badRequest('error.totp_too_many_attempts');
+  if (state.revoked) throw new ApiError(401, 'error.totp_challenge_invalid');
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [Number(claims.admin_id)]);
   if (!admin) throw unauthorized('error.token_invalid');
+  const event = recoveryCode ? 'login_recovery_code' : 'login_2fa_verify';
   let verified = false;
   if (recoveryCode) {
     const entries = rowJson<Array<{ hash: string; used_at?: string | null }>>(admin.recovery_codes, []);
@@ -772,30 +855,35 @@ export async function adminVerify2FA(c: Ctx): Promise<Response> {
         break;
       }
     }
-    if (!verified) {
-      state.fails += 1;
-      await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify(state), 600);
-      await recordAdminLogin(c, rowInt(admin.id), rowString(admin.username), 'login_recovery_code', 'failed', 'invalid_recovery_code');
-      throw badRequest('error.recovery_code_invalid');
-    }
   } else {
     const secret = await decryptSecret(serverConfig(c.env).appSecretKey, rowString(admin.totp_secret));
     verified = await verifyTotp(secret, code);
-    if (!verified) {
-      state.fails += 1;
-      await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify(state), 600);
-      await recordAdminLogin(c, rowInt(admin.id), rowString(admin.username), 'login_2fa_verify', 'failed', 'invalid_totp_code');
-      throw badRequest('error.totp_code_invalid');
-    }
   }
-  await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 600);
+  if (!verified) {
+    state.fails = Number(state.fails ?? 0) + 1;
+    await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify(state), 300);
+    await recordAdminLogin(
+      c,
+      rowInt(admin.id),
+      rowString(admin.username),
+      event,
+      'failed',
+      recoveryCode ? 'invalid_recovery_code' : 'invalid_totp_code',
+    );
+    if (state.fails >= 5) {
+      await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 300);
+      throw new ApiError(401, 'error.totp_too_many_attempts');
+    }
+    throw new ApiError(401, recoveryCode ? 'error.recovery_code_invalid' : 'error.totp_code_invalid');
+  }
+  await c.cache.set(`2fa:admin:challenge:${jti}`, JSON.stringify({ ...state, revoked: true }), 300);
   const { token, expiresAt } = await issueAdminToken(c, {
     id: rowInt(admin.id),
     username: rowString(admin.username),
     token_version: rowInt(admin.token_version),
   });
   await c.db.run('UPDATE admins SET last_login_at = ? WHERE id = ?', [new Date().toISOString(), rowInt(admin.id)]);
-  await recordAdminLogin(c, rowInt(admin.id), rowString(admin.username), 'login_2fa_verify', 'success', '');
+  await recordAdminLogin(c, rowInt(admin.id), rowString(admin.username), event, 'success', '');
   return ok(c, {
     requires_totp: false,
     token,
@@ -826,10 +914,11 @@ export async function adminChangePassword(c: Ctx): Promise<Response> {
   const weak = validatePassword(newPassword);
   if (weak) throw new ApiError(400, weak);
   const hash = await hashPassword(newPassword);
-  await c.db.run('UPDATE admins SET password_hash = ?, token_version = token_version + 1 WHERE id = ?', [
-    hash,
-    rowInt(admin.id),
-  ]);
+  const now = new Date().toISOString();
+  await c.db.run(
+    'UPDATE admins SET password_hash = ?, token_version = token_version + 1, token_invalid_before = ?, updated_at = ? WHERE id = ?',
+    [hash, now, now, rowInt(admin.id)],
+  );
   return ok(c, null);
 }
 
@@ -838,39 +927,41 @@ export async function adminAuthzMe(c: Ctx): Promise<Response> {
   if (!admin) throw unauthorized('error.token_invalid');
   const adminId = rowInt(admin.id);
   const isSuper = rowBool(admin.is_super);
-  const groupRows = await c.db.all<Record<string, unknown>>(`SELECT v0, v1 FROM casbin_rule WHERE ptype = 'g'`);
-  const policyRows = await c.db.all<Record<string, unknown>>(`SELECT v0, v1, v2 FROM casbin_rule WHERE ptype = 'p'`);
-  const roles = new Set<string>();
-  const queue = [`admin:${adminId}`];
-  const visited = new Set<string>(queue);
-  while (queue.length) {
-    const cur = queue.shift()!;
-    for (const g of groupRows) {
-      if (rowString(g.v0) !== cur) continue;
-      const role = rowString(g.v1);
-      if (!role || role === 'role:__anchor__' || visited.has(role)) continue;
-      visited.add(role);
-      queue.push(role);
-      if (role.startsWith('role:')) roles.add(role.slice(5));
-    }
-  }
-  const subjects = new Set<string>([`admin:${adminId}`, ...[...roles].map((r) => `role:${r}`)]);
+  const subject = `admin:${adminId}`;
+  const groupRows = await c.db.all<Record<string, unknown>>(
+    `SELECT v1 FROM casbin_rule WHERE ptype = 'g' AND v0 = ?`,
+    [subject],
+  );
+  const roles = groupRows
+    .map((g) => rowString(g.v1))
+    .filter((r) => r.startsWith('role:') && r !== 'role:__anchor__')
+    .sort();
+  const uniqueRoles = [...new Set(roles)];
+  const subjects = [subject, ...uniqueRoles];
+  const policyRows = await c.db.all<Record<string, unknown>>(
+    `SELECT v0, v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 IN (${subjects.map(() => '?').join(',')})`,
+    subjects,
+  );
   const policies: Array<{ subject: string; object: string; action: string }> = [];
   const seen = new Set<string>();
   for (const p of policyRows) {
-    const subject = rowString(p.v0);
-    if (!subjects.has(subject)) continue;
+    const pSubject = rowString(p.v0);
     const object = rowString(p.v1);
-    const action = rowString(p.v2);
-    const key = `${subject}|${object}|${action}`;
+    const action = rowString(p.v2).toUpperCase();
+    const key = `${pSubject}|${object}|${action}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    policies.push({ subject, object, action });
+    policies.push({ subject: pSubject, object, action });
   }
+  policies.sort((a, b) => {
+    if (a.subject !== b.subject) return a.subject < b.subject ? -1 : 1;
+    if (a.object !== b.object) return a.object < b.object ? -1 : 1;
+    return a.action < b.action ? -1 : a.action > b.action ? 1 : 0;
+  });
   return ok(c, {
     admin_id: adminId,
     is_super: isSuper,
-    roles: [...roles],
+    roles: uniqueRoles,
     policies,
   });
 }
@@ -939,12 +1030,28 @@ export function registerAuthRoutes(router: Router): void {
   router.get('/api/v1/admin/authz/me', adminAuthzMe, [requireAdmin()]);
 
   router.get('/api/v1/admin/2fa/status', async (c) => ok(c, await totpStatus(c, await adminTotpSubject(c))), [requireAdmin()]);
-  router.post('/api/v1/admin/2fa/setup', async (c) => ok(c, await totpSetup(c, await adminTotpSubject(c))), [requireAdmin()]);
+  router.post(
+    '/api/v1/admin/2fa/setup',
+    async (c) => {
+      const res = await totpSetup(c, await adminTotpSubject(c));
+      await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_setup', 'success', '');
+      return ok(c, res);
+    },
+    [requireAdmin()],
+  );
   router.post(
     '/api/v1/admin/2fa/enable',
     async (c) => {
       const body = await readJson<any>(c);
-      const res = await totpEnable(c, await adminTotpSubject(c), String(body.code ?? ''));
+      let res: { enabled_at: string; recovery_codes: string[] };
+      try {
+        res = await totpEnable(c, await adminTotpSubject(c), String(body.code ?? ''));
+      } catch (err) {
+        const reason = totpFailReason(err);
+        if (reason) await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_enabled', 'failed', reason);
+        throw err;
+      }
+      await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_enabled', 'success', '');
       const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ?', [c.admin!.adminId]);
       const { token, expiresAt } = await issueAdminToken(c, {
         id: rowInt(admin!.id),
@@ -962,7 +1069,14 @@ export function registerAuthRoutes(router: Router): void {
       const code = String(body.code ?? '');
       const recovery = String(body.recovery_code ?? '');
       if (!code && !recovery) throw badRequest('error.totp_code_required');
-      await totpDisable(c, await adminTotpSubject(c), code, recovery);
+      try {
+        await totpDisable(c, await adminTotpSubject(c), code, recovery);
+      } catch (err) {
+        const reason = totpFailReason(err);
+        if (reason) await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_disabled', 'failed', reason);
+        throw err;
+      }
+      await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, '2fa_disabled', 'success', '');
       return ok(c, null);
     },
     [requireAdmin()],
@@ -971,11 +1085,37 @@ export function registerAuthRoutes(router: Router): void {
     '/api/v1/admin/2fa/recovery-codes/regenerate',
     async (c) => {
       const body = await readJson<any>(c);
-      const codes = await totpRegenerate(c, await adminTotpSubject(c), String(body.code ?? ''));
+      let codes: string[];
+      try {
+        codes = await totpRegenerate(c, await adminTotpSubject(c), String(body.code ?? ''));
+      } catch (err) {
+        const reason = totpFailReason(err);
+        if (reason) await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, 'recovery_regenerated', 'failed', reason);
+        throw err;
+      }
+      await recordAdminLogin(c, c.admin!.adminId, c.admin!.username, 'recovery_regenerated', 'success', '');
       return ok(c, { recovery_codes: codes });
     },
     [requireAdmin()],
   );
+}
+
+function totpFailReason(err: unknown): string {
+  if (!(err instanceof ApiError)) return '';
+  switch (err.message) {
+    case 'error.totp_already_enabled':
+      return 'already_enabled';
+    case 'error.totp_pending_expired':
+      return 'pending_expired';
+    case 'error.totp_code_invalid':
+      return 'invalid_totp_code';
+    case 'error.recovery_code_invalid':
+      return 'invalid_recovery_code';
+    case 'error.totp_too_many_attempts':
+      return 'too_many_attempts';
+    default:
+      return '';
+  }
 }
 
 function rowBool(v: unknown): boolean {

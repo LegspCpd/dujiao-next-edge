@@ -221,7 +221,7 @@ export async function adminDeleteCategory(c: Ctx): Promise<Response> {
 // ---------- Products ----------
 
 export async function adminListProducts(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
   const categoryId = q(c, 'category_id').trim();
@@ -614,7 +614,7 @@ export async function adminQuickUpdateProduct(c: Ctx): Promise<Response> {
   for (const [key, col] of Object.entries(allowed)) {
     if (body[key] === undefined) continue;
     sets.push(`${col} = ?`);
-    params.push(typeof body[key] === 'boolean' ? (body[key] ? 1 : 0) : body[key]);
+    params.push(body[key]);
   }
   if (body.payment_channel_ids !== undefined) {
     sets.push('payment_channel_ids = ?');

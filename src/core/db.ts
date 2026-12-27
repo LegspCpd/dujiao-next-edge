@@ -10,24 +10,30 @@ export interface RunResult {
   lastId: number;
 }
 
-export interface Tx {
+export interface Queryable {
   run(sql: string, params?: unknown[]): Promise<RunResult>;
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
+}
+
+export interface Tx extends Queryable {
   /** Append an assertion that aborts (rolls back) the transaction when conditionSql is false. */
   guard(conditionSql: string): Promise<void> | void;
 }
 
-export interface Db {
+export interface Db extends Queryable {
   dialect: Dialect;
-  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
-  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | null>;
-  run(sql: string, params?: unknown[]): Promise<RunResult>;
   batch(statements: SqlStatement[]): Promise<RunResult[]>;
   tx<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
   exec(sql: string): Promise<void>;
   /** Allocate a monotonically increasing integer id for a table/sequence name. */
   nextId(name: string): Promise<number>;
+}
+
+/** True when an error came from a `tx.guard` assertion failing (SQLite CHECK or Postgres RAISE). */
+export function isTxGuardError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /tx_guard_failed|CHECK constraint failed/i.test(msg);
 }
 
 export class DbError extends Error {

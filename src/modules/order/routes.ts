@@ -1,7 +1,7 @@
 import { optionalUser, requireUser } from '../../core/auth';
 import { verifyCaptcha } from '../../core/captcha';
 import { base64UrlDecode, fromUtf8 } from '../../core/crypto';
-import { rowInt, type Db } from '../../core/db';
+import { rowInt, rowTime, type Db } from '../../core/db';
 import {
   ApiError,
   badRequest,
@@ -16,7 +16,7 @@ import {
   type Ctx,
   type Router,
 } from '../../core/http';
-import { parseMoney } from '../../core/money';
+import { formatMoney, parseMoney } from '../../core/money';
 import { getAvailableChannels } from '../payment/channels';
 import { createPayment, extractCryptoWalletInfo } from '../payment/service';
 import { tenantFromCtx } from '../reseller/tenant';
@@ -53,10 +53,29 @@ function parseManualFormData(raw: unknown): Record<string, unknown> | undefined 
 }
 
 async function enrichDetail(db: Db, order: OrderEntity): Promise<Record<string, unknown>> {
-  const detail = orderDetail(order);
+  const detail = orderDetail(order, true);
   const allItems = order.children.length ? order.children.flatMap((c) => c.items) : order.items;
   const allowed = await allowedChannelIdsForItems(db, allItems);
   if (allowed && allowed.length) detail.allowed_payment_channel_ids = allowed;
+  const status = String(detail.status ?? '').trim().toLowerCase();
+  if (status === 'refunded' || status === 'partially_refunded') {
+    const ids = [order.id, ...order.children.map((c) => c.id)].filter((id) => id > 0);
+    if (ids.length) {
+      const records = await db.all<Record<string, unknown>>(
+        `SELECT * FROM order_refund_records WHERE deleted_at IS NULL AND order_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC, id DESC`,
+        ids,
+      );
+      if (records.length) {
+        detail.refund_records = records.map((r) => ({
+          type: String(r.type ?? '').trim(),
+          amount: formatMoney(parseMoney(r.amount)),
+          currency: String(r.currency ?? '').trim(),
+          remark: String(r.remark ?? '').trim(),
+          created_at: rowTime(r.created_at),
+        }));
+      }
+    }
+  }
   return detail;
 }
 
@@ -83,7 +102,7 @@ function guestCredentials(c: Ctx): { email: string; password: string } {
 // ---------- User handlers ----------
 
 export async function listUserOrders(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { orders, total } = await listOrdersByUser(c.db, {
     userId: c.user!.userId,
     status: q(c, 'status').trim(),
@@ -300,7 +319,7 @@ export async function listGuestOrders(c: Ctx): Promise<Response> {
       throw err;
     }
   }
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { orders, total } = await listOrdersByGuest(c.db, c.env, email, password, page, pageSize, tenantFromCtx(c));
   return okPage(c, orders.map(orderSummary), buildPagination(page, pageSize, total));
 }

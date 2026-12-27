@@ -1,4 +1,4 @@
-import { rowInt, rowString, rowTime, type Db, type Tx } from '../../core/db';
+import { isTxGuardError, rowInt, rowString, rowTime, type Db, type Tx } from '../../core/db';
 import { ApiError } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 
@@ -83,25 +83,31 @@ export interface WalletCreditInput {
   rechargeOrderId?: number | null;
   operatorAdminId?: number | null;
   txnId?: number;
+  paymentFeeRefunded?: boolean;
+  paymentFeeRefundedAmount?: bigint;
 }
 
-export async function creditWalletInTx(
-  tx: Tx,
-  balanceBefore: bigint,
-  input: WalletCreditInput,
-  nowIso: string,
-): Promise<{ balanceBefore: bigint; balanceAfter: bigint }> {
-  const balanceAfter = balanceBefore + input.amount;
-  await tx.run(
-    `UPDATE wallet_accounts SET balance = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
-    [formatMoney(balanceAfter), nowIso, input.userId],
-  );
-  await tx.guard(`(SELECT balance FROM wallet_accounts WHERE user_id = ${input.userId} AND deleted_at IS NULL) = ${formatMoney(balanceAfter)}`);
+/**
+ * Credit a wallet inside the caller's transaction.
+ *
+ * The balance is incremented atomically (`balance = balance + ?`) and the transaction row derives
+ * `balance_before`/`balance_after` from the updated account row in the same batch, so concurrent
+ * credits/debits can never lose an update. The guard only verifies the transaction row was written
+ * (i.e. the account exists).
+ */
+export async function creditWalletInTx(tx: Tx, input: WalletCreditInput, nowIso: string): Promise<void> {
   const txnId = input.txnId ?? 0;
+  if (!txnId) throw new Error('wallet_txn_id_required');
+  const amount = formatMoney(input.amount);
+  await tx.run(
+    `UPDATE wallet_accounts SET balance = balance + ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
+    [amount, nowIso, input.userId],
+  );
   await tx.run(
     `INSERT INTO wallet_transactions (id, user_id, operator_admin_id, order_id, recharge_order_id, type, direction, amount,
-      balance_before, balance_after, currency, reference, remark, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'in', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      balance_before, balance_after, payment_fee_refunded, payment_fee_refunded_amount, currency, reference, remark, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, ?, 'in', ?, balance - ?, balance, ?, ?, ?, ?, ?, ?, ?
+     FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL`,
     [
       txnId,
       input.userId,
@@ -109,37 +115,38 @@ export async function creditWalletInTx(
       input.orderId ?? null,
       input.rechargeOrderId ?? null,
       input.type,
-      formatMoney(input.amount),
-      formatMoney(balanceBefore),
-      formatMoney(balanceAfter),
+      amount,
+      amount,
+      input.paymentFeeRefunded ?? false,
+      formatMoney(input.paymentFeeRefundedAmount ?? 0n),
       input.currency || 'CNY',
       input.reference,
       input.remark,
       nowIso,
       nowIso,
+      input.userId,
     ],
   );
-  return { balanceBefore, balanceAfter };
+  await tx.guard(`(SELECT COUNT(*) FROM wallet_transactions WHERE id = ${txnId}) = 1`);
 }
 
-export async function debitWalletInTx(
-  tx: Tx,
-  balanceBefore: bigint,
-  input: WalletCreditInput,
-  nowIso: string,
-): Promise<{ balanceBefore: bigint; balanceAfter: bigint }> {
-  if (balanceBefore < input.amount) throw new ApiError(400, 'error.insufficient_balance');
-  const balanceAfter = balanceBefore - input.amount;
-  await tx.run(
-    `UPDATE wallet_accounts SET balance = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL AND balance >= ?`,
-    [formatMoney(balanceAfter), nowIso, input.userId, formatMoney(input.amount)],
-  );
-  await tx.guard(`(SELECT balance FROM wallet_accounts WHERE user_id = ${input.userId} AND deleted_at IS NULL) = ${formatMoney(balanceAfter)}`);
+/**
+ * Debit a wallet inside the caller's transaction.
+ *
+ * The transaction row is inserted conditionally only when the account balance covers the amount,
+ * then a guard aborts (rolls back) the transaction when the claim failed, and only then the balance
+ * is decremented atomically. Callers should translate a guard failure to `error.insufficient_balance`
+ * (or their domain-specific error) after re-checking the account.
+ */
+export async function debitWalletInTx(tx: Tx, input: WalletCreditInput, nowIso: string): Promise<void> {
   const txnId = input.txnId ?? 0;
+  if (!txnId) throw new Error('wallet_txn_id_required');
+  const amount = formatMoney(input.amount);
   await tx.run(
     `INSERT INTO wallet_transactions (id, user_id, operator_admin_id, order_id, recharge_order_id, type, direction, amount,
-      balance_before, balance_after, currency, reference, remark, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'out', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      balance_before, balance_after, payment_fee_refunded, payment_fee_refunded_amount, currency, reference, remark, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, ?, 'out', ?, balance, balance - ?, ?, ?, ?, ?, ?, ?, ?
+     FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL AND balance >= ?`,
     [
       txnId,
       input.userId,
@@ -147,64 +154,62 @@ export async function debitWalletInTx(
       input.orderId ?? null,
       input.rechargeOrderId ?? null,
       input.type,
-      formatMoney(input.amount),
-      formatMoney(balanceBefore),
-      formatMoney(balanceAfter),
+      amount,
+      amount,
+      input.paymentFeeRefunded ?? false,
+      formatMoney(input.paymentFeeRefundedAmount ?? 0n),
       input.currency || 'CNY',
       input.reference,
       input.remark,
       nowIso,
       nowIso,
+      input.userId,
+      amount,
     ],
   );
-  return { balanceBefore, balanceAfter };
+  await tx.guard(`(SELECT COUNT(*) FROM wallet_transactions WHERE id = ${txnId}) = 1`);
+  await tx.run(
+    `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
+    [amount, nowIso, input.userId],
+  );
 }
 
 export async function findWalletTransactionByReference(db: Db, reference: string): Promise<Record<string, unknown> | null> {
   return db.get<Record<string, unknown>>('SELECT * FROM wallet_transactions WHERE reference = ? AND deleted_at IS NULL', [reference]);
 }
 
-export async function creditWalletDirect(
-  db: Db,
-  input: WalletCreditInput,
-): Promise<{ balanceBefore: bigint; balanceAfter: bigint }> {
+export async function creditWalletDirect(db: Db, input: WalletCreditInput): Promise<void> {
   const existing = await findWalletTransactionByReference(db, input.reference);
-  if (existing) {
-    return {
-      balanceBefore: parseMoney(existing.balance_before),
-      balanceAfter: parseMoney(existing.balance_after),
-    };
-  }
-  const account = await ensureWalletAccount(db, input.userId);
-  const before = parseMoney(account.balance);
+  if (existing) return;
+  await ensureWalletAccount(db, input.userId);
   const nowIso = new Date().toISOString();
   const txnId = await db.nextId('wallet_transactions');
-  let result = { balanceBefore: before, balanceAfter: before };
-  await db.tx(async (tx) => {
-    result = await creditWalletInTx(tx, before, { ...input, txnId }, nowIso);
-  });
-  return result;
+  try {
+    await db.tx(async (tx) => {
+      await creditWalletInTx(tx, { ...input, txnId }, nowIso);
+    });
+  } catch (err) {
+    const again = await findWalletTransactionByReference(db, input.reference);
+    if (again) return;
+    throw err;
+  }
 }
 
-export async function debitWalletDirect(
-  db: Db,
-  input: WalletCreditInput,
-): Promise<{ balanceBefore: bigint; balanceAfter: bigint }> {
+export async function debitWalletDirect(db: Db, input: WalletCreditInput): Promise<void> {
   const existing = await findWalletTransactionByReference(db, input.reference);
-  if (existing) {
-    return {
-      balanceBefore: parseMoney(existing.balance_before),
-      balanceAfter: parseMoney(existing.balance_after),
-    };
-  }
-  const account = await ensureWalletAccount(db, input.userId);
-  const before = parseMoney(account.balance);
-  if (before < input.amount) throw new ApiError(400, 'error.insufficient_balance');
+  if (existing) return;
+  await ensureWalletAccount(db, input.userId);
   const nowIso = new Date().toISOString();
   const txnId = await db.nextId('wallet_transactions');
-  let result = { balanceBefore: before, balanceAfter: before };
-  await db.tx(async (tx) => {
-    result = await debitWalletInTx(tx, before, { ...input, txnId }, nowIso);
-  });
-  return result;
+  try {
+    await db.tx(async (tx) => {
+      await debitWalletInTx(tx, { ...input, txnId }, nowIso);
+    });
+  } catch (err) {
+    if (isTxGuardError(err)) {
+      const account = await ensureWalletAccount(db, input.userId);
+      if (parseMoney(account.balance) < input.amount) throw new ApiError(400, 'error.insufficient_balance');
+    }
+    throw err;
+  }
 }

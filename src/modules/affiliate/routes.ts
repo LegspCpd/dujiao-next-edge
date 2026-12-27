@@ -60,13 +60,13 @@ export async function userAffiliateProductRates(c: Ctx): Promise<Response> {
 }
 
 export async function userListAffiliateCommissions(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { rows, total } = await listUserCommissions(c.db, c.user!.userId, page, pageSize, q(c, 'status').trim());
   return okPage(c, rows.map(commissionPresenter), buildPagination(page, pageSize, total));
 }
 
 export async function userListAffiliateWithdraws(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { rows, total } = await listUserWithdraws(c.db, c.user!.userId, page, pageSize, q(c, 'status').trim());
   return okPage(c, rows.map(withdrawPresenter), buildPagination(page, pageSize, total));
 }
@@ -87,7 +87,7 @@ export async function userApplyAffiliateWithdraw(c: Ctx): Promise<Response> {
 // ---------- admin ----------
 
 export async function adminListAffiliateUsers(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { rows, total } = await listAdminUsers(c.db, {
     page,
     pageSize,
@@ -123,7 +123,7 @@ export async function adminBatchUpdateAffiliateUserStatus(c: Ctx): Promise<Respo
 }
 
 export async function adminListAffiliateCommissions(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { rows, total } = await listAdminCommissions(c.db, {
     page,
     pageSize,
@@ -136,7 +136,7 @@ export async function adminListAffiliateCommissions(c: Ctx): Promise<Response> {
 }
 
 export async function adminListAffiliateWithdraws(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { rows, total } = await listAdminWithdraws(c.db, {
     page,
     pageSize,

@@ -2,99 +2,13 @@ import { cacheGetJson, cacheSetJson } from '../../core/cache';
 import { rowBool, rowInt, rowJson, rowString, type Db } from '../../core/db';
 import { badRequest, ok, q, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
+import { addLocalDays, formatRfc3339InZone, localDateParts, ReportingRangeError, resolveReportingWindow, tzOffsetMs, zonedMidnightUtc, type ReportingWindow } from '../../core/reporting';
 import { getSetting, SETTING_KEYS } from '../../core/settings';
 
 const PAID_ORDER_STATUSES = ['paid', 'fulfilling', 'partially_delivered', 'partially_refunded', 'delivered', 'completed'];
 const PROCESSING_ORDER_STATUSES = ['paid', 'fulfilling', 'partially_delivered', 'delivered'];
 const PROFIT_ORDER_STATUSES = [...PAID_ORDER_STATUSES, 'refunded'];
-const CUSTOM_MAX_DAYS = 90;
 const DASHBOARD_CACHE_TTL_SECONDS = 45;
-
-interface ReportingWindow {
-  range: string;
-  timezone: string;
-  startAt: Date;
-  endAt: Date;
-}
-
-function localTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
-function isValidTimeZone(tz: string): boolean {
-  if (!tz) return false;
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function tzOffsetMs(date: Date, tz: string): number {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    hourCycle: 'h23',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-  const map: Record<string, number> = {};
-  for (const part of dtf.formatToParts(date)) {
-    if (part.type !== 'literal') map[part.type] = Number(part.value);
-  }
-  const asUtc = Date.UTC(map.year, map.month - 1, map.day, map.hour, map.minute, map.second);
-  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
-}
-
-function localDateParts(date: Date, tz: string): { year: number; month: number; day: number } {
-  const dtf = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
-  const map: Record<string, number> = {};
-  for (const part of dtf.formatToParts(date)) {
-    if (part.type !== 'literal') map[part.type] = Number(part.value);
-  }
-  return { year: map.year, month: map.month, day: map.day };
-}
-
-function zonedMidnightUtc(year: number, month: number, day: number, tz: string): Date {
-  let guess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  for (let i = 0; i < 4; i++) {
-    const offset = tzOffsetMs(new Date(guess), tz);
-    const next = Date.UTC(year, month - 1, day, 0, 0, 0) - offset;
-    if (next === guess) break;
-    guess = next;
-  }
-  return new Date(guess);
-}
-
-function addLocalDays(year: number, month: number, day: number, delta: number): { year: number; month: number; day: number } {
-  const d = new Date(Date.UTC(year, month - 1, day + delta));
-  return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate() };
-}
-
-function formatRfc3339InZone(date: Date, tz: string): string {
-  const offset = tzOffsetMs(date, tz);
-  const local = new Date(date.getTime() + offset);
-  const pad = (n: number, w = 2) => String(n).padStart(w, '0');
-  const y = local.getUTCFullYear();
-  const mo = pad(local.getUTCMonth() + 1);
-  const d = pad(local.getUTCDate());
-  const h = pad(local.getUTCHours());
-  const mi = pad(local.getUTCMinutes());
-  const s = pad(local.getUTCSeconds());
-  const sign = offset >= 0 ? '+' : '-';
-  const abs = Math.abs(offset);
-  const oh = pad(Math.floor(abs / 3600000));
-  const om = pad(Math.floor((abs % 3600000) / 60000));
-  return `${y}-${mo}-${d}T${h}:${mi}:${s}${sign}${oh}:${om}`;
-}
 
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
@@ -115,54 +29,19 @@ function parseQueryBool(c: Ctx, key: string): boolean {
 }
 
 function resolveWindow(c: Ctx): ReportingWindow {
-  const rangeRaw = (q(c, 'range', '7d').trim() || '7d').toLowerCase();
+  const rangeRaw = q(c, 'range', '7d').trim() || '7d';
   const fromRaw = q(c, 'from').trim();
   const toRaw = q(c, 'to').trim();
   const fromDate = fromRaw ? parseRfc3339(fromRaw) : null;
   if (fromRaw && !fromDate) throw badRequest('error.bad_request');
   const toDate = toRaw ? parseRfc3339(toRaw) : null;
   if (toRaw && !toDate) throw badRequest('error.bad_request');
-
-  const tzRaw = q(c, 'tz').trim();
-  let timezone = tzRaw;
-  let tz = localTimeZone();
-  if (timezone) {
-    if (isValidTimeZone(timezone)) tz = timezone;
-    else timezone = '';
+  try {
+    return resolveReportingWindow({ range: rangeRaw, from: fromDate, to: toDate, timezone: q(c, 'tz').trim() });
+  } catch (err) {
+    if (err instanceof ReportingRangeError) throw badRequest('error.bad_request');
+    throw err;
   }
-  if (!timezone) timezone = tz;
-
-  const now = new Date();
-  const local = localDateParts(now, tz);
-  const todayStart = zonedMidnightUtc(local.year, local.month, local.day, tz);
-  const nextDay = addLocalDays(local.year, local.month, local.day, 1);
-  const tomorrowStart = zonedMidnightUtc(nextDay.year, nextDay.month, nextDay.day, tz);
-
-  let startAt: Date;
-  let endAt: Date;
-  if (rangeRaw === 'today') {
-    startAt = todayStart;
-    endAt = tomorrowStart;
-  } else if (rangeRaw === '7d') {
-    const s = addLocalDays(local.year, local.month, local.day, -6);
-    startAt = zonedMidnightUtc(s.year, s.month, s.day, tz);
-    endAt = tomorrowStart;
-  } else if (rangeRaw === '30d') {
-    const s = addLocalDays(local.year, local.month, local.day, -29);
-    startAt = zonedMidnightUtc(s.year, s.month, s.day, tz);
-    endAt = tomorrowStart;
-  } else if (rangeRaw === 'custom') {
-    if (!fromDate || !toDate) throw badRequest('error.bad_request');
-    if (toDate.getTime() < fromDate.getTime() || toDate.getTime() - fromDate.getTime() > CUSTOM_MAX_DAYS * 86400000) {
-      throw badRequest('error.bad_request');
-    }
-    startAt = fromDate;
-    endAt = new Date(toDate.getTime() + 1000);
-  } else {
-    throw badRequest('error.bad_request');
-  }
-  if (endAt.getTime() <= startAt.getTime()) throw badRequest('error.bad_request');
-  return { range: rangeRaw, timezone, startAt, endAt };
 }
 
 function timeRangeSql(dialect: string, column: string, startAt: Date, endAt: Date): { sql: string; params: unknown[] } {

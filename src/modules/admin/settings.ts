@@ -1042,7 +1042,7 @@ export async function adminUpdateNotificationCenter(c: Ctx): Promise<Response> {
 }
 
 export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where: string[] = ['1 = 1'];
   const params: unknown[] = [];
   const channel = q(c, 'channel').trim().toLowerCase();

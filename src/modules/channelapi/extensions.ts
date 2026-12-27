@@ -577,7 +577,6 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
     await ensureWalletAccount(c.db, userId);
     const txnId = await c.db.nextId('wallet_transactions');
     const nowIso = new Date(nowMs).toISOString();
-    let balanceAfter = 0n;
     await c.db.tx(async (tx) => {
       const locked = await tx.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [cardId]);
       const lockedInvalid = validateGiftCardForRedeem(locked, nowMs);
@@ -587,16 +586,14 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
         [userId],
       );
       if (!accountRow) throw new GiftCardRedeemError('gift_card_redeem_failed');
-      const balanceBefore = parseMoney(accountRow.balance);
       await tx.run(
         `UPDATE gift_cards SET status = 'redeemed', redeemed_user_id = ?, redeemed_at = ?, wallet_txn_id = ?, updated_at = ?
          WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
         [userId, nowIso, txnId, nowIso, cardId],
       );
       await tx.guard(`(SELECT status FROM gift_cards WHERE id = ${cardId}) = 'redeemed'`);
-      const credited = await creditWalletInTx(
+      await creditWalletInTx(
         tx,
-        balanceBefore,
         {
           userId,
           amount,
@@ -608,8 +605,9 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
         },
         nowIso,
       );
-      balanceAfter = credited.balanceAfter;
     });
+    const txnRow = await c.db.get<Record<string, unknown>>('SELECT balance_after FROM wallet_transactions WHERE id = ?', [txnId]);
+    const balanceAfter = parseMoney(txnRow?.balance_after ?? 0);
     return channelOk(c, {
       gift_card: {
         id: cardId,

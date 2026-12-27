@@ -58,7 +58,7 @@ export async function runScheduledJobs(db: Db, _cache: Cache, c?: Ctx): Promise<
     try {
       const order = (await attachOrderRelations(db, mapOrderRow(row) as OrderEntity)) as OrderEntity;
       if (order.status !== ORDER_STATUS.pendingPayment) continue;
-      await cancelOrderWithChildren(db, order, true);
+      await cancelOrderWithChildren(db, order, true, 'order_expired_canceled');
       result.expiredOrders += 1;
     } catch (err) {
       console.error('[jobs] cancel expired order failed', rowInt(row.id), err);

@@ -1,4 +1,4 @@
-import { rowBool, rowInt, rowString, type Db } from '../../core/db';
+import { rowBool, rowInt, rowString, type Db, type Queryable } from '../../core/db';
 import { formatMoney, parseMoney } from '../../core/money';
 
 export interface MemberLevelRow {
@@ -32,27 +32,27 @@ function mapLevel(row: Record<string, unknown>): MemberLevelRow {
   };
 }
 
-async function listActiveLevels(db: Db): Promise<MemberLevelRow[]> {
+async function listActiveLevels(db: Queryable): Promise<MemberLevelRow[]> {
   const rows = await db.all<Record<string, unknown>>(
     'SELECT * FROM member_levels WHERE deleted_at IS NULL AND is_active = TRUE ORDER BY sort_order DESC, id ASC',
   );
   return rows.map(mapLevel);
 }
 
-async function getLevelById(db: Db, id: number): Promise<MemberLevelRow | null> {
+async function getLevelById(db: Queryable, id: number): Promise<MemberLevelRow | null> {
   if (!id) return null;
   const row = await db.get<Record<string, unknown>>('SELECT * FROM member_levels WHERE id = ? AND deleted_at IS NULL', [id]);
   return row ? mapLevel(row) : null;
 }
 
-async function getDefaultLevel(db: Db): Promise<MemberLevelRow | null> {
+async function getDefaultLevel(db: Queryable): Promise<MemberLevelRow | null> {
   const row = await db.get<Record<string, unknown>>(
-    'SELECT * FROM member_levels WHERE deleted_at IS NULL AND is_default = TRUE ORDER BY id ASC LIMIT 1',
+    'SELECT * FROM member_levels WHERE deleted_at IS NULL AND is_default = TRUE AND is_active = TRUE ORDER BY id ASC LIMIT 1',
   );
   return row ? mapLevel(row) : null;
 }
 
-async function getUserRow(db: Db, userId: number): Promise<MemberUserRow | null> {
+async function getUserRow(db: Queryable, userId: number): Promise<MemberUserRow | null> {
   if (!userId) return null;
   const row = await db.get<Record<string, unknown>>(
     'SELECT id, member_level_id, total_recharged, total_spent FROM users WHERE id = ? AND deleted_at IS NULL',
@@ -67,15 +67,19 @@ async function getUserRow(db: Db, userId: number): Promise<MemberUserRow | null>
   };
 }
 
-function meetsThreshold(user: MemberUserRow, level: MemberLevelRow): boolean {
+function meetsThresholdValues(totalRecharged: bigint, totalSpent: bigint, level: MemberLevelRow): boolean {
   const rechargeThreshold = parseMoney(level.recharge_threshold);
   const spendThreshold = parseMoney(level.spend_threshold);
-  if (rechargeThreshold > 0n && parseMoney(user.total_recharged) >= rechargeThreshold) return true;
-  if (spendThreshold > 0n && parseMoney(user.total_spent) >= spendThreshold) return true;
+  if (rechargeThreshold > 0n && totalRecharged >= rechargeThreshold) return true;
+  if (spendThreshold > 0n && totalSpent >= spendThreshold) return true;
   return false;
 }
 
-async function resolveCurrentSortOrder(db: Db, levelId: number, activeLevels: MemberLevelRow[]): Promise<number | null> {
+function meetsThreshold(user: MemberUserRow, level: MemberLevelRow): boolean {
+  return meetsThresholdValues(parseMoney(user.total_recharged), parseMoney(user.total_spent), level);
+}
+
+async function resolveCurrentSortOrder(db: Queryable, levelId: number, activeLevels: MemberLevelRow[]): Promise<number | null> {
   if (levelId === 0) return -1000000000;
   for (const level of activeLevels) {
     if (level.id === levelId) return level.sort_order;
@@ -112,18 +116,25 @@ export async function checkAndUpgrade(db: Db, userId: number): Promise<void> {
   }
 }
 
-export async function checkAndDowngrade(db: Db, userId: number, qualifiedLevel: MemberLevelRow | null): Promise<void> {
+export async function checkAndDowngrade(
+  db: Queryable,
+  userId: number,
+  qualifiedLevel: MemberLevelRow | null,
+  override?: { totalRecharged?: bigint; totalSpent?: bigint },
+): Promise<void> {
   if (!qualifiedLevel) return;
   for (let attempt = 0; attempt < 3; attempt++) {
     const user = await getUserRow(db, userId);
     if (!user) return;
     if (user.member_level_id !== qualifiedLevel.id) return;
-    if (meetsThreshold(user, qualifiedLevel)) return;
+    const totalRecharged = override?.totalRecharged ?? parseMoney(user.total_recharged);
+    const totalSpent = override?.totalSpent ?? parseMoney(user.total_spent);
+    if (meetsThresholdValues(totalRecharged, totalSpent, qualifiedLevel)) return;
     const levels = await listActiveLevels(db);
     let targetId = 0;
     for (const level of levels) {
       if (level.sort_order >= qualifiedLevel.sort_order) continue;
-      if (meetsThreshold(user, level)) {
+      if (meetsThresholdValues(totalRecharged, totalSpent, level)) {
         targetId = level.id;
         break;
       }
@@ -141,7 +152,7 @@ export async function checkAndDowngrade(db: Db, userId: number, qualifiedLevel: 
   }
 }
 
-export async function qualifiedRefundLevel(db: Db, userId: number): Promise<MemberLevelRow | null> {
+export async function qualifiedRefundLevel(db: Queryable, userId: number): Promise<MemberLevelRow | null> {
   const user = await getUserRow(db, userId);
   if (!user) return null;
   if (user.member_level_id === 0) return null;

@@ -1,4 +1,4 @@
-import { addDaysIso, jsonParam, rowInt, rowString, rowTime, type Db, type Tx } from '../../core/db';
+import { addDaysIso, jsonParam, rowInt, rowString, rowTime, type Db, type Queryable, type Tx } from '../../core/db';
 import { formatMoney, parseMoney } from '../../core/money';
 import {
   LEDGER_STATUS,
@@ -112,11 +112,12 @@ export interface RefundRecordLike {
 }
 
 export async function handleRefundDeduct(
-  db: Db,
+  db: Queryable,
   env: Record<string, unknown>,
   order: RefundOrderLike,
   refundRecord: RefundRecordLike,
   refundedBefore: bigint,
+  preallocated?: { ledgerId?: number; balanceId?: number },
 ): Promise<void> {
   if (!order.id || !order.reseller_id || !refundRecord.id) return;
   const refundAmountRaw = parseMoney(refundRecord.amount);
@@ -202,9 +203,7 @@ export async function handleRefundDeduct(
     deduct_status: deductStatus,
   };
   const idempotencyKey = `refund_deduct:${refundRecord.id}`;
-  const ledgerId = await db.nextId('reseller_ledger_entries');
-  const balanceId = await db.nextId('reseller_balance_accounts');
-  await db.tx(async (tx) => {
+  const write = async (tx: Queryable, ledgerId: number, balanceId: number): Promise<void> => {
     const existing = await tx.get<Record<string, unknown>>(
       'SELECT id FROM reseller_ledger_entries WHERE idempotency_key = ? LIMIT 1',
       [idempotencyKey],
@@ -231,6 +230,15 @@ export async function handleRefundDeduct(
       ],
     );
     await refreshBalanceAccount(tx, snapshot.reseller_id, currency, now, balanceId);
+  };
+  if (preallocated && preallocated.ledgerId && preallocated.balanceId) {
+    await write(db, preallocated.ledgerId, preallocated.balanceId);
+    return;
+  }
+  const ledgerId = await (db as Db).nextId('reseller_ledger_entries');
+  const balanceId = await (db as Db).nextId('reseller_balance_accounts');
+  await (db as Db).tx(async (tx) => {
+    await write(tx, ledgerId, balanceId);
   });
 }
 

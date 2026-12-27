@@ -370,7 +370,7 @@ export function applyPromotion(basePrice: string, quantity: number, promotions: 
   } else if (type === 'percent') {
     let percent = 10000n - value;
     if (percent < 0n) percent = 0n;
-    discounted = (base * percent) / 10000n;
+    discounted = (base * percent + 5000n) / 10000n;
   } else if (type === 'special_price') {
     discounted = value;
   } else {
@@ -439,7 +439,7 @@ export async function resolveMemberPrice(
   }
   const rate = parseMoney(levelRow.discount_rate);
   if (rate <= 0n || rate >= 10000n) return moneyStr(basePrice);
-  const mp = (base * rate) / 10000n;
+  const mp = (base * rate + 5000n) / 10000n;
   return mp < base ? formatMoney(mp) : moneyStr(basePrice);
 }
 
@@ -769,7 +769,7 @@ export function applyResellerDisplayToProduct(product: ProductRow, display: Disp
 }
 
 export async function listPublicProducts(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const categoryIdRaw = q(c, 'category_id');
   const search = q(c, 'search').trim();
   const tenant = tenantFromCtx(c);

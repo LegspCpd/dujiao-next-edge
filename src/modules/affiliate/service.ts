@@ -1,5 +1,5 @@
 import { randomBytes } from '../../core/crypto';
-import { rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { isTxGuardError, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Queryable } from '../../core/db';
 import { ApiError, badRequest, forbidden, notFound } from '../../core/http';
 import { cmpMoney, formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getAffiliateConfig, parseBool, parseStringArray } from '../../core/settings';
@@ -110,9 +110,11 @@ export async function getProfileById(db: Db, id: number): Promise<AffiliateProfi
 }
 
 export async function getProfileByCode(db: Db, code: string): Promise<AffiliateProfileRow | null> {
+  const normalized = String(code ?? '').trim().toUpperCase();
+  if (!normalized) return null;
   const row = await db.get<Record<string, unknown>>(
     'SELECT * FROM affiliate_profiles WHERE affiliate_code = ? AND deleted_at IS NULL',
-    [code],
+    [normalized],
   );
   return row ? mapAffiliateProfile(row) : null;
 }
@@ -224,10 +226,13 @@ export async function trackAffiliateClick(
   const landingPath = String(input.landingPath ?? '').trim();
   if (visitorKey) {
     const since = new Date(Date.now() - AFFILIATE_CLICK_DEDUPE_WINDOW_MS).toISOString();
-    const dup = await db.get(
-      'SELECT id FROM affiliate_clicks WHERE affiliate_profile_id = ? AND visitor_key = ? AND landing_path = ? AND created_at >= ? LIMIT 1',
-      [profile.id, visitorKey, landingPath, since],
-    );
+    const where = ['affiliate_profile_id = ?', 'visitor_key = ?', 'created_at >= ?'];
+    const params: unknown[] = [profile.id, visitorKey, since];
+    if (landingPath) {
+      where.push('landing_path = ?');
+      params.push(landingPath);
+    }
+    const dup = await db.get(`SELECT id FROM affiliate_clicks WHERE ${where.join(' AND ')} LIMIT 1`, params);
     if (dup) return;
   }
   const id = await db.nextId('affiliate_clicks');
@@ -263,12 +268,12 @@ function calcConversion(validOrders: number, clicks: number): number {
   return Math.round((validOrders / clicks) * 100 * 100) / 100;
 }
 
-async function sumCommission(db: Db, profileId: number, statuses: string[]): Promise<string> {
+async function sumCommission(db: Db, profileId: number, statuses: string[], unboundOnly = false): Promise<string> {
   if (!statuses.length) return '0.00';
   const placeholders = statuses.map(() => '?').join(',');
   const row = await db.get<{ total: unknown }>(
     `SELECT COALESCE(SUM(commission_amount), 0) AS total FROM affiliate_commissions
-     WHERE affiliate_profile_id = ? AND status IN (${placeholders}) AND deleted_at IS NULL`,
+     WHERE affiliate_profile_id = ? AND status IN (${placeholders}) AND deleted_at IS NULL${unboundOnly ? ' AND withdraw_request_id IS NULL' : ''}`,
     [profileId, ...statuses],
   );
   return moneyStr(row?.total ?? 0);
@@ -288,7 +293,7 @@ export async function buildProfileStats(db: Db, profileId: number): Promise<Affi
     valid_order_count: validOrders,
     conversion_rate: calcConversion(validOrders, clicks),
     pending_commission: await sumCommission(db, profileId, [AFFILIATE_COMMISSION_STATUS.pendingConfirm]),
-    available_commission: await sumCommission(db, profileId, [AFFILIATE_COMMISSION_STATUS.available]),
+    available_commission: await sumCommission(db, profileId, [AFFILIATE_COMMISSION_STATUS.available], true),
     withdrawn_commission: await sumCommission(db, profileId, [AFFILIATE_COMMISSION_STATUS.withdrawn]),
   };
 }
@@ -403,7 +408,7 @@ export async function confirmDueCommissions(db: Db, now = new Date()): Promise<v
   const nowIso = now.toISOString();
   await db.run(
     `UPDATE affiliate_commissions SET status = ?, available_at = ?, updated_at = ?
-     WHERE status = ? AND confirm_at IS NOT NULL AND confirm_at <= ? AND deleted_at IS NULL`,
+     WHERE status = ? AND confirm_at IS NOT NULL AND confirm_at <= ? AND withdraw_request_id IS NULL AND deleted_at IS NULL`,
     [AFFILIATE_COMMISSION_STATUS.available, nowIso, nowIso, AFFILIATE_COMMISSION_STATUS.pendingConfirm, nowIso],
   );
 }
@@ -442,8 +447,9 @@ async function calculateCommission(db: Db, orderId: number, globalRatePercent: n
   }
   const globalRate = formatMoney(parseMoney(globalRatePercent));
   let baseTotal = 0n;
-  // commissionRaw is scaled by 10000 (rate percent * 100) to avoid per-item rounding.
-  let commissionRaw = 0n;
+  // commissionRawScaled = sum(payable_cents * rate_cents), i.e. commission in 1/10000 cent units.
+  // Accumulating without per-item rounding matches Go's decimal math and rounds only once at the end.
+  let commissionRawScaled = 0n;
   for (const item of items) {
     const product = productMap.get(rowInt(item.product_id));
     if (!product) continue;
@@ -454,13 +460,13 @@ async function calculateCommission(db: Db, orderId: number, globalRatePercent: n
     const rateCents = parseMoney(rate);
     if (rateCents <= 0n) continue;
     baseTotal += payable;
-    commissionRaw += (payable * rateCents) / 100n;
+    commissionRawScaled += payable * rateCents;
   }
-  const commissionTotal = (commissionRaw + 50n) / 100n;
+  const commissionTotal = (commissionRawScaled + 5000n) / 10000n;
   let ratePercent = '0.00';
   if (baseTotal > 0n) {
-    // weighted average rate = commissionRaw / baseTotal (both in cents*100 scale)
-    ratePercent = formatMoney((commissionRaw * 100n + baseTotal / 2n) / baseTotal);
+    // weighted average rate (percent * 100) = commissionRawScaled / baseTotal
+    ratePercent = formatMoney((commissionRawScaled + baseTotal / 2n) / baseTotal);
   }
   return { baseAmount: baseTotal, commissionAmount: commissionTotal, ratePercent };
 }
@@ -545,7 +551,7 @@ export async function handleOrderCanceled(db: Db, orderId: number, reason = 'ord
 }
 
 export async function handleOrderRefunded(
-  db: Db,
+  db: Queryable,
   order: { id: number; total_amount: string },
   refundDelta: string,
   refundedBefore: string,
@@ -692,70 +698,93 @@ export async function applyWithdraw(
     }
   }
   await confirmDueCommissions(db);
-  const profile = await getProfileByUserId(db, userId);
-  if (!profile || profile.status !== AFFILIATE_PROFILE_STATUS.active) throw new AffiliateWithdrawError('not_opened');
-  const available = await db.all<Record<string, unknown>>(
-    `SELECT * FROM affiliate_commissions WHERE affiliate_profile_id = ? AND status = ? AND withdraw_request_id IS NULL AND deleted_at IS NULL
-     ORDER BY id ASC`,
-    [profile.id, AFFILIATE_COMMISSION_STATUS.available],
-  );
-  const now = new Date().toISOString();
-  const selectedIds: number[] = [];
-  const splits: Array<{ sourceId: number; remainAmount: bigint }> = [];
-  let remaining = amount;
-  for (const row of available) {
-    if (remaining <= 0n) break;
-    const rowAmount = parseMoney(row.commission_amount);
-    if (rowAmount <= 0n) continue;
-    if (rowAmount <= remaining) {
-      selectedIds.push(rowInt(row.id));
-      remaining -= rowAmount;
-      continue;
-    }
-    const boundAmount = remaining;
-    const remainAmount = rowAmount - boundAmount;
-    await db.run('UPDATE affiliate_commissions SET commission_amount = ?, updated_at = ? WHERE id = ?', [
-      formatMoney(boundAmount),
-      now,
-      rowInt(row.id),
-    ]);
-    splits.push({ sourceId: rowInt(row.id), remainAmount });
-    selectedIds.push(rowInt(row.id));
-    remaining = 0n;
-    break;
-  }
-  if (remaining > 0n) throw new AffiliateWithdrawError('withdraw_insufficient');
   const withdrawId = await db.nextId('affiliate_withdraw_requests');
-  await db.run(
-    `INSERT INTO affiliate_withdraw_requests (id, affiliate_profile_id, amount, channel, account, status, reject_reason, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)`,
-    [withdrawId, profile.id, formatMoney(amount), channel, account, AFFILIATE_WITHDRAW_STATUS.pendingReview, now, now],
-  );
-  for (const split of splits) {
-    const source = available.find((r) => rowInt(r.id) === split.sourceId)!;
-    const splitId = await db.nextId('affiliate_commissions');
-    await db.run(
-      `INSERT INTO affiliate_commissions (id, affiliate_profile_id, order_id, order_item_id, commission_type, base_amount, rate_percent,
-        commission_amount, status, confirm_at, available_at, withdraw_request_id, invalid_reason, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, '', ?, ?)`,
-      [
-        splitId,
-        profile.id,
-        rowInt(source.order_id),
-        rowIntOrNull(source.order_item_id),
-        buildSplitCommissionType(split.sourceId),
-        formatMoney(parseMoney(source.base_amount)),
-        moneyStr(source.rate_percent),
-        formatMoney(split.remainAmount),
-        AFFILIATE_COMMISSION_STATUS.available,
-        now,
-        now,
-        now,
-      ],
+  const splitId = await db.nextId('affiliate_commissions');
+  for (let attempt = 0; ; attempt++) {
+    const profile = await getProfileByUserId(db, userId);
+    if (!profile || profile.status !== AFFILIATE_PROFILE_STATUS.active) throw new AffiliateWithdrawError('not_opened');
+    const available = await db.all<Record<string, unknown>>(
+      `SELECT * FROM affiliate_commissions WHERE affiliate_profile_id = ? AND status = ? AND withdraw_request_id IS NULL AND deleted_at IS NULL
+       ORDER BY id ASC`,
+      [profile.id, AFFILIATE_COMMISSION_STATUS.available],
     );
-  }
-  for (const id of selectedIds) {
-    await db.run('UPDATE affiliate_commissions SET withdraw_request_id = ?, updated_at = ? WHERE id = ?', [withdrawId, now, id]);
+    const now = new Date().toISOString();
+    const selectedIds: number[] = [];
+    const splits: Array<{ sourceId: number; sourceAmount: bigint; boundAmount: bigint; remainAmount: bigint }> = [];
+    let remaining = amount;
+    for (const row of available) {
+      if (remaining <= 0n) break;
+      const rowAmount = parseMoney(row.commission_amount);
+      if (rowAmount <= 0n) continue;
+      if (rowAmount <= remaining) {
+        selectedIds.push(rowInt(row.id));
+        remaining -= rowAmount;
+        continue;
+      }
+      const boundAmount = remaining;
+      const remainAmount = rowAmount - boundAmount;
+      splits.push({ sourceId: rowInt(row.id), sourceAmount: rowAmount, boundAmount, remainAmount });
+      selectedIds.push(rowInt(row.id));
+      remaining = 0n;
+      break;
+    }
+    if (remaining > 0n) throw new AffiliateWithdrawError('withdraw_insufficient');
+    const placeholders = selectedIds.map(() => '?').join(',');
+    const claimWhere = [
+      `(SELECT COUNT(*) FROM affiliate_commissions WHERE id IN (${placeholders}) AND status = ? AND withdraw_request_id IS NULL AND deleted_at IS NULL) = ${selectedIds.length}`,
+    ];
+    const claimParams: unknown[] = [...selectedIds, AFFILIATE_COMMISSION_STATUS.available];
+    if (splits.length) {
+      claimWhere.push('(SELECT commission_amount FROM affiliate_commissions WHERE id = ?) = ?');
+      claimParams.push(splits[0].sourceId, formatMoney(splits[0].sourceAmount));
+    }
+    try {
+      await db.tx(async (tx) => {
+        await tx.run(
+          `INSERT INTO affiliate_withdraw_requests (id, affiliate_profile_id, amount, channel, account, status, reject_reason, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, '', ?, ?
+           WHERE ${claimWhere.join(' AND ')}`,
+          [withdrawId, profile.id, formatMoney(amount), channel, account, AFFILIATE_WITHDRAW_STATUS.pendingReview, now, now, ...claimParams],
+        );
+        await tx.guard(`(SELECT COUNT(*) FROM affiliate_withdraw_requests WHERE id = ${withdrawId}) = 1`);
+        for (const split of splits) {
+          const source = available.find((r) => rowInt(r.id) === split.sourceId)!;
+          await tx.run('UPDATE affiliate_commissions SET commission_amount = ?, updated_at = ? WHERE id = ?', [
+            formatMoney(split.boundAmount),
+            now,
+            split.sourceId,
+          ]);
+          await tx.run(
+            `INSERT INTO affiliate_commissions (id, affiliate_profile_id, order_id, order_item_id, commission_type, base_amount, rate_percent,
+              commission_amount, status, confirm_at, available_at, withdraw_request_id, invalid_reason, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, '', ?, ?)`,
+            [
+              splitId,
+              profile.id,
+              rowInt(source.order_id),
+              rowIntOrNull(source.order_item_id),
+              buildSplitCommissionType(split.sourceId),
+              formatMoney(parseMoney(source.base_amount)),
+              moneyStr(source.rate_percent),
+              formatMoney(split.remainAmount),
+              AFFILIATE_COMMISSION_STATUS.available,
+              now,
+              now,
+              now,
+            ],
+          );
+        }
+        await tx.run(
+          `UPDATE affiliate_commissions SET withdraw_request_id = ?, updated_at = ?
+           WHERE id IN (${placeholders}) AND withdraw_request_id IS NULL AND status = ? AND deleted_at IS NULL`,
+          [withdrawId, now, ...selectedIds, AFFILIATE_COMMISSION_STATUS.available],
+        );
+      });
+      break;
+    } catch (err) {
+      if (isTxGuardError(err) && attempt < 2) continue;
+      throw err;
+    }
   }
   const created = await db.get<Record<string, unknown>>('SELECT * FROM affiliate_withdraw_requests WHERE id = ?', [withdrawId]);
   return mapWithdraw(created!);
@@ -770,33 +799,44 @@ export async function reviewWithdraw(
 ): Promise<WithdrawRow> {
   const act = String(action ?? '').trim().toLowerCase();
   if (act !== 'reject' && act !== 'pay') throw badRequest('error.bad_request');
-  const req = await db.get<Record<string, unknown>>('SELECT * FROM affiliate_withdraw_requests WHERE id = ? AND deleted_at IS NULL', [withdrawId]);
-  if (!req) throw notFound('error.bad_request');
-  if (rowString(req.status) !== AFFILIATE_WITHDRAW_STATUS.pendingReview) throw badRequest('error.bad_request');
-  const commissions = await db.all<Record<string, unknown>>(
-    'SELECT id FROM affiliate_commissions WHERE withdraw_request_id = ? AND deleted_at IS NULL',
-    [withdrawId],
-  );
-  const now = new Date().toISOString();
-  if (act === 'reject') {
-    await db.run(
-      'UPDATE affiliate_withdraw_requests SET status = ?, reject_reason = ?, processed_by = ?, processed_at = ?, updated_at = ? WHERE id = ?',
-      [AFFILIATE_WITHDRAW_STATUS.rejected, String(rejectReason ?? '').trim(), adminId, now, now, withdrawId],
+  const reason = String(rejectReason ?? '').trim();
+  for (let attempt = 0; ; attempt++) {
+    const req = await db.get<Record<string, unknown>>('SELECT * FROM affiliate_withdraw_requests WHERE id = ? AND deleted_at IS NULL', [withdrawId]);
+    if (!req) throw notFound('error.bad_request');
+    if (rowString(req.status) !== AFFILIATE_WITHDRAW_STATUS.pendingReview) throw badRequest('error.bad_request');
+    const commissions = await db.all<Record<string, unknown>>(
+      'SELECT id FROM affiliate_commissions WHERE withdraw_request_id = ? AND deleted_at IS NULL',
+      [withdrawId],
     );
-    for (const c of commissions) {
-      await db.run('UPDATE affiliate_commissions SET withdraw_request_id = NULL, updated_at = ? WHERE id = ?', [now, rowInt(c.id)]);
-    }
-  } else {
-    await db.run(
-      'UPDATE affiliate_withdraw_requests SET status = ?, reject_reason = ?, processed_by = ?, processed_at = ?, updated_at = ? WHERE id = ?',
-      [AFFILIATE_WITHDRAW_STATUS.paid, '', adminId, now, now, withdrawId],
-    );
-    for (const c of commissions) {
-      await db.run('UPDATE affiliate_commissions SET status = ?, updated_at = ? WHERE id = ?', [
-        AFFILIATE_COMMISSION_STATUS.withdrawn,
-        now,
-        rowInt(c.id),
-      ]);
+    const now = new Date().toISOString();
+    const nextStatus = act === 'reject' ? AFFILIATE_WITHDRAW_STATUS.rejected : AFFILIATE_WITHDRAW_STATUS.paid;
+    const nextReason = act === 'reject' ? reason : '';
+    try {
+      await db.tx(async (tx) => {
+        await tx.run(
+          `UPDATE affiliate_withdraw_requests SET status = ?, reject_reason = ?, processed_by = ?, processed_at = ?, updated_at = ?
+           WHERE id = ? AND status = ? AND deleted_at IS NULL`,
+          [nextStatus, nextReason, adminId, now, now, withdrawId, AFFILIATE_WITHDRAW_STATUS.pendingReview],
+        );
+        await tx.guard(
+          `(SELECT status FROM affiliate_withdraw_requests WHERE id = ${withdrawId}) = '${nextStatus}' AND (SELECT processed_at FROM affiliate_withdraw_requests WHERE id = ${withdrawId}) = '${now}'`,
+        );
+        for (const c of commissions) {
+          if (act === 'reject') {
+            await tx.run('UPDATE affiliate_commissions SET withdraw_request_id = NULL, updated_at = ? WHERE id = ?', [now, rowInt(c.id)]);
+          } else {
+            await tx.run('UPDATE affiliate_commissions SET status = ?, updated_at = ? WHERE id = ?', [
+              AFFILIATE_COMMISSION_STATUS.withdrawn,
+              now,
+              rowInt(c.id),
+            ]);
+          }
+        }
+      });
+      break;
+    } catch (err) {
+      if (isTxGuardError(err) && attempt < 2) continue;
+      throw err;
     }
   }
   const updated = await db.get<Record<string, unknown>>('SELECT * FROM affiliate_withdraw_requests WHERE id = ?', [withdrawId]);
@@ -868,8 +908,8 @@ export async function listAdminUsers(
     params.push(filter.status);
   }
   if (filter.code) {
-    where.push('p.affiliate_code LIKE ?');
-    params.push(`%${filter.code}%`);
+    where.push('p.affiliate_code = ?');
+    params.push(filter.code.trim().toUpperCase());
   }
   if (filter.keyword) {
     where.push('(u.email LIKE ? OR u.display_name LIKE ? OR p.affiliate_code LIKE ?)');

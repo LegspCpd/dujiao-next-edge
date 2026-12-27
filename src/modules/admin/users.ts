@@ -1,11 +1,12 @@
 import { hashPassword } from '../../core/crypto';
-import { rowBool, rowInt, rowIntOrNull, rowString, rowTime } from '../../core/db';
+import { isTxGuardError, rowBool, rowInt, rowIntOrNull, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 import { getPaymentById, manualConfirmWalletRecharge, redactAdminPayment } from '../payment/service';
-import { creditWalletDirect, debitWalletDirect, ensureWalletAccount, listWalletTransactions } from '../wallet/service';
-import { creditWalletInTx, debitWalletInTx, findWalletTransactionByReference } from '../wallet/helpers';
-import { getOrderConfig } from '../../core/settings';
+import { creditWalletDirect, debitWalletDirect, ensureWalletAccount } from '../wallet/service';
+import { findWalletTransactionByReference } from '../wallet/helpers';
+import { parseRfc3339Strict } from '../../core/reporting';
+import { getOrderConfig, getSiteConfig } from '../../core/settings';
 import { sendWalletRechargeRefundEmail } from '../order/email';
 import { checkAndDowngrade, qualifiedRefundLevel } from '../memberlevel/service';
 
@@ -32,7 +33,7 @@ export function adminUser(row: Record<string, unknown>, balance?: string): Recor
 }
 
 export async function adminListUsers(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['u.deleted_at IS NULL'];
   const params: unknown[] = [];
   const userId = q(c, 'user_id').trim();
@@ -233,51 +234,126 @@ export async function adminGetUserCouponUsages(c: Ctx): Promise<Response> {
 
 // ---------- Wallet admin ----------
 
+function parseAdminUserId(c: Ctx): number {
+  const raw = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(raw)) throw badRequest('error.user_id_invalid');
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.user_id_invalid');
+  return id;
+}
+
+function parseDecimalStrict(raw: unknown): bigint | null {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(s)) return null;
+  return parseMoney(s);
+}
+
+function parseMoneyMax2Decimals(raw: unknown): bigint | null {
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  if (!/^[+-]?(\d+(\.\d{1,2})?|\.\d{1,2})$/.test(s)) return null;
+  return parseMoney(s);
+}
+
+async function loadWalletAccountResp(c: Ctx, userId: number): Promise<Record<string, unknown>> {
+  await ensureWalletAccount(c.db, userId);
+  const row = await c.db.get<Record<string, unknown>>(
+    'SELECT * FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL',
+    [userId],
+  );
+  return {
+    id: rowInt(row?.id),
+    user_id: rowInt(row?.user_id),
+    balance: formatMoney(parseMoney(row?.balance)),
+    created_at: rowTime(row?.created_at),
+    updated_at: rowTime(row?.updated_at),
+  };
+}
+
 export async function adminGetUserWallet(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
-  const account = await ensureWalletAccount(c.db, id);
-  return ok(c, { balance: account.balance });
+  const id = parseAdminUserId(c);
+  const userRow = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!userRow) throw new ApiError(404, 'error.user_not_found');
+  const account = await loadWalletAccountResp(c, id);
+  return ok(c, { user: adminUser(userRow), account });
 }
 
 export async function adminGetUserWalletTransactions(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
-  const { page, pageSize } = pageParams(c, 20, 100);
-  const { items, total } = await listWalletTransactions(c.db, id, page, pageSize);
-  return okPage(c, items, buildPagination(page, pageSize, total));
+  const id = parseAdminUserId(c);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
+  const where = ['user_id = ?', 'deleted_at IS NULL'];
+  const params: unknown[] = [id];
+  const typ = q(c, 'type').trim();
+  if (typ) {
+    where.push('type = ?');
+    params.push(typ);
+  }
+  const direction = q(c, 'direction').trim();
+  if (direction) {
+    where.push('direction = ?');
+    params.push(direction);
+  }
+  const whereSql = where.join(' AND ');
+  const countRow = await c.db.get<{ total: unknown }>(
+    `SELECT COUNT(*) AS total FROM wallet_transactions WHERE ${whereSql}`,
+    params,
+  );
+  const total = rowInt(countRow?.total);
+  const rows = await c.db.all<Record<string, unknown>>(
+    `SELECT * FROM wallet_transactions WHERE ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    [...params, pageSize, offset],
+  );
+  return okPage(c, rows.map(walletTxnResp), buildPagination(page, pageSize, total));
 }
 
 export async function adminAdjustUserWallet(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const id = parseAdminUserId(c);
   const body = await readJson<any>(c);
-  const amount = parseMoney(body.amount);
-  if (amount <= 0n) throw badRequest('error.bad_request');
-  const operation = String(body.operation ?? 'add').trim().toLowerCase();
-  const remark = String(body.remark ?? '').trim() || (operation === 'subtract' ? '管理员扣减余额' : '管理员增加余额');
-  const currency = String(body.currency ?? '').trim() || 'CNY';
+  const amount = parseDecimalStrict(body.amount);
+  if (amount === null || amount <= 0n) throw badRequest('error.bad_request');
+  const operation = String(body.operation ?? '').trim().toLowerCase();
+  if (operation !== 'add' && operation !== 'subtract') throw badRequest('error.bad_request');
+  const remark = String(body.remark ?? '').trim();
+  if (!remark) throw badRequest('error.wallet_adjust_remark_required');
+  const site = await getSiteConfig(c.db);
+  const currency = (site.currency || 'CNY').trim().toUpperCase();
+  const requestedCurrency = String(body.currency ?? '').trim().toUpperCase();
+  if (requestedCurrency && requestedCurrency !== currency) throw badRequest('error.payment_currency_mismatch');
+  const operatorAdminId = c.admin?.adminId ?? 0;
+  if (!operatorAdminId) throw badRequest('error.bad_request');
   const reference = `admin_adjust:${id}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`;
-  if (operation === 'subtract' || operation === 'sub') {
-    await debitWalletDirect(c.db, {
-      userId: id,
-      amount,
-      type: 'admin_adjust',
-      reference,
-      remark,
-      currency,
-      operatorAdminId: c.admin?.adminId ?? null,
-    });
-  } else {
-    await creditWalletDirect(c.db, {
-      userId: id,
-      amount,
-      type: 'admin_adjust',
-      reference,
-      remark,
-      currency,
-      operatorAdminId: c.admin?.adminId ?? null,
-    });
+  try {
+    if (operation === 'subtract') {
+      await debitWalletDirect(c.db, {
+        userId: id,
+        amount,
+        type: 'admin_adjust',
+        reference,
+        remark,
+        currency,
+        operatorAdminId,
+      });
+    } else {
+      await creditWalletDirect(c.db, {
+        userId: id,
+        amount,
+        type: 'admin_adjust',
+        reference,
+        remark,
+        currency,
+        operatorAdminId,
+      });
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.message === 'error.insufficient_balance') {
+      throw badRequest('error.payment_amount_mismatch');
+    }
+    throw err;
   }
-  const account = await ensureWalletAccount(c.db, id);
-  return ok(c, { balance: account.balance });
+  const account = await loadWalletAccountResp(c, id);
+  const txnRow = await findWalletTransactionByReference(c.db, reference);
+  return ok(c, { account, transaction: txnRow ? walletTxnResp(txnRow) : null });
 }
 
 function rechargeRow(r: Record<string, unknown>): Record<string, unknown> {
@@ -305,11 +381,28 @@ function rechargeRow(r: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
+function parseQueryUintStrict(c: Ctx, key: string): number {
+  const raw = q(c, key).trim();
+  if (!raw) return 0;
+  if (!/^\d+$/.test(raw)) throw badRequest('error.bad_request');
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n)) throw badRequest('error.bad_request');
+  return n;
+}
+
+function parseQueryTimeStrict(c: Ctx, key: string): string | null {
+  const raw = q(c, key).trim();
+  if (!raw) return null;
+  const parsed = parseRfc3339Strict(raw);
+  if (!parsed) throw badRequest('error.bad_request');
+  return parsed;
+}
+
 export async function adminListWalletRecharges(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['r.deleted_at IS NULL'];
   const params: unknown[] = [];
-  const status = q(c, 'status').trim();
+  const status = q(c, 'status').trim().toLowerCase();
   if (status) {
     where.push('r.status = ?');
     params.push(status);
@@ -319,28 +412,68 @@ export async function adminListWalletRecharges(c: Ctx): Promise<Response> {
     where.push('r.recharge_no LIKE ?');
     params.push(`%${rechargeNo}%`);
   }
-  const userId = q(c, 'user_id').trim();
-  if (userId && Number(userId) > 0) {
+  const userId = parseQueryUintStrict(c, 'user_id');
+  if (userId > 0) {
     where.push('r.user_id = ?');
-    params.push(Number(userId));
+    params.push(userId);
+  }
+  const paymentId = parseQueryUintStrict(c, 'payment_id');
+  if (paymentId > 0) {
+    where.push('r.payment_id = ?');
+    params.push(paymentId);
+  }
+  const channelId = parseQueryUintStrict(c, 'channel_id');
+  if (channelId > 0) {
+    where.push('r.channel_id = ?');
+    params.push(channelId);
+  }
+  const providerType = q(c, 'provider_type').trim().toLowerCase();
+  if (providerType) {
+    where.push('r.provider_type = ?');
+    params.push(providerType);
+  }
+  const channelType = q(c, 'channel_type').trim().toLowerCase();
+  if (channelType) {
+    where.push('r.channel_type = ?');
+    params.push(channelType);
   }
   const keyword = q(c, 'user_keyword').trim();
   if (keyword) {
-    where.push('r.user_id IN (SELECT id FROM users WHERE deleted_at IS NULL AND (email LIKE ? OR display_name LIKE ?))');
-    params.push(`%${keyword}%`, `%${keyword}%`);
+    const like = `%${keyword.toLowerCase()}%`;
+    where.push('(LOWER(u.email) LIKE ? OR LOWER(u.display_name) LIKE ?)');
+    params.push(like, like);
+  }
+  for (const [param, col, op] of [
+    ['created_from', 'r.created_at', '>='],
+    ['created_to', 'r.created_at', '<='],
+    ['paid_from', 'r.paid_at', '>='],
+    ['paid_to', 'r.paid_at', '<='],
+  ] as const) {
+    const value = parseQueryTimeStrict(c, param);
+    if (!value) continue;
+    where.push(`${col} ${op} ?`);
+    params.push(value);
   }
   const whereSql = where.join(' AND ');
-  const countRow = await c.db.get<{ total: unknown }>(`SELECT COUNT(*) AS total FROM wallet_recharge_orders r WHERE ${whereSql}`, params);
+  const countRow = await c.db.get<{ total: unknown }>(
+    `SELECT COUNT(*) AS total FROM wallet_recharge_orders r LEFT JOIN users u ON u.id = r.user_id WHERE ${whereSql}`,
+    params,
+  );
   const total = rowInt(countRow?.total);
   const rows = await c.db.all<Record<string, unknown>>(
-    `SELECT r.*, u.email AS user_email, u.display_name AS user_display_name FROM wallet_recharge_orders r
-     LEFT JOIN users u ON u.id = r.user_id
-     WHERE ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
+    `SELECT r.*, u.email AS user_email, u.display_name AS user_display_name, ch.name AS channel_name, p.status AS payment_status
+       FROM wallet_recharge_orders r
+       LEFT JOIN users u ON u.id = r.user_id
+       LEFT JOIN payment_channels ch ON ch.id = r.channel_id
+       LEFT JOIN payments p ON p.id = r.payment_id
+      WHERE ${whereSql} ORDER BY r.id DESC LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
   const items = rows.map((r) => ({
     ...rechargeRow(r),
     ...(rowString(r.user_email) ? { user: { id: rowInt(r.user_id), email: rowString(r.user_email), display_name: rowString(r.user_display_name) } } : {}),
+    ...(rowString(r.channel_name) ? { channel_name: rowString(r.channel_name) } : {}),
+    ...(rowString(r.payment_status) ? { payment_status: rowString(r.payment_status) } : {}),
   }));
   return okPage(c, items, buildPagination(page, pageSize, total));
 }
@@ -429,10 +562,14 @@ async function loadRechargeFeeSnapshot(
 }
 
 export async function adminGetWalletRecharge(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId)) throw badRequest('error.bad_request');
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_recharge_orders WHERE id = ? AND deleted_at IS NULL', [id]);
-  if (!row) throw new ApiError(404, 'error.payment_not_found');
+  if (!row) throw badRequest('error.payment_fetch_failed');
   const payment = await getPaymentById(c.db, rowInt(row.payment_id));
+  if (!payment) throw badRequest('error.payment_fetch_failed');
   const userRow = await c.db.get<Record<string, unknown>>(
     'SELECT id, email, display_name FROM users WHERE id = ? AND deleted_at IS NULL',
     [rowInt(row.user_id)],
@@ -517,21 +654,31 @@ export async function adminConfirmRecharge(c: Ctx): Promise<Response> {
 }
 
 export async function adminRefundRecharge(c: Ctx): Promise<Response> {
-  const id = Number(c.params.id ?? 0) || 0;
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId)) throw badRequest('error.bad_request');
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw badRequest('error.bad_request');
   const body = await readJson<any>(c);
   const adminId = c.admin?.adminId ?? 0;
   const requestId = String(body.request_id ?? '').trim();
   const remark = String(body.remark ?? '').trim();
   const paymentFeeRefunded = Boolean(body.payment_fee_refunded);
-  const amount = parseMoney(body.amount);
-  if (!id || !adminId || requestId.length < 16 || requestId.length > 64 || amount <= 0n || [...remark].length > 255) {
+  const amount = parseMoneyMax2Decimals(body.amount);
+  const requestIdValid =
+    /^[\p{L}\p{N}]+$/u.test(requestId) ||
+    /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(requestId);
+  if (
+    !adminId ||
+    requestId.length < 16 ||
+    requestId.length > 64 ||
+    !requestIdValid ||
+    amount === null ||
+    amount <= 0n ||
+    [...remark].length > 255
+  ) {
     throw badRequest('error.bad_request');
   }
-  const row = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_recharge_orders WHERE id = ? AND deleted_at IS NULL', [id]);
-  if (!row) throw new ApiError(400, 'error.payment_update_failed');
   const orderCfg = await getOrderConfig(c.db);
-  const nowDate = new Date();
-  const now = nowDate.toISOString();
   const reference = `recharge:${id}:refund:${requestId}`;
   const existing = await findWalletTransactionByReference(c.db, reference);
   if (existing) {
@@ -544,88 +691,140 @@ export async function adminRefundRecharge(c: Ctx): Promise<Response> {
     }
     return ok(c, null);
   }
-  const status = rowString(row.status);
-  if (status !== 'success' && status !== 'partially_refunded' && status !== 'refunded') {
-    throw new ApiError(400, 'error.recharge_status_invalid');
-  }
-  if (isRechargeRefundWindowExpired(rowTime(row.created_at), rowTime(row.paid_at), orderCfg.max_refund_days, nowDate)) {
-    throw new ApiError(400, 'error.order_refund_expired');
-  }
-  const total = parseMoney(row.amount);
-  const refundedBefore = parseMoney(row.refunded_amount);
-  if (refundedBefore + amount > total) throw new ApiError(400, 'error.recharge_refund_exceeded');
-  let feeRefunded = 0n;
-  if (paymentFeeRefunded) {
-    const snapshot = await loadRechargeFeeSnapshot(c, row);
-    if (snapshot.paymentAmount > 0n && snapshot.paymentFee > 0n) {
-      const records = await c.db.all<Record<string, unknown>>(
-        "SELECT * FROM wallet_transactions WHERE recharge_order_id = ? AND type = 'admin_refund' AND deleted_at IS NULL",
-        [id],
-      );
-      let principalBefore = 0n;
-      let feeBefore = 0n;
-      for (const record of records) {
-        if (!rowBool(record.payment_fee_refunded)) continue;
-        principalBefore += parseMoney(record.amount);
-        feeBefore += parseMoney(record.payment_fee_refunded_amount);
+  const txnId = await c.db.nextId('wallet_transactions');
+  let newStatus = 'partially_refunded';
+  for (let attempt = 0; ; attempt++) {
+    const row = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_recharge_orders WHERE id = ? AND deleted_at IS NULL', [id]);
+    if (!row) throw new ApiError(400, 'error.payment_update_failed');
+    const status = rowString(row.status);
+    if (status !== 'success' && status !== 'partially_refunded' && status !== 'refunded') {
+      throw new ApiError(400, 'error.recharge_status_invalid');
+    }
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    if (isRechargeRefundWindowExpired(rowTime(row.created_at), rowTime(row.paid_at), orderCfg.max_refund_days, nowDate)) {
+      throw new ApiError(400, 'error.order_refund_expired');
+    }
+    const total = parseMoney(row.amount);
+    const refundedBefore = parseMoney(row.refunded_amount);
+    if (refundedBefore + amount > total) throw new ApiError(400, 'error.recharge_refund_exceeded');
+    let feeRefunded = 0n;
+    if (paymentFeeRefunded) {
+      const snapshot = await loadRechargeFeeSnapshot(c, row);
+      if (snapshot.paymentAmount > 0n && snapshot.paymentFee > 0n) {
+        const records = await c.db.all<Record<string, unknown>>(
+          "SELECT * FROM wallet_transactions WHERE recharge_order_id = ? AND type = 'admin_refund' AND deleted_at IS NULL",
+          [id],
+        );
+        let principalBefore = 0n;
+        let feeBefore = 0n;
+        for (const record of records) {
+          if (!rowBool(record.payment_fee_refunded)) continue;
+          principalBefore += parseMoney(record.amount);
+          feeBefore += parseMoney(record.payment_fee_refunded_amount);
+        }
+        feeRefunded = calculatePaymentFeeRefundAmount(
+          snapshot.paymentAmount,
+          snapshot.paymentFee,
+          principalBefore,
+          feeBefore,
+          amount,
+        );
       }
-      feeRefunded = calculatePaymentFeeRefundAmount(
-        snapshot.paymentAmount,
-        snapshot.paymentFee,
-        principalBefore,
-        feeBefore,
-        amount,
-      );
+    }
+    const userId = rowInt(row.user_id);
+    const account = await ensureWalletAccount(c.db, userId);
+    if (parseMoney(account.balance) < amount) throw new ApiError(400, 'error.recharge_refund_insufficient');
+    const newRefunded = refundedBefore + amount;
+    const statusNext = newRefunded >= total ? 'refunded' : 'partially_refunded';
+    const refundLevel = await qualifiedRefundLevel(c.db, userId);
+    const userRow = await c.db.get<{ total_recharged: unknown; total_spent: unknown }>(
+      'SELECT total_recharged, total_spent FROM users WHERE id = ? AND deleted_at IS NULL',
+      [userId],
+    );
+    const currency = rowString(row.currency) || 'CNY';
+    const amountStr = formatMoney(amount);
+    try {
+      await c.db.tx(async (tx) => {
+        await tx.run(
+          `INSERT INTO wallet_transactions (id, user_id, operator_admin_id, order_id, recharge_order_id, type, direction, amount,
+            balance_before, balance_after, payment_fee_refunded, payment_fee_refunded_amount, currency, reference, remark, created_at, updated_at)
+           SELECT ?, ?, ?, NULL, ?, 'admin_refund', 'out', ?, a.balance, a.balance - ?, ?, ?, ?, ?, ?, ?, ?
+           FROM wallet_accounts a, wallet_recharge_orders r
+           WHERE a.user_id = ? AND a.deleted_at IS NULL AND a.balance >= ?
+             AND r.id = ? AND r.deleted_at IS NULL AND r.refunded_amount = ?`,
+          [
+            txnId,
+            userId,
+            adminId,
+            id,
+            amountStr,
+            amountStr,
+            paymentFeeRefunded,
+            formatMoney(feeRefunded),
+            currency,
+            reference,
+            remark,
+            now,
+            now,
+            userId,
+            amountStr,
+            id,
+            formatMoney(refundedBefore),
+          ],
+        );
+        await tx.guard(`(SELECT COUNT(*) FROM wallet_transactions WHERE id = ${txnId}) = 1`);
+        await tx.run(
+          `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
+          [amountStr, now, userId],
+        );
+        await tx.run('UPDATE wallet_recharge_orders SET refunded_amount = ?, status = ?, updated_at = ? WHERE id = ?', [
+          formatMoney(newRefunded),
+          statusNext,
+          now,
+          id,
+        ]);
+        await tx.run(
+          'UPDATE users SET total_recharged = CASE WHEN total_recharged >= ? THEN total_recharged - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
+          [amountStr, amountStr, now, userId],
+        );
+        if (refundLevel) {
+          const rechargedBefore = parseMoney(userRow?.total_recharged ?? 0);
+          const rechargedAfter = rechargedBefore > amount ? rechargedBefore - amount : 0n;
+          await checkAndDowngrade(tx, userId, refundLevel, {
+            totalRecharged: rechargedAfter,
+            totalSpent: parseMoney(userRow?.total_spent ?? 0),
+          });
+        }
+      });
+      newStatus = statusNext;
+      break;
+    } catch (err) {
+      const again = await findWalletTransactionByReference(c.db, reference);
+      if (again) {
+        if (
+          parseMoney(again.amount) !== amount ||
+          rowString(again.remark) !== remark ||
+          rowBool(again.payment_fee_refunded) !== paymentFeeRefunded
+        ) {
+          throw badRequest('error.bad_request');
+        }
+        return ok(c, null);
+      }
+      if (isTxGuardError(err) && attempt < 2) {
+        const latestAccount = await ensureWalletAccount(c.db, userId);
+        if (parseMoney(latestAccount.balance) < amount) throw new ApiError(400, 'error.recharge_refund_insufficient');
+        continue;
+      }
+      throw err;
     }
   }
-  const userId = rowInt(row.user_id);
-  const account = await ensureWalletAccount(c.db, userId);
-  const balanceBefore = parseMoney(account.balance);
-  if (balanceBefore < amount) throw new ApiError(400, 'error.recharge_refund_insufficient');
-  const txnId = await c.db.nextId('wallet_transactions');
-  const newRefunded = refundedBefore + amount;
-  const newStatus = newRefunded >= total ? 'refunded' : 'partially_refunded';
-  const refundLevel = await qualifiedRefundLevel(c.db, userId);
-  await c.db.tx(async (tx) => {
-    await debitWalletInTx(
-      tx,
-      balanceBefore,
-      {
-        userId,
-        amount,
-        type: 'admin_refund',
-        reference,
-        remark,
-        currency: rowString(row.currency) || 'CNY',
-        rechargeOrderId: id,
-        operatorAdminId: adminId,
-        txnId,
-      },
-      now,
-    );
-    await tx.run(
-      'UPDATE wallet_transactions SET payment_fee_refunded = ?, payment_fee_refunded_amount = ? WHERE id = ?',
-      [paymentFeeRefunded ? 1 : 0, formatMoney(feeRefunded), txnId],
-    );
-    await tx.run('UPDATE wallet_recharge_orders SET refunded_amount = ?, status = ?, updated_at = ? WHERE id = ?', [
-      formatMoney(newRefunded),
-      newStatus,
-      now,
-      id,
-    ]);
-    await tx.run(
-      'UPDATE users SET total_recharged = CASE WHEN total_recharged >= ? THEN total_recharged - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
-      [formatMoney(amount), formatMoney(amount), now, userId],
-    );
-    await tx.guard(`(SELECT refunded_amount FROM wallet_recharge_orders WHERE id = ${id}) = '${formatMoney(newRefunded)}'`);
-  });
-  await checkAndDowngrade(c.db, userId, refundLevel).catch((err) => console.error('[memberlevel] checkAndDowngrade failed', err));
   await sendWalletRechargeRefundEmail(c, id, txnId, newStatus);
   return ok(c, null);
 }
 
 export async function adminListUserLoginLogs(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
   const userId = q(c, 'user_id').trim();

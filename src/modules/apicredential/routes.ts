@@ -203,7 +203,7 @@ async function setActive(db: Db, cred: CredentialRow, active: boolean): Promise<
   }
   await db.run(
     `UPDATE api_credentials SET is_active = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-    [active ? 1 : 0, nowIso(), cred.id],
+    [active, nowIso(), cred.id],
   );
 }
 
@@ -268,7 +268,7 @@ export async function userUpdateApiCredentialStatus(c: Ctx): Promise<Response> {
 // ---------- admin handlers ----------
 
 export async function adminListApiCredentials(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const status = q(c, 'status').trim();
   const search = q(c, 'search').trim();
   const userId = Number(q(c, 'user_id')) || 0;

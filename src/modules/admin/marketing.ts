@@ -158,7 +158,7 @@ async function validateCouponScopeSkus(db: Db, productIds: number[], skuIds: num
 }
 
 export async function adminListCoupons(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
   const id = Number(q(c, 'id')) || 0;
@@ -212,15 +212,15 @@ export async function adminCreateCoupon(c: Ctx): Promise<Response> {
       input.maxDiscount,
       input.usageLimit,
       input.perUserLimit,
-      input.disabledWholesalePrice ? 1 : 0,
-      perItemDiscount ? 1 : 0,
+      input.disabledWholesalePrice,
+      perItemDiscount,
       JSON.stringify(input.paymentRoles),
       JSON.stringify(input.memberLevels),
       JSON.stringify(input.scopeRefIds),
       input.scopeSkuIds.length ? JSON.stringify(input.scopeSkuIds) : '',
       input.startsAt,
       input.endsAt,
-      input.isActive === undefined ? 1 : input.isActive ? 1 : 0,
+      input.isActive === undefined ? true : input.isActive,
       now,
       now,
     ],
@@ -256,15 +256,15 @@ export async function adminUpdateCoupon(c: Ctx): Promise<Response> {
       input.maxDiscount,
       input.usageLimit,
       input.perUserLimit,
-      disabledWholesale ? 1 : 0,
-      perItemDiscount ? 1 : 0,
+      disabledWholesale,
+      perItemDiscount,
       JSON.stringify(input.paymentRoles),
       JSON.stringify(input.memberLevels),
       JSON.stringify(input.scopeRefIds),
       input.scopeSkuIds.length ? JSON.stringify(input.scopeSkuIds) : '',
       input.startsAt,
       input.endsAt,
-      isActive ? 1 : 0,
+      isActive,
       new Date().toISOString(),
       id,
     ],
@@ -336,7 +336,7 @@ function parsePromotionBody(body: any): {
 }
 
 export async function adminListPromotions(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
   const id = Number(q(c, 'id')) || 0;
@@ -384,7 +384,7 @@ export async function adminCreatePromotion(c: Ctx): Promise<Response> {
       input.minAmount,
       input.startsAt,
       input.endsAt,
-      input.isActive === undefined ? 1 : input.isActive ? 1 : 0,
+      input.isActive === undefined ? true : input.isActive,
       now,
       now,
     ],
@@ -403,7 +403,7 @@ export async function adminUpdatePromotion(c: Ctx): Promise<Response> {
   await c.db.run(
     `UPDATE promotions SET name = ?, scope_type = 'product', scope_ref_id = ?, type = ?, value = ?, min_amount = ?,
       starts_at = ?, ends_at = ?, is_active = ?, updated_at = ? WHERE id = ?`,
-    [input.name, input.scopeRefId, input.type, input.value, input.minAmount, input.startsAt, input.endsAt, isActive ? 1 : 0, new Date().toISOString(), id],
+    [input.name, input.scopeRefId, input.type, input.value, input.minAmount, input.startsAt, input.endsAt, isActive, new Date().toISOString(), id],
   );
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM promotions WHERE id = ?', [id]);
   return ok(c, mapPromotion(row!));
@@ -506,9 +506,9 @@ export async function adminCreateMemberLevel(c: Ctx): Promise<Response> {
       input.discount_rate,
       input.recharge_threshold,
       input.spend_threshold,
-      input.is_default ? 1 : 0,
+      input.is_default,
       input.sort_order,
-      isActive ? 1 : 0,
+      isActive,
       now,
       now,
     ],
@@ -540,9 +540,9 @@ export async function adminUpdateMemberLevel(c: Ctx): Promise<Response> {
       input.discount_rate,
       input.recharge_threshold,
       input.spend_threshold,
-      input.is_default ? 1 : 0,
+      input.is_default,
       input.sort_order,
-      isActive ? 1 : 0,
+      isActive,
       new Date().toISOString(),
       id,
     ],
@@ -1265,7 +1265,7 @@ export async function adminGetCardSecretBatches(c: Ctx): Promise<Response> {
   const skuId = Number(q(c, 'sku_id')) || 0;
   if (!productId) throw new ApiError(400, 'error.card_secret_invalid');
   if (skuId > 0) await resolveCardSecretProduct(c.db, productId, skuId);
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['product_id = ?', 'deleted_at IS NULL'];
   const params: unknown[] = [productId];
   if (skuId > 0) {
@@ -1404,7 +1404,7 @@ export async function adminGenerateGiftCards(c: Ctx): Promise<Response> {
 }
 
 export async function adminListGiftCards(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['g.deleted_at IS NULL'];
   const params: unknown[] = [];
   const status = q(c, 'status').trim().toLowerCase();
@@ -1619,7 +1619,6 @@ export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
   const txnId = await c.db.nextId('wallet_transactions');
   const now = new Date().toISOString();
   const cardId = rowInt(card.id);
-  let balanceBefore = 0n;
   let balanceAfter = 0n;
   try {
     await c.db.tx(async (tx) => {
@@ -1636,16 +1635,14 @@ export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
         [userId],
       );
       if (!accountRow) throw new ApiError(500, 'error.gift_card_redeem_failed');
-      balanceBefore = parseMoney(accountRow.balance);
       await tx.run(
         `UPDATE gift_cards SET status = 'redeemed', redeemed_user_id = ?, redeemed_at = ?, wallet_txn_id = ?, updated_at = ?
          WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
         [userId, now, txnId, now, cardId],
       );
       await tx.guard(`(SELECT status FROM gift_cards WHERE id = ${cardId}) = 'redeemed'`);
-      const credited = await creditWalletInTx(
+      await creditWalletInTx(
         tx,
-        balanceBefore,
         {
           userId,
           amount,
@@ -1657,7 +1654,6 @@ export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
         },
         now,
       );
-      balanceAfter = credited.balanceAfter;
     });
   } catch (err) {
     if (err instanceof ApiError) throw err;
@@ -1665,6 +1661,8 @@ export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
     if (latest && rowString(latest.status) === 'redeemed') throw new ApiError(400, 'error.gift_card_redeemed');
     throw new ApiError(500, 'error.gift_card_redeem_failed');
   }
+  const txnRow = await c.db.get<Record<string, unknown>>('SELECT balance_after FROM wallet_transactions WHERE id = ?', [txnId]);
+  balanceAfter = parseMoney(txnRow?.balance_after ?? 0);
   return ok(c, {
     gift_card: {
       id: cardId,
@@ -1721,7 +1719,7 @@ function randomInviteCode(): string {
 }
 
 export async function adminListInviteCodes(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['1 = 1'];
   const params: unknown[] = [];
   const code = q(c, 'code').trim().toUpperCase();
@@ -1848,7 +1846,7 @@ export async function adminDeleteInviteCode(c: Ctx): Promise<Response> {
 
 export async function adminListInviteCodeUsers(c: Ctx): Promise<Response> {
   const id = Number(c.params.id ?? 0) || 0;
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const countRow = await c.db.get<{ total: unknown }>(
     'SELECT COUNT(*) AS total FROM users WHERE invite_code_id = ? AND deleted_at IS NULL',
     [id],

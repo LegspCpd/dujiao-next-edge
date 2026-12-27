@@ -24,7 +24,7 @@ function trimRightSlash(url: string): string {
 }
 
 export async function adminListSiteConnections(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const countRow = await c.db.get<{ total: unknown }>('SELECT COUNT(*) AS total FROM site_connections WHERE deleted_at IS NULL');
   const total = rowInt(countRow?.total);
   const rows = await c.db.all(
@@ -88,7 +88,7 @@ export async function adminCreateSiteConnection(c: Ctx): Promise<Response> {
       markupPercent,
       roundingMode,
       categoryMarkups ? JSON.stringify(categoryMarkups) : null,
-      autoSyncPrice ? 1 : 0,
+      autoSyncPrice,
       now,
       now,
     ],
@@ -175,7 +175,7 @@ export async function adminUpdateSiteConnection(c: Ctx): Promise<Response> {
       markupPercent,
       roundingMode,
       categoryMarkups ? JSON.stringify(categoryMarkups) : null,
-      autoSyncPrice ? 1 : 0,
+      autoSyncPrice,
       nowIso(),
       id,
     ],
@@ -228,7 +228,7 @@ export async function adminPingSiteConnection(c: Ctx): Promise<Response> {
   const nextStatus = okFlag && conn.status === 'pending' ? 'active' : conn.status;
   await c.db.run(
     'UPDATE site_connections SET last_ping_at = ?, last_ping_ok = ?, status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL',
-    [now, okFlag ? 1 : 0, nextStatus, now, id],
+    [now, okFlag, nextStatus, now, id],
   );
   if (pingError) {
     const message = pingError instanceof Error ? pingError.message : String(pingError);

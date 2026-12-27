@@ -1,4 +1,4 @@
-import { invalidateRbacCache, validatePassword } from '../../core/auth';
+import { canonicalizeIpOrCidr, invalidateRbacCache, validatePassword } from '../../core/auth';
 import { hashPassword, randomBytes, sha256Hex } from '../../core/crypto';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, forbidden, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
@@ -20,14 +20,35 @@ function str(v: unknown): string {
 const BUILTIN_ROLE_NAMES = new Set(BUILTIN_ROLE_SEEDS.map((s) => s.role));
 
 function isImmutableBuiltinRole(role: string): boolean {
-  return BUILTIN_ROLE_NAMES.has(role);
+  const normalized = role.startsWith('role:') ? role : `role:${role}`;
+  return BUILTIN_ROLE_NAMES.has(normalized.slice(5));
 }
 
 function normalizeRoleName(raw: string): string {
-  const role = str(raw).replace(/^role:/, '');
+  let role = str(raw).replace(/ /g, '_');
   if (!role) throw badRequest('error.bad_request');
-  if (!/^[A-Za-z0-9_.:-]{1,64}$/.test(role)) throw badRequest('error.bad_request');
+  if (!role.startsWith('role:')) role = `role:${role}`;
+  if (role === 'role:') throw badRequest('error.bad_request');
   return role;
+}
+
+async function ensureRole(c: Ctx, raw: string): Promise<string> {
+  const role = normalizeRoleName(raw);
+  if (role === 'role:__anchor__') throw badRequest('error.bad_request');
+  const existing = await c.db.get(`SELECT id FROM casbin_rule WHERE ptype = 'g' AND v0 = ? AND v1 = 'role:__anchor__'`, [role]);
+  if (!existing) {
+    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, 'role:__anchor__')`, [role]);
+    await invalidateRbacCache(c);
+  }
+  return role;
+}
+
+function parseGoQueryBool(c: Ctx, key: string): boolean {
+  const raw = q(c, key).trim();
+  if (!raw) return false;
+  if (['1', 't', 'T', 'true', 'TRUE', 'True'].includes(raw)) return true;
+  if (['0', 'f', 'F', 'false', 'FALSE', 'False'].includes(raw)) return false;
+  throw badRequest('error.bad_request');
 }
 
 function normalizeObject(raw: string): string {
@@ -103,11 +124,11 @@ export async function listAuthzRoles(c: Ctx): Promise<Response> {
   const { groups } = await loadRbacRules(c);
   const roleSet = new Set<string>();
   for (const g of groups) {
-    if (g.v0.startsWith('role:') && g.v0 !== 'role:__anchor__') roleSet.add(g.v0.slice(5));
-    if (g.v1.startsWith('role:') && g.v1 !== 'role:__anchor__') roleSet.add(g.v1.slice(5));
+    if (g.v0.startsWith('role:') && g.v0 !== 'role:__anchor__') roleSet.add(g.v0);
+    if (g.v1.startsWith('role:') && g.v1 !== 'role:__anchor__') roleSet.add(g.v1);
   }
   const roles = [...roleSet].sort();
-  const includeMetadata = q(c, 'include_metadata') === 'true' || q(c, 'include_metadata') === '1';
+  const includeMetadata = parseGoQueryBool(c, 'include_metadata');
   if (!includeMetadata) return ok(c, roles);
   return ok(c, roles.map((role) => ({ role, immutable: isImmutableBuiltinRole(role) })));
 }
@@ -115,12 +136,7 @@ export async function listAuthzRoles(c: Ctx): Promise<Response> {
 export async function createAuthzRole(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
   const body = await readJson<any>(c);
-  const role = normalizeRoleName(str(body.role));
-  const subject = `role:${role}`;
-  const existing = await c.db.get(`SELECT id FROM casbin_rule WHERE ptype = 'g' AND v0 = ? AND v1 = 'role:__anchor__'`, [subject]);
-  if (!existing) {
-    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, 'role:__anchor__')`, [subject]);
-  }
+  const role = await ensureRole(c, str(body.role));
   await invalidateRbacCache(c);
   await recordAuthzAudit(c, { action: 'role_create', role, detail: { role } });
   return ok(c, { role });
@@ -129,9 +145,9 @@ export async function createAuthzRole(c: Ctx): Promise<Response> {
 export async function deleteAuthzRole(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
   const role = normalizeRoleName(c.params.role ?? '');
+  if (role === 'role:__anchor__') throw badRequest('error.bad_request');
   if (isImmutableBuiltinRole(role)) throw new ApiError(400, 'error.authz_builtin_role_immutable');
-  const subject = `role:${role}`;
-  await c.db.run(`DELETE FROM casbin_rule WHERE (ptype = 'g' AND (v0 = ? OR v1 = ?)) OR (ptype = 'p' AND v0 = ?)`, [subject, subject, subject]);
+  await c.db.run(`DELETE FROM casbin_rule WHERE (ptype = 'g' AND (v0 = ? OR v1 = ?)) OR (ptype = 'p' AND v0 = ?)`, [role, role, role]);
   await invalidateRbacCache(c);
   await recordAuthzAudit(c, { action: 'role_delete', role, detail: { role } });
   return ok(c, null);
@@ -140,26 +156,24 @@ export async function deleteAuthzRole(c: Ctx): Promise<Response> {
 export async function getAuthzRolePolicies(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
   const role = normalizeRoleName(c.params.role ?? '');
-  const subject = `role:${role}`;
-  const rows = await c.db.all<Record<string, unknown>>(`SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = ? ORDER BY v1, v2`, [subject]);
+  const rows = await c.db.all<Record<string, unknown>>(`SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = ? ORDER BY v1, v2`, [role]);
   return ok(
     c,
-    rows.map((r) => ({ subject, object: rowString(r.v1), action: rowString(r.v2) })),
+    rows.map((r) => ({ subject: role, object: normalizeObject(rowString(r.v1)), action: rowString(r.v2).toUpperCase() })),
   );
 }
 
 export async function grantAuthzPolicy(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
   const body = await readJson<any>(c);
-  const role = normalizeRoleName(str(body.role));
-  if (isImmutableBuiltinRole(role)) throw new ApiError(400, 'error.authz_builtin_role_immutable');
+  if (isImmutableBuiltinRole(str(body.role))) throw new ApiError(400, 'error.authz_builtin_role_immutable');
+  const role = await ensureRole(c, str(body.role));
   const object = normalizeObject(str(body.object));
   const action = str(body.action).toUpperCase();
   if (!action) throw badRequest('error.bad_request');
-  const subject = `role:${role}`;
-  const existing = await c.db.get(`SELECT id FROM casbin_rule WHERE ptype = 'p' AND v0 = ? AND v1 = ? AND v2 = ?`, [subject, object, action]);
+  const existing = await c.db.get(`SELECT id FROM casbin_rule WHERE ptype = 'p' AND v0 = ? AND v1 = ? AND v2 = ?`, [role, object, action]);
   if (!existing) {
-    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1, v2) VALUES ('p', ?, ?, ?)`, [subject, object, action]);
+    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1, v2) VALUES ('p', ?, ?, ?)`, [role, object, action]);
   }
   await invalidateRbacCache(c);
   await recordAuthzAudit(c, { action: 'policy_grant', role, object, method: action, detail: { role, object, method: action } });
@@ -174,8 +188,7 @@ export async function revokeAuthzPolicy(c: Ctx): Promise<Response> {
   const object = normalizeObject(str(body.object));
   const action = str(body.action).toUpperCase();
   if (!action) throw badRequest('error.bad_request');
-  const subject = `role:${role}`;
-  await c.db.run(`DELETE FROM casbin_rule WHERE ptype = 'p' AND v0 = ? AND v1 = ? AND v2 = ?`, [subject, object, action]);
+  await c.db.run(`DELETE FROM casbin_rule WHERE ptype = 'p' AND v0 = ? AND v1 = ? AND v2 = ?`, [role, object, action]);
   await invalidateRbacCache(c);
   await recordAuthzAudit(c, { action: 'policy_revoke', role, object, method: action, detail: { role, object, method: action } });
   return ok(c, null);
@@ -205,7 +218,7 @@ async function adminRolesMap(c: Ctx): Promise<Map<number, string[]>> {
     if (!Number.isFinite(adminId)) continue;
     if (!g.v1.startsWith('role:') || g.v1 === 'role:__anchor__') continue;
     if (!map.has(adminId)) map.set(adminId, new Set());
-    map.get(adminId)!.add(g.v1.slice(5));
+    map.get(adminId)!.add(g.v1);
   }
   const out = new Map<number, string[]>();
   for (const [id, set] of map) out.set(id, [...set].sort());
@@ -221,7 +234,9 @@ export async function listAuthzAdmins(c: Ctx): Promise<Response> {
 
 function normalizeAdminUsername(raw: string): string {
   const username = str(raw);
-  if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) throw new ApiError(400, 'error.admin_username_invalid');
+  if (Array.from(username).length < 3 || Array.from(username).length > 64 || /\s/.test(username)) {
+    throw new ApiError(400, 'error.admin_username_invalid');
+  }
   return username;
 }
 
@@ -246,7 +261,7 @@ export async function createAuthzAdmin(c: Ctx): Promise<Response> {
   const isSuper = isSuperRequested || username.toLowerCase() === 'admin';
   await c.db.run(
     `INSERT INTO admins (id, username, password_hash, token_version, is_super, created_at) VALUES (?, ?, ?, 0, ?, ?)`,
-    [id, username, hash, isSuper ? 1 : 0, now],
+    [id, username, hash, isSuper, now],
   );
   await recordAuthzAudit(c, {
     action: 'admin_create',
@@ -302,7 +317,7 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
   if (updatedFields.includes('is_super')) tokenVersion += 1;
   await c.db.run(
     `UPDATE admins SET username = ?, is_super = ?, password_hash = ?, token_version = ?, token_invalid_before = ? WHERE id = ?`,
-    [username, isSuper ? 1 : 0, passwordHash, tokenVersion, tokenInvalidBefore, id],
+    [username, isSuper, passwordHash, tokenVersion, tokenInvalidBefore, id],
   );
   await recordAuthzAudit(c, {
     action: 'admin_update',
@@ -338,31 +353,40 @@ export async function deleteAuthzAdmin(c: Ctx): Promise<Response> {
 
 export async function getAuthzAdminRoles(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
-  const id = Number(c.params.id ?? 0) || 0;
-  const admin = await c.db.get('SELECT id FROM admins WHERE id = ? AND deleted_at IS NULL', [id]);
-  if (!admin) throw new ApiError(400, 'error.admin_id_invalid');
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId)) throw new ApiError(400, 'error.admin_id_invalid');
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ApiError(400, 'error.admin_id_invalid');
   const rolesMap = await adminRolesMap(c);
   return ok(c, rolesMap.get(id) ?? []);
 }
 
 export async function setAuthzAdminRoles(c: Ctx): Promise<Response> {
   await ensureRbacSeeded(c);
-  const id = Number(c.params.id ?? 0) || 0;
+  const rawId = String(c.params.id ?? '').trim();
+  if (!/^\d+$/.test(rawId)) throw new ApiError(400, 'error.admin_id_invalid');
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ApiError(400, 'error.admin_id_invalid');
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!admin) throw new ApiError(400, 'error.admin_id_invalid');
   rejectNonSuperEscalation(c, rowBool(admin.is_super));
   const body = await readJson<any>(c);
-  const roles = Array.isArray(body.roles) ? body.roles.map((r: unknown) => normalizeRoleName(String(r ?? ''))) : [];
+  const rawRoles: unknown[] = Array.isArray(body.roles) ? body.roles : [];
+  const roles: string[] = [];
+  for (const r of rawRoles) {
+    const role = await ensureRole(c, String(r ?? ''));
+    if (!roles.includes(role)) roles.push(role);
+  }
   await c.db.run(`DELETE FROM casbin_rule WHERE ptype = 'g' AND v0 = ?`, [`admin:${id}`]);
-  for (const role of [...new Set(roles)]) {
-    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, ?)`, [`admin:${id}`, `role:${role}`]);
+  for (const role of roles) {
+    await c.db.run(`INSERT INTO casbin_rule (ptype, v0, v1) VALUES ('g', ?, ?)`, [`admin:${id}`, role]);
   }
   await invalidateRbacCache(c);
   await recordAuthzAudit(c, {
     action: 'admin_roles_update',
     targetAdminId: id,
     targetUsername: rowString(admin.username),
-    detail: { target_admin_id: id, target_username: rowString(admin.username), roles },
+    detail: { target_admin_id: id, target_username: rowString(admin.username), roles: rawRoles },
   });
   return ok(c, null);
 }
@@ -374,27 +398,11 @@ function normalizeIpWhitelist(entries: unknown): string[] {
   if (entries.length > 100) throw new ApiError(400, 'error.admin_api_token_ip_whitelist');
   const out: string[] = [];
   for (const raw of entries) {
-    const entry = str(raw);
-    if (!entry) throw new ApiError(400, 'error.admin_api_token_ip_whitelist');
-    if (!isValidIpOrCidr(entry)) throw new ApiError(400, 'error.admin_api_token_ip_whitelist');
-    if (!out.includes(entry)) out.push(entry);
+    const canonical = canonicalizeIpOrCidr(str(raw));
+    if (!canonical) throw new ApiError(400, 'error.admin_api_token_ip_whitelist');
+    if (!out.includes(canonical)) out.push(canonical);
   }
   return out;
-}
-
-function isValidIpOrCidr(entry: string): boolean {
-  const [addr, prefix] = entry.split('/');
-  if (prefix !== undefined && !/^\d{1,3}$/.test(prefix)) return false;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(addr)) {
-    if (!addr.split('.').every((p) => Number(p) >= 0 && Number(p) <= 255)) return false;
-    if (prefix !== undefined && Number(prefix) > 32) return false;
-    return true;
-  }
-  if (!addr.includes(':')) return false;
-  if (addr.includes('%')) return false;
-  if (!/^[0-9a-fA-F:]+$/.test(addr)) return false;
-  if (prefix !== undefined && Number(prefix) > 128) return false;
-  return addr.split('::').length <= 2;
 }
 
 function mapApiToken(row: Record<string, unknown>, admin: Record<string, unknown> | null, now: number): Record<string, unknown> {
@@ -448,7 +456,7 @@ export async function createAdminApiToken(c: Ctx): Promise<Response> {
   const expiresRaw = str(body.expires_at);
   const expiresDate = expiresRaw ? new Date(expiresRaw) : null;
   const now = Date.now();
-  if (!name || name.length > 80 || !expiresDate || Number.isNaN(expiresDate.getTime()) || expiresDate.getTime() <= now || expiresDate.getTime() > now + 365 * 86400 * 1000) {
+  if (!name || Array.from(name).length > 80 || !expiresDate || Number.isNaN(expiresDate.getTime()) || expiresDate.getTime() <= now || expiresDate.getTime() > now + 365 * 86400 * 1000) {
     throw new ApiError(400, 'error.admin_api_token_input');
   }
   const ipWhitelist = normalizeIpWhitelist(body.ip_whitelist);
@@ -472,7 +480,8 @@ export async function revokeAdminApiToken(c: Ctx): Promise<Response> {
   if (c.admin?.viaApiToken) throw forbidden('error.forbidden');
   const id = Number(c.params.id ?? 0) || 0;
   const tokenId = Number(c.params.token_id ?? 0) || 0;
-  if (!id || !tokenId) throw badRequest('error.bad_request');
+  if (!id) throw new ApiError(400, 'error.admin_id_invalid');
+  if (!tokenId) throw badRequest('error.bad_request');
   const now = new Date().toISOString();
   const res = await c.db.run('UPDATE admin_api_tokens SET revoked_at = ? WHERE id = ? AND admin_id = ? AND revoked_at IS NULL', [now, tokenId, id]);
   if (!res.changes) throw new ApiError(404, 'error.admin_api_token_not_found');
@@ -484,7 +493,8 @@ export async function rotateAdminApiToken(c: Ctx): Promise<Response> {
   if (c.admin?.viaApiToken) throw forbidden('error.forbidden');
   const id = Number(c.params.id ?? 0) || 0;
   const tokenId = Number(c.params.token_id ?? 0) || 0;
-  if (!id || !tokenId) throw badRequest('error.bad_request');
+  if (!id) throw new ApiError(400, 'error.admin_id_invalid');
+  if (!tokenId) throw badRequest('error.bad_request');
   const token = await c.db.get<Record<string, unknown>>('SELECT * FROM admin_api_tokens WHERE id = ? AND admin_id = ?', [tokenId, id]);
   if (!token) throw new ApiError(404, 'error.admin_api_token_not_found');
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [id]);
@@ -507,7 +517,7 @@ export async function rotateAdminApiToken(c: Ctx): Promise<Response> {
 // ---------- Audit logs ----------
 
 export async function listAuthzAuditLogs(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['1 = 1'];
   const params: unknown[] = [];
   const operatorId = Number(q(c, 'operator_admin_id')) || 0;

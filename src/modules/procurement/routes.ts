@@ -30,7 +30,7 @@ function parseFilter(c: Ctx, withStatus: boolean): ProcurementListFilter {
 }
 
 export async function adminListProcurementOrders(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const filter = parseFilter(c, true);
   filter.page = page;
   filter.pageSize = pageSize;

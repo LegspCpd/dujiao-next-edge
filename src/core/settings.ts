@@ -1,5 +1,6 @@
 import { cacheGetJson, cacheSetJson, type Cache } from './cache';
 import { jsonParam, rowJson, rowString, type Db } from './db';
+import { parseRfc3339Strict } from './reporting';
 
 export const SETTING_KEYS = {
   siteConfig: 'site_config',
@@ -172,9 +173,10 @@ export async function getRegistrationConfig(db: Db): Promise<RegistrationConfig>
 
 export async function getWalletConfig(db: Db): Promise<{ wallet_only_payment: boolean; wallet_recharge_channel_ids: number[] }> {
   const stored = await getSetting(db, SETTING_KEYS.walletConfig);
+  const rawIds = stored?.recharge_channel_ids !== undefined ? stored.recharge_channel_ids : stored?.wallet_recharge_channel_ids;
   return {
     wallet_only_payment: parseBool(stored?.wallet_only_payment, false),
-    wallet_recharge_channel_ids: parseNumberArray(stored?.wallet_recharge_channel_ids),
+    wallet_recharge_channel_ids: parseNumberArray(rawIds),
   };
 }
 
@@ -212,11 +214,67 @@ export async function getNavConfig(db: Db): Promise<SettingMap> {
   );
 }
 
+const HOME_ANNOUNCEMENT_TYPES = new Set(['normal', 'info', 'warning']);
+const ANNOUNCEMENT_LOCALES = ['zh-CN', 'zh-TW', 'en-US'];
+
+function normalizeAnnouncementText(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function normalizeAnnouncementLocalizedField(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const lang of ANNOUNCEMENT_LOCALES) out[lang] = '';
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const obj = raw as Record<string, unknown>;
+  for (const lang of ANNOUNCEMENT_LOCALES) out[lang] = normalizeAnnouncementText(obj[lang]);
+  return out;
+}
+
+function normalizeAnnouncementTime(raw: unknown): string {
+  const text = normalizeAnnouncementText(raw);
+  if (!text) return '';
+  return parseRfc3339Strict(text) ? text : '';
+}
+
+function fnv1a32(input: string): number {
+  let hash = 0x811c9dc5;
+  const bytes = new TextEncoder().encode(input);
+  for (const b of bytes) {
+    hash ^= b;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function homeAnnouncementVersion(annType: string, title: Record<string, string>, content: Record<string, string>): string {
+  let payload = annType;
+  for (const lang of ANNOUNCEMENT_LOCALES) {
+    payload += '\0' + (title[lang] ?? '') + '\0' + (content[lang] ?? '');
+  }
+  return fnv1a32(payload).toString(16).padStart(8, '0');
+}
+
 export async function getActiveHomeAnnouncement(db: Db): Promise<SettingMap | null> {
   const stored = await getSetting(db, SETTING_KEYS.homeAnnouncement);
   if (!stored) return null;
-  if (stored.enabled === false) return null;
-  return stored;
+  let annType = normalizeAnnouncementText(stored.type);
+  if (!HOME_ANNOUNCEMENT_TYPES.has(annType)) annType = 'normal';
+  if (!parseBool(stored.enabled, false)) return null;
+  const startAt = normalizeAnnouncementTime(stored.start_at);
+  const endAt = normalizeAnnouncementTime(stored.end_at);
+  const now = Date.now();
+  if (startAt) {
+    const start = Date.parse(startAt);
+    if (!Number.isNaN(start) && now < start) return null;
+  }
+  if (endAt) {
+    const end = Date.parse(endAt);
+    if (!Number.isNaN(end) && now > end) return null;
+  }
+  const title = normalizeAnnouncementLocalizedField(stored.title);
+  const content = normalizeAnnouncementLocalizedField(stored.content);
+  if (!ANNOUNCEMENT_LOCALES.some((lang) => content[lang].trim() !== '')) return null;
+  return { type: annType, title, content, version: homeAnnouncementVersion(annType, title, content) };
 }
 
 export async function getTelegramAuthConfig(db: Db): Promise<SettingMap> {
@@ -243,6 +301,7 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
   const site = await getSiteConfig(db);
   const registration = await getRegistrationConfig(db);
   const wallet = await getWalletConfig(db);
+  const checkout = await getCheckoutConfig(db);
   const captcha = await getCaptchaConfig(db);
   const telegram = await getTelegramAuthConfig(db);
   const google = await getGoogleAuthConfig(db);
@@ -250,6 +309,19 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
   const nav = await getNavConfig(db);
   const smtp = await getSmtpConfig(db);
   const announcement = await getActiveHomeAnnouncement(db);
+
+  const telegramEnabled = parseBool(telegram.enabled, false);
+  const telegramBotToken = String(telegram.bot_token || '').trim();
+  const telegramClientSecret = String(telegram.client_secret || '').trim();
+  const telegramOidcRedirect = String(telegram.oidc_redirect_uri || '').trim();
+  const botIdMatch = telegramBotToken.match(/^(\d+):/);
+  const telegramMode = !telegramEnabled
+    ? ''
+    : telegramClientSecret && telegramOidcRedirect && botIdMatch
+      ? 'oidc'
+      : telegramBotToken
+        ? 'widget'
+        : '';
 
   const data: SettingMap = {
     ...site,
@@ -260,11 +332,13 @@ export async function buildPublicConfig(db: Db, cache: Cache, appVersion = 'edge
     contact: site.contact ?? { telegram: '', whatsapp: '' },
     scripts: site.scripts ?? [],
     payment_channels: [],
+    default_payment_channel_id: checkout.default_payment_channel_id,
     captcha: publicCaptchaSetting(captcha),
     telegram_auth: {
-      enabled: parseBool(telegram.enabled, false),
-      bot_username: String(telegram.bot_username || ''),
-      mini_app_url: String(telegram.mini_app_url || ''),
+      enabled: telegramEnabled,
+      bot_username: String(telegram.bot_username || '').trim(),
+      mini_app_url: String(telegram.mini_app_url || '').trim(),
+      mode: telegramMode,
     },
     google_auth: {
       enabled: parseBool(google.enabled, false) && String(google.client_id || '').trim() !== '',

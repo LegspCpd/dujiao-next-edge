@@ -1,4 +1,5 @@
 import { utf8 } from '../../core/crypto';
+import { validateOutboundUrl } from '../../core/net';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { attachOrderRelations, mapOrderRow, type OrderEntity } from '../order/service';
 import { HEADER_API_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, signUpstream } from '../upstream/adapter';
@@ -86,8 +87,10 @@ async function deliverCallback(
   const timestamp = Number(payload.timestamp ?? Math.floor(Date.now() / 1000));
   const signature = await signUpstream(apiSecret, 'POST', SIGNATURE_PATH, timestamp, bodyBytes);
   try {
-    const res = await fetch(url, {
+    const target = await validateOutboundUrl(url);
+    const res = await fetch(target.toString(), {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         'Content-Type': 'application/json',
         [HEADER_API_KEY]: apiKey,
@@ -95,7 +98,9 @@ async function deliverCallback(
         [HEADER_SIGNATURE]: signature,
       },
       body: bodyText,
+      signal: AbortSignal.timeout(15000),
     });
+    if (res.status >= 300 && res.status < 400) return false;
     const text = await res.text().catch(() => '');
     if (res.status !== 200) return false;
     try {

@@ -1,10 +1,10 @@
 import { rowInt, rowString, rowTime } from '../../core/db';
 import type { Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
+import { formatRfc3339InZone, resolveReportingWindow as resolveCoreReportingWindow, type ReportingWindow } from '../../core/reporting';
 import { DOMAIN_STATUS, DOMAIN_TYPE, DOMAIN_VERIFICATION, PROFILE_STATUS, SETTLEMENT_STATUS, WITHDRAW_STATUS, BALANCE_STATUS, LEDGER_TYPE, LEDGER_STATUS, roundDiv } from './common';
 
 const PAID_STATUSES = ['paid', 'fulfilling', 'partially_delivered', 'partially_refunded', 'delivered', 'completed'];
-const CUSTOM_MAX_DAYS = 90;
 
 export interface ReportingQuery {
   range: string;
@@ -14,129 +14,31 @@ export interface ReportingQuery {
   forceRefresh: boolean;
 }
 
-export interface ReportingWindow {
-  range: string;
-  startAt: Date;
-  endAt: Date;
-  timezone: string;
-}
+export type { ReportingWindow };
 
-function isValidTimeZone(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function localTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
-function tzOffsetMs(date: Date, timeZone: string): number {
-  const dtf = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    hour12: false,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
-  const parts = dtf.formatToParts(date);
-  const map: Record<string, string> = {};
-  for (const p of parts) map[p.type] = p.value;
-  const hour = map.hour === '24' ? '00' : map.hour;
-  const asUTC = Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), Number(hour), Number(map.minute), Number(map.second));
-  return asUTC - date.getTime();
-}
-
-function zonedMidnight(year: number, month: number, day: number, timeZone: string): Date {
-  const guess = Date.UTC(year, month - 1, day, 0, 0, 0);
-  const offset = tzOffsetMs(new Date(guess), timeZone);
-  let result = guess - offset;
-  const offset2 = tzOffsetMs(new Date(result), timeZone);
-  if (offset2 !== offset) result = guess - offset2;
-  return new Date(result);
-}
-
-function zonedDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
-  const dtf = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' });
-  const parts = dtf.formatToParts(date);
-  const map: Record<string, string> = {};
-  for (const p of parts) map[p.type] = p.value;
-  return { year: Number(map.year), month: Number(map.month), day: Number(map.day) };
-}
-
-function zonedMidnightPlusDays(year: number, month: number, day: number, deltaDays: number, timeZone: string): Date {
-  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
-  return zonedMidnight(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, shifted.getUTCDate(), timeZone);
-}
-
-export function resolveReportingWindow(input: ReportingQuery, now: Date = new Date()): ReportingWindow {
-  let rangeKey = (input.range || '').trim().toLowerCase();
-  if (!rangeKey) rangeKey = '7d';
-  let timezone = (input.timezone || '').trim();
-  let location = localTimeZone();
-  if (timezone) {
-    if (isValidTimeZone(timezone)) location = timezone;
-    else timezone = '';
-  }
-  if (!timezone) timezone = location;
-
-  const parts = zonedDateParts(now, location);
-  const todayStart = zonedMidnight(parts.year, parts.month, parts.day, location);
-  let startAt: Date;
-  let endAt: Date;
-  switch (rangeKey) {
-    case 'today':
-      startAt = todayStart;
-      endAt = zonedMidnightPlusDays(parts.year, parts.month, parts.day, 1, location);
-      break;
-    case '7d':
-      startAt = zonedMidnightPlusDays(parts.year, parts.month, parts.day, -6, location);
-      endAt = zonedMidnightPlusDays(parts.year, parts.month, parts.day, 1, location);
-      break;
-    case '30d':
-      startAt = zonedMidnightPlusDays(parts.year, parts.month, parts.day, -29, location);
-      endAt = zonedMidnightPlusDays(parts.year, parts.month, parts.day, 1, location);
-      break;
-    case 'custom': {
-      if (!input.from || !input.to) throw new Error('range_invalid');
-      const from = new Date(input.from);
-      const to = new Date(input.to);
-      if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw new Error('range_invalid');
-      if (to.getTime() < from.getTime() || to.getTime() - from.getTime() > CUSTOM_MAX_DAYS * 86400 * 1000) {
-        throw new Error('range_invalid');
-      }
-      startAt = from;
-      endAt = new Date(to.getTime() + 1000);
-      break;
-    }
-    default:
-      throw new Error('range_invalid');
-  }
-  if (endAt.getTime() <= startAt.getTime()) throw new Error('range_invalid');
-  return { range: rangeKey, startAt, endAt, timezone };
+function resolveWindow(input: ReportingQuery, now: Date = new Date()): ReportingWindow {
+  return resolveCoreReportingWindow(
+    {
+      range: input.range,
+      from: input.from ? new Date(input.from) : null,
+      to: input.to ? new Date(input.to) : null,
+      timezone: input.timezone,
+    },
+    now,
+  );
 }
 
 function windowFromTo(window: ReportingWindow): { from: string; to: string } {
   return {
-    from: window.startAt.toISOString(),
-    to: new Date(window.endAt.getTime() - 1000).toISOString(),
+    from: formatRfc3339InZone(window.startAt, window.timezone),
+    to: formatRfc3339InZone(new Date(window.endAt.getTime() - 1000), window.timezone),
   };
 }
 
 // ---------- overview ----------
 
 export async function getOperationsOverview(c: Ctx, input: ReportingQuery): Promise<Record<string, unknown>> {
-  const window = resolveReportingWindow(input);
+  const window = resolveWindow(input);
   const { from, to } = windowFromTo(window);
   const startIso = window.startAt.toISOString();
   const endIso = window.endAt.toISOString();
@@ -295,7 +197,7 @@ export async function getOperationsOverview(c: Ctx, input: ReportingQuery): Prom
 // ---------- finance ----------
 
 export async function getOperationsFinance(c: Ctx, input: ReportingQuery): Promise<Record<string, unknown>> {
-  const window = resolveReportingWindow(input);
+  const window = resolveWindow(input);
   const { from, to } = windowFromTo(window);
   const startIso = window.startAt.toISOString();
   const endIso = window.endAt.toISOString();

@@ -84,7 +84,7 @@ function mapMedia(row: Record<string, unknown>): Record<string, unknown> {
 // ---------- Public ----------
 
 export async function listPublicPosts(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const type = q(c, 'type').trim();
   const search = q(c, 'search').trim();
   const where = ['deleted_at IS NULL', 'is_published = ?'];
@@ -213,7 +213,7 @@ export async function listPublicPostCategories(c: Ctx): Promise<Response> {
 // ---------- Admin: posts ----------
 
 export async function adminListPosts(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const type = q(c, 'type').trim();
   const search = q(c, 'search').trim();
   const where = ['deleted_at IS NULL'];
@@ -448,7 +448,7 @@ export async function adminPatchPostCategoryStatus(c: Ctx): Promise<Response> {
 // ---------- Admin: banners ----------
 
 export async function adminListBanners(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const position = q(c, 'position').trim();
   const where = ['deleted_at IS NULL'];
   const params: unknown[] = [];
@@ -566,7 +566,7 @@ export async function adminDeleteBanner(c: Ctx): Promise<Response> {
 // ---------- Admin: media ----------
 
 export async function adminListMedia(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const scene = q(c, 'scene').trim();
   const search = q(c, 'search').trim();
   const where = ['deleted_at IS NULL'];

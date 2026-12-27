@@ -82,7 +82,8 @@ export async function issueAdminToken(
 ): Promise<{ token: string; expiresAt: string }> {
   const cfg = serverConfig(c.env);
   const now = Math.floor(Date.now() / 1000);
-  const sst = sessionStartedAt && sessionStartedAt > 0 ? sessionStartedAt : now;
+  let sst = sessionStartedAt && sessionStartedAt > 0 ? sessionStartedAt : now;
+  if (sst > now) sst = now;
   let exp = now + cfg.jwtExpireHours * 3600;
   if (cfg.jwtMaxSessionHours > 0) {
     const limit = sst + cfg.jwtMaxSessionHours * 3600;
@@ -210,30 +211,39 @@ const API_TOKEN_FINANCIAL_ROUTES = new Set<string>([
   'POST /api/v1/admin/users/:id/wallet/adjust',
 ]);
 
-function ipToBigInt(ip: string): { value: bigint; bits: number } | null {
-  const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    let value = 0n;
-    for (let i = 1; i <= 4; i++) {
-      const n = Number(v4[i]);
-      if (n > 255) return null;
-      value = (value << 8n) | BigInt(n);
-    }
-    return { value, bits: 32 };
+function parseIpv4(ip: string): bigint | null {
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  let value = 0n;
+  for (let i = 1; i <= 4; i++) {
+    if (m[i].length > 1 && m[i].startsWith('0')) return null;
+    const n = Number(m[i]);
+    if (n > 255) return null;
+    value = (value << 8n) | BigInt(n);
   }
+  return value;
+}
+
+function parseIpv6(ip: string): bigint | null {
   if (!ip.includes(':')) return null;
   let addr = ip.toLowerCase();
-  const zoneIdx = addr.indexOf('%');
-  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
-  const mapped = addr.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-  if (mapped) return ipToBigInt(mapped[1]);
+  if (addr.includes('%')) return null;
+  let tail: bigint | null = null;
+  const lastColon = addr.lastIndexOf(':');
+  const tailPart = addr.slice(lastColon + 1);
+  if (tailPart.includes('.')) {
+    const v4 = parseIpv4(tailPart);
+    if (v4 === null) return null;
+    tail = v4;
+    addr = addr.slice(0, lastColon + 1) + '0:0';
+  }
   const halves = addr.split('::');
   if (halves.length > 2) return null;
   const left = halves[0] ? halves[0].split(':') : [];
   const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
   const missing = 8 - left.length - right.length;
   if (halves.length === 1 && left.length !== 8) return null;
-  if (missing < 0) return null;
+  if (halves.length === 2 && missing < 1) return null;
   const groups = [...left, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...right];
   if (groups.length !== 8) return null;
   let value = 0n;
@@ -241,7 +251,85 @@ function ipToBigInt(ip: string): { value: bigint; bits: number } | null {
     if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
     value = (value << 16n) | BigInt(parseInt(g, 16));
   }
-  return { value, bits: 128 };
+  if (tail !== null) value = (value & ~0xffffffffn) | tail;
+  return value;
+}
+
+function ipToBigInt(ip: string): { value: bigint; bits: number } | null {
+  const trimmed = ip.trim();
+  if (!trimmed) return null;
+  const v4 = parseIpv4(trimmed);
+  if (v4 !== null) return { value: v4, bits: 32 };
+  const v6 = parseIpv6(trimmed);
+  if (v6 === null) return null;
+  if (v6 >> 32n === 0xffffn) return { value: v6 & 0xffffffffn, bits: 32 };
+  return { value: v6, bits: 128 };
+}
+
+function parseWhitelistEntry(entry: string): { value: bigint; bits: number; prefix: number } | null {
+  const trimmed = entry.trim();
+  if (!trimmed) return null;
+  const slash = trimmed.indexOf('/');
+  const addrPart = slash >= 0 ? trimmed.slice(0, slash) : trimmed;
+  const prefixPart = slash >= 0 ? trimmed.slice(slash + 1) : '';
+  if (slash >= 0 && !/^\d{1,3}$/.test(prefixPart)) return null;
+  const v4 = parseIpv4(addrPart);
+  if (v4 !== null) {
+    const prefix = slash >= 0 ? Number(prefixPart) : 32;
+    if (prefix > 32) return null;
+    const shift = BigInt(32 - prefix);
+    return { value: (v4 >> shift) << shift, bits: 32, prefix };
+  }
+  const v6 = parseIpv6(addrPart);
+  if (v6 === null) return null;
+  const prefix = slash >= 0 ? Number(prefixPart) : 128;
+  if (prefix > 128) return null;
+  if (v6 >> 32n === 0xffffn) {
+    if (prefix < 96) return null;
+    const v4val = v6 & 0xffffffffn;
+    const p = prefix - 96;
+    const shift = BigInt(32 - p);
+    return { value: (v4val >> shift) << shift, bits: 32, prefix: p };
+  }
+  const shift = BigInt(128 - prefix);
+  return { value: (v6 >> shift) << shift, bits: 128, prefix };
+}
+
+function formatIp(value: bigint, bits: number): string {
+  if (bits === 32) {
+    const parts: string[] = [];
+    for (let i = 3; i >= 0; i--) parts.push(String((value >> BigInt(i * 8)) & 0xffn));
+    return parts.join('.');
+  }
+  const groups: number[] = [];
+  for (let i = 7; i >= 0; i--) groups.push(Number((value >> BigInt(i * 16)) & 0xffffn));
+  let bestStart = -1;
+  let bestLen = 0;
+  for (let i = 0; i < 8; ) {
+    if (groups[i] !== 0) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && groups[j] === 0) j++;
+    if (j - i > bestLen) {
+      bestStart = i;
+      bestLen = j - i;
+    }
+    i = j;
+  }
+  if (bestLen < 2) return groups.map((g) => g.toString(16)).join(':');
+  const head = groups.slice(0, bestStart).map((g) => g.toString(16)).join(':');
+  const tail = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(':');
+  return `${head}::${tail}`;
+}
+
+export function canonicalizeIpOrCidr(entry: string): string | null {
+  const parsed = parseWhitelistEntry(entry);
+  if (!parsed) return null;
+  const addr = formatIp(parsed.value, parsed.bits);
+  if (parsed.prefix === parsed.bits) return addr;
+  return `${addr}/${parsed.prefix}`;
 }
 
 function ipAllowedByWhitelist(entries: string[], source: string): boolean {
@@ -251,13 +339,11 @@ function ipAllowedByWhitelist(entries: string[], source: string): boolean {
   if (!src) return false;
   let matched = false;
   for (const entry of entries) {
-    const [addrPart, prefixPart] = entry.split('/');
-    const net = ipToBigInt(addrPart);
-    if (!net || net.bits !== src.bits) return false;
-    const prefix = prefixPart === undefined ? net.bits : Number(prefixPart);
-    if (!Number.isInteger(prefix) || prefix < 0 || prefix > net.bits) return false;
-    const shift = BigInt(net.bits - prefix);
-    if (net.value >> shift === src.value >> shift) matched = true;
+    const parsed = parseWhitelistEntry(entry);
+    if (!parsed) return false;
+    if (parsed.bits !== src.bits) continue;
+    const shift = BigInt(parsed.bits - parsed.prefix);
+    if (parsed.value >> shift === src.value >> shift) matched = true;
   }
   return matched;
 }
@@ -443,16 +529,26 @@ function collectRoles(state: RbacState, subject: string): Set<string> {
   return roles;
 }
 
+export function normalizeRbacObject(raw: string): string {
+  let normalized = (raw || '').trim();
+  if (!normalized) return '/';
+  if (!normalized.startsWith('/')) normalized = '/' + normalized;
+  if (normalized.startsWith('/api/v1/')) return normalized.slice('/api/v1'.length);
+  if (normalized === '/api/v1') return '/';
+  return normalized;
+}
+
 export async function enforceAdmin(c: Ctx, adminId: number, path: string, method: string): Promise<boolean> {
   const state = await loadRbacState(c);
   const subject = `admin:${adminId}`;
   const roles = collectRoles(state, subject);
   roles.add(subject);
   const act = method.toUpperCase();
+  const obj = normalizeRbacObject(path);
   for (const p of state.policies) {
     if (!roles.has(p.subject)) continue;
     if (p.action !== '*' && p.action.toUpperCase() !== act) continue;
-    if (keyMatch2(path, p.object)) return true;
+    if (keyMatch2(obj, p.object)) return true;
   }
   return false;
 }
@@ -461,7 +557,8 @@ export function requireAdminRbac(): Middleware {
   return async (c, next) => {
     if (!c.admin) throw unauthorized('error.unauthorized');
     if (c.admin.isSuper) return next();
-    const allowed = await enforceAdmin(c, c.admin.adminId, c.url.pathname, c.method);
+    const resource = String(c.state.routePattern || c.url.pathname);
+    const allowed = await enforceAdmin(c, c.admin.adminId, resource, c.method);
     if (!allowed) throw forbidden('error.forbidden');
     return next();
   };

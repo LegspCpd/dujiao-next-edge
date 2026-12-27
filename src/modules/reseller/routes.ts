@@ -93,6 +93,7 @@ import {
 } from './finance';
 import { getUserOrderDetail, listAdminOrders, listUserOrders, statsUserOrders, type OrderListInput } from './orders';
 import { getOperationsFinance, getOperationsOverview, type ReportingQuery } from './operations';
+import { ReportingRangeError } from '../../core/reporting';
 
 // ---------- helpers ----------
 
@@ -261,6 +262,7 @@ const USER_ORDER_RULES: Partial<Record<ResellerErrorCode, ErrorRule>> = {
 
 function toApiError(err: unknown, rules: Partial<Record<ResellerErrorCode, ErrorRule>>, fallbackKey: string): ApiError {
   if (err instanceof ApiError) return err;
+  if (err instanceof ReportingRangeError) return new ApiError(400, 'error.bad_request');
   if (err instanceof ResellerError) {
     if (err.code === 'site_config_field_invalid') {
       return new ApiError(400, siteConfigFieldErrorKey(err.field));

@@ -1,4 +1,4 @@
-import { rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Tx } from '../../core/db';
+import { isTxGuardError, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Tx } from '../../core/db';
 import { ApiError, type Ctx } from '../../core/http';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getOrderConfig, getPaymentFeeConfig, getSiteConfig, getWalletConfig } from '../../core/settings';
@@ -34,6 +34,7 @@ import {
 } from '../order/service';
 import {
   applyOrderWalletBalanceInTx,
+  creditWalletInTx,
   ensureWalletAccount,
   releaseOrderWalletBalanceInTx,
 } from '../wallet/helpers';
@@ -1013,38 +1014,19 @@ async function creditUnderpaidToWalletInTx(
     [reference],
   );
   if (existing) return;
-  const account = await tx.get<Record<string, unknown>>(
-    'SELECT * FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL',
-    [order.user_id],
-  );
-  if (!account) throw new ApiError(500, 'error.payment_update_failed');
-  const before = parseMoney(account.balance);
-  const after = before + coveredAmount;
-  await tx.run('UPDATE wallet_accounts SET balance = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL', [
-    formatMoney(after),
-    nowIso,
-    order.user_id,
-  ]);
-  await tx.guard(
-    `(SELECT balance FROM wallet_accounts WHERE user_id = ${order.user_id} AND deleted_at IS NULL) = ${formatMoney(after)}`,
-  );
-  await tx.run(
-    `INSERT INTO wallet_transactions (id, user_id, operator_admin_id, order_id, recharge_order_id, type, direction, amount,
-      balance_before, balance_after, currency, reference, remark, created_at, updated_at)
-     VALUES (?, ?, NULL, ?, NULL, 'order_underpaid_credit', 'in', ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      txnId,
-      order.user_id,
-      order.id,
-      formatMoney(coveredAmount),
-      formatMoney(before),
-      formatMoney(after),
-      order.currency || 'CNY',
+  await creditWalletInTx(
+    tx,
+    {
+      userId: order.user_id,
+      amount: coveredAmount,
+      type: 'order_underpaid_credit',
       reference,
-      '支付金额不足以完成订单，款项已转入余额',
-      nowIso,
-      nowIso,
-    ],
+      remark: '支付金额不足以完成订单，款项已转入余额',
+      currency: order.currency || 'CNY',
+      orderId: order.id,
+      txnId,
+    },
+    nowIso,
   );
 }
 
@@ -1498,7 +1480,13 @@ export async function createPayment(
   let reusedPending = false;
   let orderPaidByWallet = false;
 
-  await db.tx(async (tx) => {
+  for (let attempt = 0; ; attempt++) {
+    payment = null;
+    order = null;
+    reusedPending = false;
+    orderPaidByWallet = false;
+    try {
+      await db.tx(async (tx) => {
     const lockedOrder = await loadOrderForTx(tx, input.orderId);
     if (!lockedOrder) throw new ApiError(404, 'error.order_not_found');
     if (lockedOrder.parent_id !== null) throw new ApiError(400, 'error.payment_invalid');
@@ -1678,7 +1666,13 @@ export async function createPayment(
     lockedOrder.updated_at = nowIso;
     payment = newPayment;
     order = lockedOrder;
-  });
+      });
+      break;
+    } catch (err) {
+      if (isTxGuardError(err) && attempt < 2) continue;
+      throw err;
+    }
+  }
 
   if (!order) throw new ApiError(500, 'error.order_create_failed');
   const processedOrder = order as OrderEntity;
@@ -2166,38 +2160,19 @@ async function handleWalletRechargeCallback(
         [reference],
       );
       if (!existing) {
-        const account = await tx.get<Record<string, unknown>>(
-          'SELECT * FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL',
-          [userId],
-        );
-        if (!account) throw new ApiError(500, 'error.payment_update_failed');
-        const before = parseMoney(account.balance);
-        const after = before + amount;
-        await tx.run('UPDATE wallet_accounts SET balance = ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL', [
-          formatMoney(after),
-          nowIso,
-          userId,
-        ]);
-        await tx.guard(
-          `(SELECT balance FROM wallet_accounts WHERE user_id = ${userId} AND deleted_at IS NULL) = ${formatMoney(after)}`,
-        );
-        await tx.run(
-          `INSERT INTO wallet_transactions (id, user_id, operator_admin_id, order_id, recharge_order_id, type, direction, amount,
-            balance_before, balance_after, currency, reference, remark, created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, ?, 'recharge', 'in', ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            creditTxnId,
+        await creditWalletInTx(
+          tx,
+          {
             userId,
-            rechargeId,
-            formatMoney(amount),
-            formatMoney(before),
-            formatMoney(after),
-            rowString(lockedRecharge.currency) || 'CNY',
+            amount,
+            type: 'recharge',
             reference,
-            rowString(lockedRecharge.remark).trim() || '在线充值到账',
-            nowIso,
-            nowIso,
-          ],
+            remark: rowString(lockedRecharge.remark).trim() || '在线充值到账',
+            currency: rowString(lockedRecharge.currency) || 'CNY',
+            rechargeOrderId: rechargeId,
+            txnId: creditTxnId,
+          },
+          nowIso,
         );
       }
       newlySucceeded = true;

@@ -341,7 +341,7 @@ export async function setMappingActive(c: Ctx, id: number, active: boolean): Pro
   const mapping = await getMappingRowByID(c.db, id);
   if (!mapping) throw new ApiError(404, 'error.mapping_not_found');
   await c.db.run('UPDATE product_mappings SET is_active = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [
-    active ? 1 : 0,
+    active,
     nowIso(),
     id,
   ]);
@@ -369,7 +369,7 @@ export async function deleteMapping(c: Ctx, id: number): Promise<void> {
       }
       await c.db.run(
         'UPDATE products SET is_mapped = FALSE, fulfillment_type = ?, is_active = ?, updated_at = ? WHERE id = ?',
-        [fulfillmentType, isActive ? 1 : 0, now, mapping.local_product_id],
+        [fulfillmentType, isActive, now, mapping.local_product_id],
       );
     }
   }
@@ -896,7 +896,7 @@ async function importUpstreamProductData(
         `INSERT INTO product_skus (id, product_id, sku_code, spec_values_json, price_amount, cost_price_amount,
           manual_stock_total, manual_stock_locked, manual_stock_sold, affiliate_rate_percent, is_active, sort_order, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, 0, ?, ?)`,
-        [sku.id, productId, sku.sku_code, JSON.stringify(sku.spec_values), sku.price_amount, sku.cost_price_amount, sku.is_active ? 1 : 0, now, now],
+        [sku.id, productId, sku.sku_code, JSON.stringify(sku.spec_values), sku.price_amount, sku.cost_price_amount, sku.is_active, now, now],
       );
     }
     await tx.run(
@@ -910,7 +910,7 @@ async function importUpstreamProductData(
         `INSERT INTO sku_mappings (id, product_mapping_id, local_sku_id, upstream_sku_id, upstream_price, upstream_stock,
           upstream_is_active, stock_synced_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [sm.id, mappingId, sm.local_sku_id, sm.upstream_sku_id, sm.upstream_price, sm.upstream_stock, sm.upstream_is_active ? 1 : 0, now, now, now],
+        [sm.id, mappingId, sm.local_sku_id, sm.upstream_sku_id, sm.upstream_price, sm.upstream_stock, sm.upstream_is_active, now, now, now],
       );
     }
     await tx.guard(`(SELECT COUNT(*) FROM product_mappings WHERE id = ${mappingId}) = 1`);
@@ -1116,7 +1116,7 @@ async function markUpstreamUnavailable(c: Ctx, mapping: MappingRow, status: stri
       await c.db.run('UPDATE product_skus SET is_active = FALSE, updated_at = ? WHERE id = ?', [now, sm.local_sku_id]);
     }
   }
-  const isActive = status === UPSTREAM_STATUS.deleted ? 0 : mapping.is_active ? 1 : 0;
+  const isActive = status === UPSTREAM_STATUS.deleted ? false : mapping.is_active;
   await c.db.run(
     'UPDATE product_mappings SET upstream_status = ?, last_synced_at = ?, is_active = ?, updated_at = ? WHERE id = ?',
     [status, now, isActive, now, mapping.id],
@@ -1238,13 +1238,13 @@ async function syncProductFromData(
     if (!Number.isFinite(upPrice)) {
       await c.db.run(
         'UPDATE sku_mappings SET upstream_is_active = ?, upstream_stock = ?, stock_synced_at = ?, updated_at = ? WHERE id = ?',
-        [upSku.is_active ? 1 : 0, rowInt(upSku.stock_quantity), now, now, sm.id],
+        [upSku.is_active, rowInt(upSku.stock_quantity), now, now, sm.id],
       );
       continue;
     }
     await c.db.run(
       'UPDATE sku_mappings SET upstream_price = ?, upstream_is_active = ?, upstream_stock = ?, stock_synced_at = ?, updated_at = ? WHERE id = ?',
-      [moneyOut(upPrice), upSku.is_active ? 1 : 0, rowInt(upSku.stock_quantity), now, now, sm.id],
+      [moneyOut(upPrice), upSku.is_active, rowInt(upSku.stock_quantity), now, now, sm.id],
     );
     const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
       sm.local_sku_id,
@@ -1258,7 +1258,7 @@ async function syncProductFromData(
       }
       await c.db.run(
         'UPDATE product_skus SET spec_values_json = ?, is_active = ?, price_amount = ?, cost_price_amount = ?, updated_at = ? WHERE id = ?',
-        [JSON.stringify(upSku.spec_values ?? {}), upSku.is_active ? 1 : 0, priceAmount, costPriceAmount, now, sm.local_sku_id],
+        [JSON.stringify(upSku.spec_values ?? {}), upSku.is_active, priceAmount, costPriceAmount, now, sm.local_sku_id],
       );
     }
   }
@@ -1281,7 +1281,7 @@ async function syncProductFromData(
           JSON.stringify(upSku.spec_values ?? {}),
           moneyOut(localPrice),
           moneyOut(convertCurrency(skuPrice, exchangeRate)),
-          upSku.is_active ? 1 : 0,
+          upSku.is_active,
           now,
           now,
         ],
@@ -1298,7 +1298,7 @@ async function syncProductFromData(
           rowInt(upSku.id),
           moneyOut(skuPrice),
           rowInt(upSku.stock_quantity),
-          upSku.is_active ? 1 : 0,
+          upSku.is_active,
           now,
           now,
           now,

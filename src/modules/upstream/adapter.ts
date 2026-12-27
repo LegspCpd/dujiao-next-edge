@@ -1,6 +1,7 @@
 import { bytesToHex, md5Hex, randomHex, timingSafeEqual, utf8 } from '../../core/crypto';
 import { nowIso, rowInt } from '../../core/db';
 import type { Ctx } from '../../core/http';
+import { readResponseBytesLimited } from '../../core/net';
 
 export const HEADER_API_KEY = 'Dujiao-Next-Api-Key';
 export const HEADER_TIMESTAMP = 'Dujiao-Next-Timestamp';
@@ -11,10 +12,10 @@ export class UpstreamHttpError extends Error {
   constructor(
     public readonly status: number,
     public readonly code: string,
-    message: string,
+    public readonly rawMessage: string,
     public readonly body: string,
   ) {
-    super(code ? `upstream responded with status ${status} (${code}): ${message}` : `upstream responded with status ${status}: ${body}`);
+    super(code ? `upstream responded with status ${status} (${code}): ${rawMessage}` : `upstream responded with status ${status}: ${body}`);
     this.name = 'UpstreamHttpError';
   }
 }
@@ -78,8 +79,10 @@ export function isTimestampValid(timestamp: number): boolean {
 }
 
 export function parseTimestamp(raw: string): number {
-  const n = Number(String(raw ?? '').trim());
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
+  const s = String(raw ?? '').trim();
+  if (!/^-?\d+$/.test(s)) return 0;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : 0;
 }
 
 // ---------- request pacing (per isolate, best-effort) ----------
@@ -409,7 +412,7 @@ export class DujiaoNextAdapter {
       return result as CreateUpstreamOrderResp;
     } catch (err) {
       if (err instanceof UpstreamHttpError && err.code) {
-        return { ok: false, error_code: err.code, error_message: err.message };
+        return { ok: false, error_code: err.code, error_message: err.rawMessage || err.message };
       }
       throw err;
     }
@@ -445,21 +448,41 @@ export class DujiaoNextAdapter {
     if (target.host.toLowerCase() !== base.host.toLowerCase()) {
       throw new Error(`download image: host not allowed: ${fullUrl}`);
     }
-    let res: Response;
+    let res: Response | null = null;
+    let current = target;
+    for (let hop = 0; hop <= 3; hop++) {
+      let next: Response;
+      try {
+        next = await fetch(current.toString(), { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(30000) });
+      } catch (err) {
+        throw new Error(`download image: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (next.status >= 300 && next.status < 400) {
+        const location = next.headers.get('location') || '';
+        if (!location) throw new Error(`download image: redirect without location`);
+        let redirectUrl: URL;
+        try {
+          redirectUrl = new URL(location, current);
+        } catch {
+          throw new Error(`download image: invalid redirect: ${location}`);
+        }
+        if (redirectUrl.host.toLowerCase() !== base.host.toLowerCase()) {
+          throw new Error(`download image: redirect host not allowed: ${redirectUrl.host}`);
+        }
+        current = redirectUrl;
+        continue;
+      }
+      res = next;
+      break;
+    }
+    if (!res) throw new Error('download image: too many redirects');
+    if (res.status !== 200) throw new Error(`download image: status ${res.status}`);
+    let buf: Uint8Array;
     try {
-      res = await fetch(target.toString(), { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(30000) });
+      buf = await readResponseBytesLimited(res, MAX_IMAGE_BYTES);
     } catch (err) {
       throw new Error(`download image: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (res.status !== 200) throw new Error(`download image: status ${res.status}`);
-    try {
-      const finalHost = new URL(res.url || target.toString()).host.toLowerCase();
-      if (finalHost !== base.host.toLowerCase()) throw new Error(`download image: redirect host not allowed: ${finalHost}`);
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('download image')) throw err;
-    }
-    const buf = new Uint8Array(await res.arrayBuffer());
-    if (buf.length > MAX_IMAGE_BYTES) throw new Error(`image exceeds ${MAX_IMAGE_BYTES} bytes`);
     if (buf.length === 0) throw new Error('download image: empty body');
 
     let ext = '';
@@ -502,7 +525,7 @@ function parseErrorMessage(text: string): string {
 }
 
 export function newUpstreamAdapter(conn: UpstreamConnection, c: Ctx): DujiaoNextAdapter {
-  if (conn.protocol && conn.protocol !== 'dujiao-next') {
+  if (conn.protocol !== 'dujiao-next') {
     throw new Error(`unsupported protocol: ${conn.protocol}`);
   }
   return new DujiaoNextAdapter(conn, c);

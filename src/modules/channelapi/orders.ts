@@ -6,6 +6,7 @@ import {
   cancelOrder,
   createOrder,
   ensureOrderCanceledIfExpired,
+  ensureOrderRefundStatusSynced,
   getOrderById,
   getOrderByUserOrderNo,
   listOrdersByUser,
@@ -432,8 +433,9 @@ export async function channelListOrders(c: Ctx): Promise<Response> {
 
 async function loadChannelOrderForUser(c: Ctx, orderId: number, userId: number): Promise<OrderEntity | null> {
   const order = await getOrderById(c.db, orderId);
-  if (!order || order.user_id !== userId) return null;
+  if (!order || order.user_id !== userId || order.parent_id !== null) return null;
   await ensureOrderCanceledIfExpired(c.db, order);
+  await ensureOrderRefundStatusSynced(c.db, order);
   return order;
 }
 

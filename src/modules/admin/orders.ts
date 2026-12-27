@@ -1,12 +1,15 @@
-import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { isTxGuardError, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
-import { getOrderConfig } from '../../core/settings';
+import { getOrderConfig, getSetting, SETTING_KEYS } from '../../core/settings';
 import {
   attachOrderRelations,
   calculateParentStatus,
   cancelOrderWithChildren,
+  ensureOrderCanceledIfExpired,
   ensureOrdersCanceledIfExpired,
+  ensureOrdersRefundStatusSynced,
+  ensureOrderRefundStatusSynced,
   mapOrderRow,
   ORDER_STATUS,
   syncParentStatus,
@@ -55,7 +58,8 @@ function adminOrderBase(order: OrderEntity): Record<string, unknown> {
   };
 }
 
-function adminOrderItem(item: OrderEntity['items'][number]): Record<string, unknown> {
+function adminOrderItem(item: OrderEntity['items'][number], promotionNames?: Map<number, string>): Record<string, unknown> {
+  const promotionName = item.promotion_id !== null ? promotionNames?.get(item.promotion_id) ?? '' : '';
   return {
     id: item.id,
     order_id: item.order_id,
@@ -75,31 +79,57 @@ function adminOrderItem(item: OrderEntity['items'][number]): Record<string, unkn
     promotion_discount_amount: item.promotion_discount,
     wholesale_discount_amount: item.wholesale_discount,
     ...(item.promotion_id !== null ? { promotion_id: item.promotion_id } : {}),
+    ...(promotionName ? { promotion_name: promotionName } : {}),
     fulfillment_type: item.fulfillment_type,
     manual_form_schema_snapshot: item.manual_form_schema_snapshot_json,
     manual_form_submission: item.manual_form_submission_json,
     instructions: item.instructions_json,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
   };
 }
 
 function adminFulfillment(f: NonNullable<OrderEntity['fulfillment']>): Record<string, unknown> {
+  const lines = f.payload ? f.payload.split('\n') : [];
+  const payload = lines.length > 100 ? lines.slice(0, 100).join('\n') : f.payload;
   return {
     id: f.id,
     order_id: f.order_id,
     type: f.type,
     status: f.status,
-    payload: f.payload,
+    payload,
+    payload_line_count: lines.length,
     delivery_data: f.logistics_json,
     delivered_by: f.delivered_by,
     delivered_at: f.delivered_at,
+    created_at: f.created_at,
+    updated_at: f.updated_at,
   };
 }
 
-function adminOrderFull(order: OrderEntity): Record<string, unknown> {
+function adminOrderFull(order: OrderEntity, promotionNames?: Map<number, string>): Record<string, unknown> {
   const out = adminOrderBase(order);
-  if (order.items.length) out.items = order.items.map(adminOrderItem);
+  if (order.items.length) out.items = order.items.map((item) => adminOrderItem(item, promotionNames));
   if (order.fulfillment) out.fulfillment = adminFulfillment(order.fulfillment);
-  if (order.children.length) out.children = order.children.map(adminOrderFull);
+  if (order.children.length) out.children = order.children.map((child) => adminOrderFull(child, promotionNames));
+  return out;
+}
+
+async function loadPromotionNames(db: Db, order: OrderEntity): Promise<Map<number, string>> {
+  const ids = new Set<number>();
+  const collect = (o: OrderEntity) => {
+    for (const item of o.items) if (item.promotion_id !== null && item.promotion_id > 0) ids.add(item.promotion_id);
+    for (const child of o.children) collect(child);
+  };
+  collect(order);
+  const out = new Map<number, string>();
+  if (!ids.size) return out;
+  const list = [...ids];
+  const rows = await db.all<Record<string, unknown>>(
+    `SELECT id, name FROM promotions WHERE id IN (${list.map(() => '?').join(',')})`,
+    list,
+  );
+  for (const row of rows) out.set(rowInt(row.id), rowString(row.name));
   return out;
 }
 
@@ -118,7 +148,7 @@ async function userInfoMap(db: Db, userIds: number[]): Promise<Map<number, { ema
 }
 
 export async function adminListOrders(c: Ctx): Promise<Response> {
-  const { page, pageSize, offset } = pageParams(c, 20, 100);
+  const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['o.deleted_at IS NULL', 'o.parent_id IS NULL'];
   const params: unknown[] = [];
   const status = q(c, 'status').trim();
@@ -177,6 +207,7 @@ export async function adminListOrders(c: Ctx): Promise<Response> {
   const orders: OrderEntity[] = [];
   for (const row of rows) orders.push(await attachOrderRelations(c.db, mapOrderRow(row) as OrderEntity));
   await ensureOrdersCanceledIfExpired(c.db, orders);
+  await ensureOrdersRefundStatusSynced(c.db, orders);
   const users = await userInfoMap(c.db, orders.map((o) => o.user_id));
   const items = orders.map((order) => {
     const base = adminOrderFull(order);
@@ -193,7 +224,10 @@ export async function adminGetOrder(c: Ctx): Promise<Response> {
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [id]);
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(c.db, mapOrderRow(row) as OrderEntity);
-  const out = adminOrderFull(order);
+  await ensureOrderCanceledIfExpired(c.db, order);
+  await ensureOrderRefundStatusSynced(c.db, order);
+  const promotionNames = await loadPromotionNames(c.db, order);
+  const out = adminOrderFull(order, promotionNames);
   if (order.user_id) {
     const u = await c.db.get<Record<string, unknown>>('SELECT email, display_name FROM users WHERE id = ?', [order.user_id]);
     if (u) {
@@ -256,7 +290,12 @@ export async function adminGetOrder(c: Ctx): Promise<Response> {
     });
   }
   if (payments.length) out.payments = payments;
-  out.refund_reverses_cost = false;
+  const dashboardSetting = await getSetting(c.db, SETTING_KEYS.dashboardConfig);
+  const accounting =
+    dashboardSetting && typeof dashboardSetting.accounting === 'object' && dashboardSetting.accounting
+      ? (dashboardSetting.accounting as Record<string, unknown>)
+      : {};
+  out.refund_reverses_cost = rowBool(accounting.refund_reverses_cost);
   return ok(c, out);
 }
 
@@ -340,7 +379,7 @@ export async function adminUpdateOrderStatus(c: Ctx): Promise<Response> {
   if (!isTransitionAllowed(order.status, target)) throw new ApiError(400, 'error.order_status_invalid');
   if (target === ORDER_STATUS.canceled && order.parent_id !== null) throw new ApiError(400, 'error.order_status_invalid');
   if (target === ORDER_STATUS.canceled) {
-    await cancelOrderWithChildren(c.db, order, true, 'order_canceled_by_admin');
+    await cancelOrderWithChildren(c.db, order, false, 'order_canceled_by_admin');
   } else {
     await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [target, now, id]);
   }
@@ -634,7 +673,7 @@ async function resolvePaymentFeeRefundAmount(
 
 async function applyRefund(
   c: Ctx,
-  order: OrderEntity,
+  orderInput: OrderEntity,
   amountRaw: string,
   remark: string,
   type: 'wallet' | 'manual',
@@ -642,162 +681,201 @@ async function applyRefund(
 ): Promise<{ order: Record<string, unknown>; refundRecord: Record<string, unknown>; transaction?: Record<string, unknown> }> {
   const amount = parseMoney(amountRaw);
   if (amount <= 0n) throw badRequest('error.bad_request');
-  if (type === 'wallet' && order.user_id === 0) throw badRequest('error.bad_request');
-  if (!order.paid_at) throw new ApiError(400, 'error.order_status_invalid');
+  if (type === 'wallet' && orderInput.user_id === 0) throw badRequest('error.bad_request');
   const orderCfg = await getOrderConfig(c.db);
-  const nowDate = new Date();
-  if (isOrderRefundWindowExpired(order.created_at, order.paid_at, orderCfg.max_refund_days, nowDate)) {
-    throw new ApiError(400, 'error.order_refund_expired');
-  }
-  const total = parseMoney(order.total_amount);
-  if (total <= 0n) throw new ApiError(400, 'error.order_status_invalid');
-  const refundedBefore = parseMoney(order.refunded_amount);
-  if (amount > total - refundedBefore) throw badRequest('error.bad_request');
-  const now = nowDate.toISOString();
-
-  let parentRow: Record<string, unknown> | null = null;
-  if (order.parent_id !== null && order.parent_id > 0) {
-    parentRow = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [order.parent_id]);
-    if (!parentRow) throw new ApiError(404, 'error.order_not_found');
-    const parentTotal = parseMoney(parentRow.total_amount);
-    const parentRefunded = parseMoney(parentRow.refunded_amount);
-    if (amount > parentTotal - parentRefunded) throw badRequest('error.bad_request');
-  }
-
-  let feeRefundedAmount = 0n;
-  if (type === 'manual' && paymentFeeRefunded) {
-    const snapshot = await loadPaymentFeeRefundSnapshot(c.db, order);
-    feeRefundedAmount = await resolvePaymentFeeRefundAmount(c.db, snapshot, amount, 0);
-  }
-
-  const newRefunded = refundedBefore + amount;
-  const markRefunded = newRefunded >= total;
-  const newStatus = markRefunded ? ORDER_STATUS.refunded : ORDER_STATUS.partiallyRefunded;
   const recordId = await c.db.nextId('order_refund_records');
-  const currency = (order.currency || 'CNY').toUpperCase();
+  const walletTxnId = type === 'wallet' ? await c.db.nextId('wallet_transactions') : 0;
+  const ledgerId = orderInput.reseller_id ? await c.db.nextId('reseller_ledger_entries') : 0;
+  const balanceId = orderInput.reseller_id ? await c.db.nextId('reseller_balance_accounts') : 0;
+  if (type === 'wallet') await ensureWalletAccount(c.db, orderInput.user_id);
 
-  let walletTxnId = 0;
-  let walletBalanceBefore = 0n;
-  if (type === 'wallet') {
-    const account = await ensureWalletAccount(c.db, order.user_id);
-    walletBalanceBefore = parseMoney(account.balance);
-    if (walletBalanceBefore < amount) throw new ApiError(400, 'error.insufficient_balance');
-    walletTxnId = await c.db.nextId('wallet_transactions');
-  }
-  const refundLevel = order.user_id > 0 ? await qualifiedRefundLevel(c.db, order.user_id) : null;
-
-  await c.db.tx(async (tx) => {
-    const locked = await tx.get<Record<string, unknown>>('SELECT status, refunded_amount FROM orders WHERE id = ? AND deleted_at IS NULL', [
-      order.id,
-    ]);
-    if (!locked) throw new ApiError(404, 'error.order_not_found');
-    if (parseMoney(locked.refunded_amount) !== refundedBefore) throw new ApiError(400, 'error.order_status_invalid');
-    if (parentRow) {
-      await tx.run('UPDATE orders SET refunded_amount = ?, updated_at = ? WHERE id = ?', [
-        formatMoney(parseMoney(parentRow.refunded_amount) + amount),
-        now,
-        order.parent_id,
-      ]);
+  let order: OrderEntity | null = null;
+  let refundedBefore = 0n;
+  let newStatus: string = ORDER_STATUS.partiallyRefunded;
+  for (let attempt = 0; ; attempt++) {
+    const row = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [orderInput.id]);
+    if (!row) throw new ApiError(404, 'error.order_not_found');
+    const current = await attachOrderRelations(c.db, mapOrderRow(row) as OrderEntity);
+    if (!current.paid_at) throw new ApiError(400, 'error.order_status_invalid');
+    const nowDate = new Date();
+    if (isOrderRefundWindowExpired(current.created_at, current.paid_at, orderCfg.max_refund_days, nowDate)) {
+      throw new ApiError(400, 'error.order_refund_expired');
     }
-    await tx.run('UPDATE orders SET refunded_amount = ?, status = ?, updated_at = ? WHERE id = ?', [
-      formatMoney(newRefunded),
-      newStatus,
-      now,
-      order.id,
-    ]);
-    if (order.parent_id === null) {
-      await tx.run('UPDATE orders SET status = ?, updated_at = ? WHERE parent_id = ? AND deleted_at IS NULL AND status <> ?', [
-        newStatus,
-        now,
-        order.id,
-        newStatus,
-      ]);
-    } else {
-      const parent = await tx.get<Record<string, unknown>>('SELECT status FROM orders WHERE id = ? AND deleted_at IS NULL', [order.parent_id]);
+    const total = parseMoney(current.total_amount);
+    if (total <= 0n) throw new ApiError(400, 'error.order_status_invalid');
+    const before = parseMoney(current.refunded_amount);
+    if (amount > total - before) throw badRequest('error.bad_request');
+    const now = nowDate.toISOString();
+
+    let parentRow: Record<string, unknown> | null = null;
+    let parentRefundedBefore = 0n;
+    if (current.parent_id !== null && current.parent_id > 0) {
+      parentRow = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [current.parent_id]);
+      if (!parentRow) throw new ApiError(404, 'error.order_not_found');
+      const parentTotal = parseMoney(parentRow.total_amount);
+      parentRefundedBefore = parseMoney(parentRow.refunded_amount);
+      if (amount > parentTotal - parentRefundedBefore) throw badRequest('error.bad_request');
+    }
+
+    let feeRefundedAmount = 0n;
+    if (type === 'manual' && paymentFeeRefunded) {
+      const snapshot = await loadPaymentFeeRefundSnapshot(c.db, current);
+      feeRefundedAmount = await resolvePaymentFeeRefundAmount(c.db, snapshot, amount, 0);
+    }
+
+    const newRefunded = before + amount;
+    const markRefunded = newRefunded >= total;
+    const status = markRefunded ? ORDER_STATUS.refunded : ORDER_STATUS.partiallyRefunded;
+    const currency = (current.currency || 'CNY').toUpperCase();
+    const refundLevel = current.user_id > 0 ? await qualifiedRefundLevel(c.db, current.user_id) : null;
+    let userTotals: { total_recharged: unknown; total_spent: unknown } | null = null;
+    if (current.user_id > 0) {
+      userTotals = await c.db.get<{ total_recharged: unknown; total_spent: unknown }>(
+        'SELECT total_recharged, total_spent FROM users WHERE id = ? AND deleted_at IS NULL',
+        [current.user_id],
+      );
+    }
+
+    let nextParentStatus: string | null = null;
+    if (current.parent_id !== null && current.parent_id > 0) {
+      const parent = await c.db.get<Record<string, unknown>>('SELECT status FROM orders WHERE id = ? AND deleted_at IS NULL', [current.parent_id]);
       if (parent) {
-        const children = await tx.all<{ status: unknown }>('SELECT status FROM orders WHERE parent_id = ? AND deleted_at IS NULL', [
-          order.parent_id,
-        ]);
+        const children = await c.db.all<{ id: unknown; status: unknown }>(
+          'SELECT id, status FROM orders WHERE parent_id = ? AND deleted_at IS NULL',
+          [current.parent_id],
+        );
         const parentStatus = rowString(parent.status);
         if (parentStatus !== ORDER_STATUS.canceled) {
-          const nextParent = calculateParentStatus(children.map((ch) => ({ status: rowString(ch.status) })), parentStatus);
-          if (nextParent && nextParent !== parentStatus) {
-            await tx.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [nextParent, now, order.parent_id]);
-          }
+          const next = calculateParentStatus(
+            children.map((ch) => ({ status: rowInt(ch.id) === current.id ? status : rowString(ch.status) })),
+            parentStatus,
+          );
+          if (next && next !== parentStatus) nextParentStatus = next;
         }
       }
     }
-    await tx.run(
-      `INSERT INTO order_refund_records (id, user_id, guest_email, order_id, type, amount, payment_fee_refunded, payment_fee_refunded_amount, currency, remark, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        recordId,
-        order.user_id,
-        order.guest_email || '',
-        order.id,
-        type,
-        formatMoney(amount),
-        paymentFeeRefunded ? 1 : 0,
-        formatMoney(feeRefundedAmount),
-        currency,
-        remark,
-        now,
-        now,
-      ],
-    );
-    if (type === 'wallet') {
-      await creditWalletInTx(
-        tx,
-        walletBalanceBefore,
-        {
-          userId: order.user_id,
-          amount,
-          type: 'admin_refund',
-          reference: `order:${order.id}:admin_refund:${recordId}`,
-          remark: remark || '管理员退款到余额',
-          currency: order.currency,
-          orderId: order.id,
-          operatorAdminId: c.admin?.adminId ?? null,
-          txnId: walletTxnId,
-        },
-        now,
-      );
-    }
-    if (order.user_id > 0) {
-      await tx.run(
-        `UPDATE users SET total_spent = CASE WHEN total_spent >= ? THEN total_spent - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
-        [formatMoney(amount), formatMoney(amount), now, order.user_id],
-      );
-    }
-    await tx.guard(`(SELECT refunded_amount FROM orders WHERE id = ${order.id}) = '${formatMoney(newRefunded)}'`);
-  });
 
-  if (order.user_id > 0) {
-    await checkAndDowngrade(c.db, order.user_id, refundLevel).catch((err) =>
-      console.error('[memberlevel] checkAndDowngrade failed', err),
-    );
-  }
-  await handleOrderRefunded(c.db, order, formatMoney(amount), formatMoney(refundedBefore), type === 'wallet' ? 'order_refunded_to_wallet' : 'order_refunded_manual').catch((err) =>
-    console.error('[affiliate] handleOrderRefunded failed', err),
-  );
-  if (order.reseller_id) {
-    await handleRefundDeduct(
-      c.db,
-      c.env,
-      { id: order.id, order_no: order.order_no, reseller_id: order.reseller_id, total_amount: order.total_amount, currency: order.currency },
-      { id: recordId, type, amount: formatMoney(amount), currency: order.currency },
-      refundedBefore,
-    ).catch((err) => console.error('[reseller] handleRefundDeduct failed', err));
+    const claimFrom = parentRow ? 'orders o, orders p' : 'orders o';
+    const claimWhere = parentRow
+      ? 'o.id = ? AND o.deleted_at IS NULL AND o.refunded_amount = ? AND p.id = ? AND p.deleted_at IS NULL AND p.refunded_amount = ?'
+      : 'o.id = ? AND o.deleted_at IS NULL AND o.refunded_amount = ?';
+    const claimParams = parentRow
+      ? [current.id, formatMoney(before), current.parent_id, formatMoney(parentRefundedBefore)]
+      : [current.id, formatMoney(before)];
+
+    try {
+      await c.db.tx(async (tx) => {
+        await tx.run(
+          `INSERT INTO order_refund_records (id, user_id, guest_email, order_id, type, amount, payment_fee_refunded, payment_fee_refunded_amount, currency, remark, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           FROM ${claimFrom}
+           WHERE ${claimWhere}`,
+          [
+            recordId,
+            current.user_id,
+            current.guest_email || '',
+            current.id,
+            type,
+            formatMoney(amount),
+            paymentFeeRefunded,
+            formatMoney(feeRefundedAmount),
+            currency,
+            remark,
+            now,
+            now,
+            ...claimParams,
+          ],
+        );
+        await tx.guard(`(SELECT COUNT(*) FROM order_refund_records WHERE id = ${recordId}) = 1`);
+        if (parentRow) {
+          await tx.run('UPDATE orders SET refunded_amount = ?, updated_at = ? WHERE id = ?', [
+            formatMoney(parentRefundedBefore + amount),
+            now,
+            current.parent_id,
+          ]);
+        }
+        await tx.run('UPDATE orders SET refunded_amount = ?, status = ?, updated_at = ? WHERE id = ?', [
+          formatMoney(newRefunded),
+          status,
+          now,
+          current.id,
+        ]);
+        if (current.parent_id === null) {
+          await tx.run('UPDATE orders SET status = ?, updated_at = ? WHERE parent_id = ? AND deleted_at IS NULL AND status <> ?', [
+            status,
+            now,
+            current.id,
+            status,
+          ]);
+        } else if (nextParentStatus) {
+          await tx.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [nextParentStatus, now, current.parent_id]);
+        }
+        if (type === 'wallet') {
+          await creditWalletInTx(
+            tx,
+            {
+              userId: current.user_id,
+              amount,
+              type: 'admin_refund',
+              reference: `order:${current.id}:admin_refund:${recordId}`,
+              remark: remark || '管理员退款到余额',
+              currency: current.currency,
+              orderId: current.id,
+              operatorAdminId: c.admin?.adminId ?? null,
+              txnId: walletTxnId,
+            },
+            now,
+          );
+        }
+        if (current.user_id > 0) {
+          await tx.run(
+            `UPDATE users SET total_spent = CASE WHEN total_spent >= ? THEN total_spent - ? ELSE 0 END, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+            [formatMoney(amount), formatMoney(amount), now, current.user_id],
+          );
+          await handleOrderRefunded(
+            tx,
+            current,
+            formatMoney(amount),
+            formatMoney(before),
+            type === 'wallet' ? 'order_refunded_to_wallet' : 'order_refunded_manual',
+          );
+        }
+        if (current.reseller_id) {
+          await handleRefundDeduct(
+            tx,
+            c.env,
+            { id: current.id, order_no: current.order_no, reseller_id: current.reseller_id, total_amount: current.total_amount, currency: current.currency },
+            { id: recordId, type, amount: formatMoney(amount), currency: current.currency },
+            before,
+            { ledgerId, balanceId },
+          );
+        }
+        if (current.user_id > 0 && refundLevel) {
+          const totalRecharged = parseMoney(userTotals?.total_recharged ?? 0);
+          const spentBefore = parseMoney(userTotals?.total_spent ?? 0);
+          const spentAfter = spentBefore > amount ? spentBefore - amount : 0n;
+          await checkAndDowngrade(tx, current.user_id, refundLevel, { totalRecharged, totalSpent: spentAfter });
+        }
+      });
+      order = current;
+      refundedBefore = before;
+      newStatus = status;
+      break;
+    } catch (err) {
+      if (isTxGuardError(err) && attempt < 2) continue;
+      throw err;
+    }
   }
 
-  const targetOrderId = order.parent_id !== null && order.parent_id > 0 ? order.parent_id : order.id;
+  const finalOrder = order as OrderEntity;
+  const targetOrderId = finalOrder.parent_id !== null && finalOrder.parent_id > 0 ? finalOrder.parent_id : finalOrder.id;
   const targetRow = await c.db.get<Record<string, unknown>>('SELECT status FROM orders WHERE id = ? AND deleted_at IS NULL', [targetOrderId]);
   const targetStatus = targetRow ? rowString(targetRow.status) : newStatus;
   if (targetStatus) await sendOrderStatusEmailForOrder(c, targetOrderId, targetStatus, recordId);
 
   const recordRow = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ?', [recordId]);
   const refundRecord = await buildAdminRefundItem(c, recordRow!);
-  const orderResp = await reloadAdminOrder(c, order.id);
+  const orderResp = await reloadAdminOrder(c, finalOrder.id);
   if (type === 'wallet') {
     const txnRow = await c.db.get<Record<string, unknown>>('SELECT * FROM wallet_transactions WHERE id = ?', [walletTxnId]);
     return { order: orderResp, refundRecord, transaction: txnRow ? walletTxnResp(txnRow) : undefined };
@@ -849,7 +927,7 @@ export async function adminUpdateOrderRefundPaymentFee(c: Ctx): Promise<Response
   }
   await c.db.run(
     'UPDATE order_refund_records SET payment_fee_refunded = ?, payment_fee_refunded_amount = ?, updated_at = ? WHERE id = ?',
-    [paymentFeeRefunded ? 1 : 0, formatMoney(feeAmount), new Date().toISOString(), id],
+    [paymentFeeRefunded, formatMoney(feeAmount), new Date().toISOString(), id],
   );
   const updated = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ?', [id]);
   return ok(c, await buildAdminRefundItem(c, updated!));

@@ -15,7 +15,7 @@ import {
 } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 import { getAvailableChannels } from '../payment/channels';
-import { capturePayment, createWalletRechargePayment, getPaymentById } from '../payment/service';
+import { capturePayment, createWalletRechargePayment, extractCryptoWalletInfo, getPaymentById } from '../payment/service';
 import { ensureWalletAccount, listWalletTransactions } from './service';
 
 function rechargeResp(row: Record<string, unknown>): Record<string, unknown> {
@@ -38,23 +38,27 @@ function rechargeResp(row: Record<string, unknown>): Record<string, unknown> {
 async function rechargePaymentPayload(c: Ctx, recharge: Record<string, unknown>, paymentId: number): Promise<Record<string, unknown>> {
   const account = await ensureWalletAccount(c.db, c.user!.userId);
   const payment = await getPaymentById(c.db, paymentId);
+  if (!payment) throw new ApiError(404, 'error.payment_not_found');
   const payload: Record<string, unknown> = {
     recharge: rechargeResp(recharge),
     recharge_no: rowString(recharge.recharge_no),
     recharge_status: rowString(recharge.status),
     account: { balance: account.balance },
+    payment_id: payment.id,
+    provider_type: payment.provider_type,
+    channel_type: payment.channel_type,
+    interaction_mode: payment.interaction_mode,
+    pay_url: payment.pay_url,
+    qr_code: payment.qr_code,
+    expires_at: payment.expired_at,
+    status: payment.status,
+    fee_policy: payment.fee_policy,
   };
-  if (payment) {
-    payload.payment_id = payment.id;
-    payload.provider_type = payment.provider_type;
-    payload.channel_type = payment.channel_type;
-    payload.interaction_mode = payment.interaction_mode;
-    payload.pay_url = payment.pay_url;
-    payload.qr_code = payment.qr_code;
-    payload.expires_at = payment.expired_at;
-    payload.status = payment.status;
-    payload.fee_policy = payment.fee_policy;
-  }
+  const info = extractCryptoWalletInfo(payment.provider_type, payment.interaction_mode, payment.provider_payload);
+  if (info.address) payload.wallet_address = info.address;
+  if (info.chainAmount) payload.chain_amount = info.chainAmount;
+  if (info.chain) payload.chain = info.chain;
+  if (info.tokenId) payload.token_id = info.tokenId;
   return payload;
 }
 
@@ -64,7 +68,7 @@ export async function getWallet(c: Ctx): Promise<Response> {
 }
 
 export async function getWalletTransactions(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const { items, total } = await listWalletTransactions(c.db, c.user!.userId, page, pageSize);
   return okPage(c, items, buildPagination(page, pageSize, total));
 }
@@ -109,7 +113,7 @@ export async function createWalletRecharge(c: Ctx): Promise<Response> {
 }
 
 export async function listWalletRecharges(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const status = q(c, 'status').trim();
   const rechargeNo = q(c, 'recharge_no').trim();
   const where = ['user_id = ?', 'deleted_at IS NULL'];
@@ -173,7 +177,11 @@ export async function captureWalletRechargePayment(c: Ctx): Promise<Response> {
     [paymentId, c.user!.userId],
   );
   if (!recharge) throw new ApiError(404, 'error.payment_not_found');
-  await capturePayment(c.db, paymentId, c);
+  try {
+    await capturePayment(c.db, paymentId, c);
+  } catch (err) {
+    if (!(err instanceof ApiError && err.statusCode === 400 && err.message === 'error.payment_provider_not_supported')) throw err;
+  }
   const refreshed = await c.db.get<Record<string, unknown>>(
     'SELECT * FROM wallet_recharge_orders WHERE id = ?',
     [rowInt(recharge.id)],

@@ -1,4 +1,4 @@
-import { nowIso, rowInt, rowString, type Db, type Tx } from '../../core/db';
+import { nowIso, rowInt, rowString, type Db, type Queryable } from '../../core/db';
 import type { Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 import {
@@ -55,7 +55,7 @@ async function requireProfileByUser(c: Ctx, userId: number): Promise<ResellerPro
 // ---------- balance refresh (inside tx) ----------
 
 export async function sumLedgerAmountGroupedByStatus(
-  tx: Tx,
+  tx: Queryable,
   resellerId: number,
   currency: string,
   statuses: string[],
@@ -76,7 +76,7 @@ export async function sumLedgerAmountGroupedByStatus(
 }
 
 async function getOrCreateBalanceAccount(
-  tx: Tx,
+  tx: Queryable,
   resellerId: number,
   currency: string,
   now: string,
@@ -99,7 +99,7 @@ async function getOrCreateBalanceAccount(
 }
 
 export async function refreshBalanceAccount(
-  tx: Tx,
+  tx: Queryable,
   resellerId: number,
   currencyRaw: string,
   now: string,

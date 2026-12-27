@@ -3,7 +3,7 @@ import { ApiError, channelFail, channelOk, clientIp, q, readJson, type Ctx } fro
 import { t } from '../../core/i18n';
 import { formatMoney, moneyStr, parseMoney } from '../../core/money';
 import { getWalletConfig } from '../../core/settings';
-import { ensureOrderCanceledIfExpired, getOrderById, getOrderByUserOrderNo, type OrderEntity } from '../order/service';
+import { ensureOrderCanceledIfExpired, ensureOrderRefundStatusSynced, getOrderById, getOrderByUserOrderNo, type OrderEntity } from '../order/service';
 import {
   getChannelById,
   listActiveChannels,
@@ -271,6 +271,7 @@ async function findChannelOrderByUser(db: Db, orderId: number, userId: number): 
   if (!order) return null;
   if (order.user_id !== userId || order.parent_id !== null) return null;
   await ensureOrderCanceledIfExpired(db, order);
+  await ensureOrderRefundStatusSynced(db, order);
   return order;
 }
 

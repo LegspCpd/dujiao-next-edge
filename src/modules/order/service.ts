@@ -133,6 +133,8 @@ export interface OrderItemRow {
   manual_form_schema_snapshot_json: Record<string, unknown>;
   manual_form_submission_json: Record<string, unknown>;
   instructions_json: Record<string, unknown>;
+  created_at: string | null;
+  updated_at: string | null;
 }
 
 export interface FulfillmentRow {
@@ -144,6 +146,8 @@ export interface FulfillmentRow {
   logistics_json: Record<string, unknown>;
   delivered_by: number | null;
   delivered_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
 }
 
 export interface OrderEntity extends OrderRow {
@@ -215,6 +219,8 @@ export function mapOrderItemRow(row: Record<string, unknown>): OrderItemRow {
     manual_form_schema_snapshot_json: rowJson<Record<string, unknown>>(row.manual_form_schema_snapshot_json, {}),
     manual_form_submission_json: rowJson<Record<string, unknown>>(row.manual_form_submission_json, {}),
     instructions_json: rowJson<Record<string, unknown>>(row.instructions_json, {}),
+    created_at: rowTime(row.created_at),
+    updated_at: rowTime(row.updated_at),
   };
 }
 
@@ -228,6 +234,8 @@ export function mapFulfillmentRow(row: Record<string, unknown>): FulfillmentRow 
     logistics_json: rowJson<Record<string, unknown>>(row.logistics_json, {}),
     delivered_by: rowIntOrNull(row.delivered_by),
     delivered_at: rowTime(row.delivered_at),
+    created_at: rowTime(row.created_at),
+    updated_at: rowTime(row.updated_at),
   };
 }
 
@@ -435,6 +443,7 @@ function resolveManualFormSubmission(
 export async function buildOrderResult(db: Db, input: BuildOrderParams): Promise<OrderBuildResult> {
   if (!input.items.length) throw new ApiError(400, 'error.order_item_invalid');
   if (input.isGuest && !input.guestEmail) throw new ApiError(400, 'error.guest_email_required');
+  if (input.isGuest) validateGuestPassword(input.guestPassword);
   const merged = mergeItems(input.items);
   const resellerOrder = isResellerTenant(input.tenant);
   if (resellerOrder && (input.couponCode || '').trim() !== '') {
@@ -1070,14 +1079,14 @@ export function calculateParentStatus(children: Array<{ status: string }>, curre
   return currentStatus;
 }
 
-export async function syncParentStatus(c: Ctx, parentId: number, now: string): Promise<string> {
+export async function syncParentStatusByDb(db: Db, parentId: number, now: string): Promise<string> {
   if (!parentId) return '';
-  const parent = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [parentId]);
+  const parent = await db.get<Record<string, unknown>>('SELECT * FROM orders WHERE deleted_at IS NULL AND id = ?', [parentId]);
   if (!parent) return '';
   if (rowIntOrNull(parent.parent_id) !== null) return '';
   const currentStatus = rowString(parent.status);
   if (currentStatus === ORDER_STATUS.canceled) return currentStatus;
-  const children = await c.db.all<{ status: unknown }>('SELECT status FROM orders WHERE deleted_at IS NULL AND parent_id = ?', [
+  const children = await db.all<{ status: unknown }>('SELECT status FROM orders WHERE deleted_at IS NULL AND parent_id = ?', [
     parentId,
   ]);
   const newStatus = calculateParentStatus(
@@ -1085,13 +1094,23 @@ export async function syncParentStatus(c: Ctx, parentId: number, now: string): P
     currentStatus,
   );
   if (!newStatus || newStatus === currentStatus) return currentStatus;
-  await c.db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [newStatus, now, parentId]);
+  await db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [newStatus, now, parentId]);
   return newStatus;
+}
+
+export async function syncParentStatus(c: Ctx, parentId: number, now: string): Promise<string> {
+  return syncParentStatusByDb(c.db, parentId, now);
 }
 
 // ---------- Cancel ----------
 
-export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollbackCoupon: boolean, reason = 'order_canceled'): Promise<void> {
+export async function cancelOrderWithChildren(
+  db: Db,
+  order: OrderEntity,
+  rollbackCoupon: boolean,
+  reason = 'order_canceled',
+  notifyAffiliate = true,
+): Promise<void> {
   const nowIso = new Date().toISOString();
   const childIds = order.children.map((c) => c.id);
   const allItems = order.children.length
@@ -1100,17 +1119,26 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
   const orderIds = [order.id, ...childIds];
 
   const manualReleases: Array<{ skuId: number; quantity: number }> = [];
+  const legacyReleases: Array<{ productId: number; quantity: number }> = [];
   const bySku = new Map<number, number>();
+  const byLegacyProduct = new Map<number, number>();
   for (const item of allItems) {
     if ((item.fulfillment_type || '').trim() !== 'manual') continue;
     if (!item.product_id || item.quantity <= 0) continue;
     if (item.sku_id > 0) bySku.set(item.sku_id, (bySku.get(item.sku_id) || 0) + item.quantity);
+    else byLegacyProduct.set(item.product_id, (byLegacyProduct.get(item.product_id) || 0) + item.quantity);
   }
   for (const [skuId, quantity] of bySku) {
     const skuRow = await db.get<Record<string, unknown>>('SELECT manual_stock_total FROM product_skus WHERE id = ? AND deleted_at IS NULL', [skuId]);
     if (!skuRow) continue;
     if (rowInt(skuRow.manual_stock_total) < 0) continue;
     manualReleases.push({ skuId, quantity });
+  }
+  for (const [productId, quantity] of byLegacyProduct) {
+    const productRow = await db.get<Record<string, unknown>>('SELECT manual_stock_total FROM products WHERE id = ? AND deleted_at IS NULL', [productId]);
+    if (!productRow) continue;
+    if (rowInt(productRow.manual_stock_total) < 0) continue;
+    legacyReleases.push({ productId, quantity });
   }
 
   const couponUsages = rollbackCoupon
@@ -1124,7 +1152,9 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
       `UPDATE orders SET status = ?, canceled_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND status = ?`,
       [ORDER_STATUS.canceled, nowIso, nowIso, order.id, ORDER_STATUS.pendingPayment],
     );
-    await tx.guard(`(SELECT status FROM orders WHERE id = ${order.id}) = '${ORDER_STATUS.canceled}'`);
+    await tx.guard(
+      `(SELECT status FROM orders WHERE id = ${order.id}) = '${ORDER_STATUS.canceled}' AND (SELECT canceled_at FROM orders WHERE id = ${order.id}) = '${nowIso}'`,
+    );
     for (const childId of childIds) {
       await tx.run(`UPDATE orders SET status = ?, canceled_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`, [
         ORDER_STATUS.canceled,
@@ -1145,6 +1175,13 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
         `UPDATE product_skus SET manual_stock_total = manual_stock_total + ?, manual_stock_locked = manual_stock_locked - ?
          WHERE id = ? AND deleted_at IS NULL AND manual_stock_total >= 0 AND manual_stock_locked >= ?`,
         [rel.quantity, rel.quantity, rel.skuId, rel.quantity],
+      );
+    }
+    for (const rel of legacyReleases) {
+      await tx.run(
+        `UPDATE products SET manual_stock_total = manual_stock_total + ?, manual_stock_locked = manual_stock_locked - ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL AND manual_stock_total >= 0 AND manual_stock_locked >= ?`,
+        [rel.quantity, rel.quantity, nowIso, rel.productId, rel.quantity],
       );
     }
     if (couponUsages.length) {
@@ -1170,7 +1207,9 @@ export async function cancelOrderWithChildren(db: Db, order: OrderEntity, rollba
     }
   });
 
-  await handleOrderCanceled(db, order.id, reason).catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));
+  if (notifyAffiliate) {
+    await handleOrderCanceled(db, order.id, reason).catch((err) => console.error('[affiliate] handleOrderCanceled failed', err));
+  }
   order.status = ORDER_STATUS.canceled;
   order.canceled_at = nowIso;
   order.updated_at = nowIso;
@@ -1189,7 +1228,7 @@ export async function cancelOrder(db: Db, orderId: number, userId: number): Prom
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
   if (order.status !== ORDER_STATUS.pendingPayment) throw new ApiError(400, 'error.order_cancel_not_allowed');
-  await cancelOrderWithChildren(db, order, true);
+  await cancelOrderWithChildren(db, order, true, 'order_canceled_by_user');
   return order;
 }
 
@@ -1200,7 +1239,7 @@ export async function ensureOrderCanceledIfExpired(db: Db, order: OrderEntity): 
   if (!order.expires_at) return;
   if (new Date(order.expires_at).getTime() > Date.now()) return;
   try {
-    await cancelOrderWithChildren(db, order, true);
+    await cancelOrderWithChildren(db, order, true, 'order_expired_canceled', false);
   } catch (err) {
     console.error('[order] lazy expire cancel failed', order.order_no, err);
   }
@@ -1208,6 +1247,54 @@ export async function ensureOrderCanceledIfExpired(db: Db, order: OrderEntity): 
 
 export async function ensureOrdersCanceledIfExpired(db: Db, orders: OrderEntity[]): Promise<void> {
   for (const order of orders) await ensureOrderCanceledIfExpired(db, order);
+}
+
+function expectedRefundStatus(order: OrderEntity): string {
+  if (!order) return '';
+  if (order.status.trim().toLowerCase() === ORDER_STATUS.canceled) return '';
+  if (!order.paid_at) return '';
+  const total = parseMoney(order.total_amount);
+  if (total <= 0n) return '';
+  const refunded = parseMoney(order.refunded_amount);
+  if (refunded <= 0n) return '';
+  if (refunded >= total) return ORDER_STATUS.refunded;
+  return ORDER_STATUS.partiallyRefunded;
+}
+
+async function ensureSingleOrderRefundStatusSynced(db: Db, order: OrderEntity, now: string): Promise<boolean> {
+  const target = expectedRefundStatus(order);
+  if (!target || order.status.trim().toLowerCase() === target) return false;
+  await db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [target, now, order.id]);
+  order.status = target;
+  order.updated_at = now;
+  return true;
+}
+
+export async function ensureOrderRefundStatusSynced(db: Db, order: OrderEntity): Promise<void> {
+  if (!order) return;
+  const now = new Date().toISOString();
+  let orderChanged = await ensureSingleOrderRefundStatusSynced(db, order, now);
+  for (const child of order.children) {
+    const changed = await ensureSingleOrderRefundStatusSynced(db, child, now);
+    if (changed) orderChanged = true;
+  }
+  if (order.children.length > 0) {
+    const refundStatus = expectedRefundStatus(order);
+    const parentStatus = refundStatus || calculateParentStatus(order.children.map((c) => ({ status: c.status })), order.status);
+    if (parentStatus && parentStatus.trim().toLowerCase() !== order.status.trim().toLowerCase()) {
+      await db.run('UPDATE orders SET status = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL', [parentStatus, now, order.id]);
+      order.status = parentStatus;
+      order.updated_at = now;
+    }
+    return;
+  }
+  if (order.parent_id !== null && orderChanged) {
+    await syncParentStatusByDb(db, order.parent_id, now);
+  }
+}
+
+export async function ensureOrdersRefundStatusSynced(db: Db, orders: OrderEntity[]): Promise<void> {
+  for (const order of orders) await ensureOrderRefundStatusSynced(db, order);
 }
 
 // ---------- Query ----------
@@ -1256,6 +1343,7 @@ export async function listOrdersByUser(db: Db, filter: OrderListFilter): Promise
     orders.push(await attachOrderRelations(db, mapOrderRow(row) as OrderEntity));
   }
   await ensureOrdersCanceledIfExpired(db, orders);
+  await ensureOrdersRefundStatusSynced(db, orders);
   return { orders, total };
 }
 
@@ -1289,6 +1377,7 @@ export async function getOrderByUserOrderNo(db: Db, orderNo: string, userId: num
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
   await ensureOrderCanceledIfExpired(db, order);
+  await ensureOrderRefundStatusSynced(db, order);
   return order;
 }
 
@@ -1301,6 +1390,7 @@ export async function getAnyOrderByUserOrderNo(db: Db, orderNo: string, userId: 
   if (!row) throw new ApiError(404, 'error.order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
   await ensureOrderCanceledIfExpired(db, order);
+  await ensureOrderRefundStatusSynced(db, order);
   return order;
 }
 
@@ -1326,6 +1416,7 @@ export async function listOrdersByGuest(
   const orders: OrderEntity[] = [];
   for (const row of rows) orders.push(await attachOrderRelations(db, mapOrderRow(row) as OrderEntity));
   await ensureOrdersCanceledIfExpired(db, orders);
+  await ensureOrdersRefundStatusSynced(db, orders);
   return { orders, total };
 }
 
@@ -1349,6 +1440,7 @@ export async function getGuestOrderByOrderNo(
   if (!row) throw new ApiError(404, 'error.guest_order_not_found');
   const order = await attachOrderRelations(db, mapOrderRow(row) as OrderEntity);
   await ensureOrderCanceledIfExpired(db, order);
+  await ensureOrderRefundStatusSynced(db, order);
   return order;
 }
 
@@ -1397,19 +1489,21 @@ export function orderSummary(order: OrderEntity): Record<string, unknown> {
   return out;
 }
 
-function fulfillmentResp(f: FulfillmentRow): Record<string, unknown> {
+function fulfillmentResp(f: FulfillmentRow, truncatePayload = false): Record<string, unknown> {
   const lines = f.payload ? f.payload.split('\n') : [];
+  let payload = f.payload;
+  if (truncatePayload && lines.length > 100) payload = lines.slice(0, 100).join('\n');
   return {
     type: maskFulfillmentType(f.type),
     status: f.status,
-    payload: f.payload,
+    payload,
     payload_line_count: lines.length,
     delivery_data: f.logistics_json,
     ...(f.delivered_at ? { delivered_at: f.delivered_at } : {}),
   };
 }
 
-export function orderDetail(order: OrderEntity): Record<string, unknown> {
+export function orderDetail(order: OrderEntity, truncatePayload = false): Record<string, unknown> {
   const paid = !!order.paid_at;
   const out: Record<string, unknown> = {
     order_no: order.order_no,
@@ -1432,8 +1526,8 @@ export function orderDetail(order: OrderEntity): Record<string, unknown> {
   if (order.guest_email) out.guest_email = order.guest_email;
   if (order.guest_locale) out.guest_locale = order.guest_locale;
   if (order.items.length) out.items = order.items.map((item) => orderItemResp(item, paid));
-  if (order.fulfillment) out.fulfillment = fulfillmentResp(order.fulfillment);
-  if (order.children.length) out.children = order.children.map((child) => orderDetail(child));
+  if (order.fulfillment) out.fulfillment = fulfillmentResp(order.fulfillment, truncatePayload);
+  if (order.children.length) out.children = order.children.map((child) => orderDetail(child, truncatePayload));
   return out;
 }
 

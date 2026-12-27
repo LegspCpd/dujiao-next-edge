@@ -28,7 +28,7 @@ function mapImportError(err: unknown): ApiError {
 }
 
 export async function adminListProductMappings(c: Ctx): Promise<Response> {
-  const { page, pageSize } = pageParams(c, 20, 100);
+  const { page, pageSize } = pageParams(c, 20, 200);
   const upstreamStatus = q(c, 'upstream_status').trim();
   if (upstreamStatus && !['active', 'inactive', 'deleted'].includes(upstreamStatus)) {
     throw new ApiError(400, 'error.invalid_upstream_status');
