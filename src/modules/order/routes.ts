@@ -18,7 +18,7 @@ import {
 } from '../../core/http';
 import { parseMoney } from '../../core/money';
 import { getAvailableChannels } from '../payment/channels';
-import { createPayment } from '../payment/service';
+import { createPayment, extractCryptoWalletInfo } from '../payment/service';
 import { tenantFromCtx } from '../reseller/tenant';
 import {
   allowedChannelIdsForItems,
@@ -196,15 +196,20 @@ async function respondCreateAndPay(
   useBalance: boolean,
 ): Promise<Response> {
   try {
-    const result = await createPayment(c.db, c.env, {
-      orderId: order.id,
-      channelId,
-      useBalance,
-      clientIp: clientIp(c),
-      isGuest: order.user_id === 0,
-      userId: order.user_id,
-      requestScheme: c.url.protocol.replace(':', ''),
-    });
+    const result = await createPayment(
+      c.db,
+      c.env,
+      {
+        orderId: order.id,
+        channelId,
+        useBalance,
+        clientIp: clientIp(c),
+        isGuest: order.user_id === 0,
+        userId: order.user_id,
+        requestScheme: c.url.protocol.replace(':', ''),
+      },
+      c,
+    );
     const resp: Record<string, unknown> = {
       order: detail,
       order_no: order.order_no,
@@ -214,12 +219,17 @@ async function respondCreateAndPay(
     };
     if (result.payment) {
       const p = result.payment;
+      const info = extractCryptoWalletInfo(p.provider_type, p.interaction_mode, p.provider_payload);
       resp.payment_id = p.id;
       resp.provider_type = p.provider_type;
       resp.channel_type = p.channel_type;
       resp.interaction_mode = p.interaction_mode;
       resp.pay_url = p.pay_url;
       resp.qr_code = p.qr_code;
+      if (info.address) resp.wallet_address = info.address;
+      if (info.chainAmount) resp.chain_amount = info.chainAmount;
+      if (info.chain) resp.chain = info.chain;
+      if (info.tokenId) resp.token_id = info.tokenId;
       resp.expires_at = p.expired_at;
     }
     return ok(c, resp);

@@ -1,3 +1,4 @@
+import { verifyCaptcha } from '../../core/captcha';
 import { randomBytes } from '../../core/crypto';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowStringOrNull, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
@@ -1408,15 +1409,24 @@ export async function adminListGiftCards(c: Ctx): Promise<Response> {
   const params: unknown[] = [];
   const status = q(c, 'status').trim().toLowerCase();
   if (status) {
-    where.push('g.status = ?');
-    params.push(status);
+    const nowIso = new Date().toISOString();
+    if (status === 'expired') {
+      where.push('g.status = ? AND g.expires_at IS NOT NULL AND g.expires_at < ?');
+      params.push('active', nowIso);
+    } else if (status === 'active') {
+      where.push('g.status = ? AND (g.expires_at IS NULL OR g.expires_at >= ?)');
+      params.push('active', nowIso);
+    } else {
+      where.push('g.status = ?');
+      params.push(status);
+    }
   }
-  const code = q(c, 'code').trim();
+  const code = q(c, 'code').trim().toUpperCase();
   if (code) {
     where.push('g.code LIKE ?');
     params.push(`%${code}%`);
   }
-  const batchNo = q(c, 'batch_no').trim();
+  const batchNo = q(c, 'batch_no').trim().toUpperCase();
   if (batchNo) {
     where.push('b.batch_no LIKE ?');
     params.push(`%${batchNo}%`);
@@ -1590,6 +1600,7 @@ export async function adminExportGiftCards(c: Ctx): Promise<Response> {
 
 export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
+  await verifyCaptcha(c, 'gift_card_redeem', body.captcha_payload);
   const code = str(body.code).toUpperCase();
   if (!code) throw new ApiError(400, 'error.gift_card_invalid');
   const userId = c.user!.userId;
@@ -1604,34 +1615,56 @@ export async function userRedeemGiftCard(c: Ctx): Promise<Response> {
   const amount = parseMoney(card.amount);
   if (amount <= 0n) throw new ApiError(400, 'error.gift_card_invalid');
   const currency = rowString(card.currency) || 'CNY';
-  const account = await ensureWalletAccount(c.db, userId);
-  const balanceBefore = parseMoney(account.balance);
+  await ensureWalletAccount(c.db, userId);
   const txnId = await c.db.nextId('wallet_transactions');
   const now = new Date().toISOString();
   const cardId = rowInt(card.id);
-  await c.db.tx(async (tx) => {
-    await creditWalletInTx(
-      tx,
-      balanceBefore,
-      {
-        userId,
-        amount,
-        type: 'gift_card_redeem',
-        reference: `gift_card:${cardId}`,
-        remark: `礼品卡兑换：${code}`,
-        currency,
-        txnId,
-      },
-      now,
-    );
-    await tx.run(
-      `UPDATE gift_cards SET status = 'redeemed', redeemed_user_id = ?, redeemed_at = ?, wallet_txn_id = ?, updated_at = ?
-       WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
-      [userId, now, txnId, now, cardId],
-    );
-    await tx.guard(`(SELECT status FROM gift_cards WHERE id = ${cardId}) = 'redeemed'`);
-  });
-  const balanceAfter = balanceBefore + amount;
+  let balanceBefore = 0n;
+  let balanceAfter = 0n;
+  try {
+    await c.db.tx(async (tx) => {
+      const locked = await tx.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [cardId]);
+      if (!locked) throw new ApiError(404, 'error.gift_card_not_found');
+      const lockedStatus = rowString(locked.status);
+      if (lockedStatus === 'redeemed') throw new ApiError(400, 'error.gift_card_redeemed');
+      if (lockedStatus === 'disabled') throw new ApiError(400, 'error.gift_card_disabled');
+      if (lockedStatus !== 'active') throw new ApiError(400, 'error.gift_card_invalid');
+      const lockedExpires = rowTime(locked.expires_at);
+      if (lockedExpires && new Date(lockedExpires).getTime() < Date.now()) throw new ApiError(400, 'error.gift_card_expired');
+      const accountRow = await tx.get<Record<string, unknown>>(
+        'SELECT balance FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL',
+        [userId],
+      );
+      if (!accountRow) throw new ApiError(500, 'error.gift_card_redeem_failed');
+      balanceBefore = parseMoney(accountRow.balance);
+      await tx.run(
+        `UPDATE gift_cards SET status = 'redeemed', redeemed_user_id = ?, redeemed_at = ?, wallet_txn_id = ?, updated_at = ?
+         WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
+        [userId, now, txnId, now, cardId],
+      );
+      await tx.guard(`(SELECT status FROM gift_cards WHERE id = ${cardId}) = 'redeemed'`);
+      const credited = await creditWalletInTx(
+        tx,
+        balanceBefore,
+        {
+          userId,
+          amount,
+          type: 'gift_card_redeem',
+          reference: `gift_card:${cardId}`,
+          remark: `礼品卡兑换：${code}`,
+          currency,
+          txnId,
+        },
+        now,
+      );
+      balanceAfter = credited.balanceAfter;
+    });
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    const latest = await c.db.get<Record<string, unknown>>('SELECT status FROM gift_cards WHERE id = ?', [cardId]);
+    if (latest && rowString(latest.status) === 'redeemed') throw new ApiError(400, 'error.gift_card_redeemed');
+    throw new ApiError(500, 'error.gift_card_redeem_failed');
+  }
   return ok(c, {
     gift_card: {
       id: cardId,

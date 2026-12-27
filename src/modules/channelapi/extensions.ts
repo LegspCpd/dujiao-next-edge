@@ -441,12 +441,18 @@ export async function channelCreateWalletRecharge(c: Ctx): Promise<Response> {
 
   let result: Awaited<ReturnType<typeof createWalletRechargePayment>>;
   try {
-    result = await createWalletRechargePayment(c.db, c.env, {
-      userId,
-      channelId,
-      amount: amountRaw,
-      clientIp: clientIp(c),
-    });
+    result = await createWalletRechargePayment(
+      c.db,
+      c.env,
+      {
+        userId,
+        channelId,
+        amount: amountRaw,
+        clientIp: clientIp(c),
+        requestScheme: c.url.protocol.replace(':', ''),
+      },
+      c,
+    );
   } catch (err) {
     console.error('[channel] wallet recharge create failed', userId, err);
     return channelFail(c, 400, 400, t(c.locale, 'error.payment_create_failed'), 'payment_create_failed');
@@ -568,25 +574,33 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
   const reference = `gift_card:${cardId}`;
 
   try {
-    const account = await ensureWalletAccount(c.db, userId);
-    const balanceBefore = parseMoney(account.balance);
+    await ensureWalletAccount(c.db, userId);
     const txnId = await c.db.nextId('wallet_transactions');
     const nowIso = new Date(nowMs).toISOString();
-    let balanceAfter = balanceBefore;
+    let balanceAfter = 0n;
     await c.db.tx(async (tx) => {
-      const updated = await tx.run(
+      const locked = await tx.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [cardId]);
+      const lockedInvalid = validateGiftCardForRedeem(locked, nowMs);
+      if (lockedInvalid) throw new GiftCardRedeemError(lockedInvalid);
+      const accountRow = await tx.get<Record<string, unknown>>(
+        'SELECT balance FROM wallet_accounts WHERE user_id = ? AND deleted_at IS NULL',
+        [userId],
+      );
+      if (!accountRow) throw new GiftCardRedeemError('gift_card_redeem_failed');
+      const balanceBefore = parseMoney(accountRow.balance);
+      await tx.run(
         `UPDATE gift_cards SET status = 'redeemed', redeemed_user_id = ?, redeemed_at = ?, wallet_txn_id = ?, updated_at = ?
          WHERE id = ? AND status = 'active' AND deleted_at IS NULL`,
         [userId, nowIso, txnId, nowIso, cardId],
       );
-      if (updated.changes === 0) throw new GiftCardRedeemError('conflict');
+      await tx.guard(`(SELECT status FROM gift_cards WHERE id = ${cardId}) = 'redeemed'`);
       const credited = await creditWalletInTx(
         tx,
         balanceBefore,
         {
           userId,
           amount,
-          type: 'gift_card',
+          type: 'gift_card_redeem',
           reference,
           remark,
           currency,
@@ -609,7 +623,7 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
       wallet: { balance: formatMoney(balanceAfter) },
       transaction: {
         id: txnId,
-        type: 'gift_card',
+        type: 'gift_card_redeem',
         direction: 'in',
         amount: formatMoney(amount),
         balance_after: formatMoney(balanceAfter),
@@ -620,9 +634,14 @@ export async function channelRedeemGiftCard(c: Ctx): Promise<Response> {
     });
   } catch (err) {
     if (err instanceof GiftCardRedeemError) {
+      if (err.code !== 'conflict') return giftCardErrorResponse(c, err.code);
       const latest = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [cardId]);
       const reason = validateGiftCardForRedeem(latest, Date.now());
       return giftCardErrorResponse(c, reason || 'gift_card_redeemed');
+    }
+    const latest = await c.db.get<Record<string, unknown>>('SELECT * FROM gift_cards WHERE id = ? AND deleted_at IS NULL', [cardId]);
+    if (latest && rowString(latest.status) === 'redeemed') {
+      return giftCardErrorResponse(c, 'gift_card_redeemed');
     }
     console.error('[channel] gift card redeem failed', userId, code, err);
     return giftCardErrorResponse(c, 'gift_card_redeem_failed');

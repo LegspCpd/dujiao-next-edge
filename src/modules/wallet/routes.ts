@@ -91,14 +91,20 @@ export async function createWalletRecharge(c: Ctx): Promise<Response> {
   if (!amountRaw) throw badRequest('error.bad_request');
   const channelId = Number(body.channel_id ?? 0) || 0;
   if (!channelId) throw badRequest('error.bad_request');
-  const result = await createWalletRechargePayment(c.db, c.env, {
-    userId: c.user!.userId,
-    channelId,
-    amount: amountRaw,
-    currency: String(body.currency ?? ''),
-    remark: String(body.remark ?? ''),
-    clientIp: clientIp(c),
-  });
+  const result = await createWalletRechargePayment(
+    c.db,
+    c.env,
+    {
+      userId: c.user!.userId,
+      channelId,
+      amount: amountRaw,
+      currency: String(body.currency ?? ''),
+      remark: String(body.remark ?? ''),
+      clientIp: clientIp(c),
+      requestScheme: c.url.protocol.replace(':', ''),
+    },
+    c,
+  );
   return ok(c, await rechargePaymentPayload(c, result.recharge, result.payment.id));
 }
 
@@ -167,7 +173,7 @@ export async function captureWalletRechargePayment(c: Ctx): Promise<Response> {
     [paymentId, c.user!.userId],
   );
   if (!recharge) throw new ApiError(404, 'error.payment_not_found');
-  await capturePayment(c.db, paymentId);
+  await capturePayment(c.db, paymentId, c);
   const refreshed = await c.db.get<Record<string, unknown>>(
     'SELECT * FROM wallet_recharge_orders WHERE id = ?',
     [rowInt(recharge.id)],
