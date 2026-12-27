@@ -7,7 +7,6 @@ import {
   normalizeAffiliateSetting,
   parseBool,
   parseNumberArray,
-  parseStringArray,
   SETTING_KEYS,
   setSetting,
   type SettingMap,
