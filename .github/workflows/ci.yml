@@ -6,12 +6,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
+  backend:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -37,15 +40,67 @@ jobs:
       - name: Build backend bundles (Cloudflare / EdgeOne / Node)
         run: node scripts/build.mjs
 
+      - name: Upload backend build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dujiao-next-edge-backend
+          if-no-files-found: error
+          path: |
+            dist-worker
+            cloud-functions
+
+  frontend:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
       - name: Build original frontends (storefront + admin)
         run: node scripts/build-frontend.mjs
 
-      - name: Upload build artifacts
+      - name: Upload frontend build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dujiao-next-edge-build
+          name: dujiao-next-edge-frontend
           if-no-files-found: error
-          path: |
-            dist
-            dist-worker
-            cloud-functions
+          path: dist
+
+      - name: Package frontend release bundle
+        run: |
+          mkdir -p .build/release
+          tar -czf .build/release/dujiao-frontend-dist.tar.gz -C dist .
+          node -e 'const fs=require("fs"); fs.writeFileSync(".build/release/frontend-manifest.json", JSON.stringify({commit: process.env.GITHUB_SHA, built_at: new Date().toISOString(), asset: "dujiao-frontend-dist.tar.gz", admin_base_placeholder: "__DJ_ADMIN_BASE__"}, null, 2) + "\n")'
+
+      - name: Publish frontend release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ASSET_DIR=".build/release"
+          TAG="frontend-${GITHUB_SHA}"
+          SHORT="${GITHUB_SHA::7}"
+          NOTES="Prebuilt storefront + admin bundle for commit ${GITHUB_SHA}."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_DIR/dujiao-frontend-dist.tar.gz" "$ASSET_DIR/frontend-manifest.json" --clobber
+          else
+            gh release create "$TAG" "$ASSET_DIR/dujiao-frontend-dist.tar.gz" "$ASSET_DIR/frontend-manifest.json" --title "Frontend ${SHORT}" --notes "$NOTES" --target "$GITHUB_SHA" --latest=false
+          fi
+          if gh release view frontend-latest >/dev/null 2>&1; then
+            gh release upload frontend-latest "$ASSET_DIR/dujiao-frontend-dist.tar.gz" "$ASSET_DIR/frontend-manifest.json" --clobber
+          else
+            gh release create frontend-latest "$ASSET_DIR/dujiao-frontend-dist.tar.gz" "$ASSET_DIR/frontend-manifest.json" --title "Frontend latest" --notes "Rolling prebuilt storefront + admin bundle; see frontend-manifest.json for the commit." --target "$GITHUB_SHA" --latest=false
+          fi

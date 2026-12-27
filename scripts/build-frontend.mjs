@@ -2,32 +2,14 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renderAdminIndexHtml, resolveAdminPath, validateAdminPath } from './frontend-common.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = resolve(root, 'dist');
 const userDir = resolve(root, 'frontend/user');
 const adminDir = resolve(root, 'frontend/admin');
 
-const adminPathArg = process.argv.find((a) => a.startsWith('--admin-path='))?.slice('--admin-path='.length);
-const adminPath = (adminPathArg || process.env.ADMIN_PATH || '/admin').trim() || '/admin';
-const adminBase = `/${adminPath.replace(/^\/+|\/+$/g, '')}`;
-const staticAdminBase = process.argv.includes('--static-admin-base');
-
-function validateAdminPath(p) {
-  if (!p.startsWith('/')) return `web.admin_path must start with '/', got ${JSON.stringify(p)}`;
-  if (p === '/') return "web.admin_path cannot be '/' (conflicts with user SPA fallback)";
-  if (p.endsWith('/')) return `web.admin_path cannot end with '/', got ${JSON.stringify(p)}`;
-  for (const seg of p.slice(1).split('/')) {
-    if (!/^[A-Za-z0-9._~@-]+$/.test(seg)) return `web.admin_path segment ${JSON.stringify(seg)} is invalid in ${JSON.stringify(p)}`;
-    if (seg === '.' || seg === '..') return `web.admin_path cannot contain ${JSON.stringify(seg)} as a path segment, got ${JSON.stringify(p)}`;
-  }
-  for (const r of ['/api', '/uploads', '/health']) {
-    if (p === r || p.startsWith(r + '/') || r.startsWith(p + '/')) {
-      return `web.admin_path ${JSON.stringify(p)} conflicts with reserved path ${JSON.stringify(r)}`;
-    }
-  }
-  return null;
-}
+const { adminPath, adminBase, staticAdminBase } = resolveAdminPath(process.argv, process.env);
 
 const adminPathError = validateAdminPath(adminPath);
 if (adminPathError) {
@@ -79,14 +61,13 @@ cpSync(userDist, distDir, { recursive: true });
 // EdgeOne never shadows admin asset requests.
 mkdirSync(join(distDir, 'admin'), { recursive: true });
 const adminIndexHtml = readFileSync(join(adminDist, 'index.html'), 'utf8');
-if (!adminIndexHtml.includes('__DJ_ADMIN_BASE__')) {
-  console.error('[build-frontend] admin index.html is missing the __DJ_ADMIN_BASE__ placeholder (was VITE_FULLSTACK=1 applied?)');
+let rewrittenIndex;
+try {
+  rewrittenIndex = renderAdminIndexHtml(adminIndexHtml, { adminBase, staticAdminBase });
+} catch (err) {
+  console.error(`[build-frontend] ${err instanceof Error ? err.message : err}`);
   process.exit(1);
 }
-const rewrittenIndex = (staticAdminBase ? adminIndexHtml.replaceAll('__DJ_ADMIN_BASE__', adminBase) : adminIndexHtml).replaceAll(
-  './assets/',
-  '/assets/',
-);
 writeFileSync(join(distDir, 'admin', 'index.html'), rewrittenIndex);
 
 for (const entry of readdirSync(adminDist, { withFileTypes: true })) {

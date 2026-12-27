@@ -26,10 +26,12 @@ migrations/
 scripts/
   build.mjs              esbuild 打包 cloudflare / edgeone / node 入口
   build-frontend.mjs     构建原版 user + admin 前端到 dist/
+  frontend-common.mjs    前端构建/下载共用的 ADMIN_PATH 校验与 admin 入口渲染
+  fetch-frontend.mjs     从 GitHub Release 下载预构建前端到 dist/（失败回退本地构建）
   cf-provision.mjs       Cloudflare 构建期自动创建 / 复用 D1 与 KV，并生成 wrangler 配置
-  cf-build.mjs           Cloudflare 一键构建：前端 + Worker + 资源自动开通 + 数据库迁移
+  cf-build.mjs           Cloudflare 一键构建：Worker + 预构建前端 + 资源自动开通 + 数据库迁移
   cf-deploy.mjs          Cloudflare 部署（wrangler deploy）
-  edgeone-build.mjs      EdgeOne 一键构建：前端 + Cloud Functions + 数据库迁移
+  edgeone-build.mjs      EdgeOne 一键构建：Cloud Functions + 预构建前端 + 数据库迁移
   dev.mjs                本地开发服务器（SQLite + 内存缓存）
   migrate-local.mjs      本地 SQLite / PostgreSQL 迁移
 frontend/                原版前端（user / admin），未改源码
@@ -66,7 +68,11 @@ BOOTSTRAP_DEFAULT_ADMIN_USERNAME=admin BOOTSTRAP_DEFAULT_ADMIN_PASSWORD=your-pas
 pnpm run build:frontend
 ```
 
-`pnpm run dev` 会自动托管已存在的 `dist/`，未构建时只提供 API。
+`pnpm run dev` 会自动托管已存在的 `dist/`，未构建时只提供 API。也可以直接下载 CI 发布的最新预构建前端（按当前 commit 匹配 `frontend-<sha>` Release，失败时回退本地构建）：
+
+```bash
+pnpm run frontend:fetch
+```
 
 ## 数据库
 
@@ -118,7 +124,16 @@ pnpm exec wrangler d1 migrations apply DB --remote
 | `JWT_SECRET` | 生产必填 | 管理员 JWT 签名密钥 |
 | `USER_JWT_SECRET` | 生产必填 | 用户 JWT 签名密钥 |
 | `APP_SECRET_KEY` | 生产必填 | 敏感字段加密密钥（默认回退 `JWT_SECRET`） |
-| `ADMIN_PATH` | 否 | 后台挂载路径，默认 `/admin`。Cloudflare / Node 在运行时替换 admin 入口占位符；EdgeOne 在构建期由 `scripts/edgeone-build.mjs` 读取并同步更新 `edgeone.json` rewrites |
+| `ADMIN_PATH` | 否 | 后台挂载路径，默认 `/admin`。Cloudflare / Node 在运行时替换 admin 入口占位符；EdgeOne 在构建期由 `scripts/edgeone-build.mjs` 读取、`fetch-frontend.mjs --static-admin-base` 替换并同步更新 `edgeone.json` rewrites |
+| `FRONTEND_RELEASE_TAG` | 否 | 构建期：指定前端 Release tag，默认按当前 commit 匹配 `frontend-<sha>`，无 commit 时用 `frontend-latest` |
+| `FRONTEND_REPO` | 否 | 构建期：前端 Release 所在仓库 `owner/repo`，默认 `GITHUB_REPOSITORY` 或 git remote |
+| `GITHUB_TOKEN` / `GH_TOKEN` / `FRONTEND_RELEASE_TOKEN` | 私有仓库构建期 | 下载私有仓库 Release 资产用的只读 token（Contents: Read） |
+| `FRONTEND_BUNDLE_URL` | 否 | 构建期：直接指定前端 bundle 下载地址，跳过 GitHub Release 查询 |
+| `FRONTEND_BUNDLE_TOKEN` | 否 | 构建期：`FRONTEND_BUNDLE_URL` 的 Bearer token（可选） |
+| `FRONTEND_WAIT_SECONDS` | 否 | 构建期：等待精确 commit Release 的最长秒数；CI/平台默认 300，本地默认 0 |
+| `FRONTEND_PREBUILT` | 否 | 设为 `0` 强制本地构建前端，跳过 Release 下载 |
+| `FRONTEND_REQUIRE_PREBUILT` | 否 | 设为 `1` 时下载失败直接报错，不回退本地构建 |
+| `FRONTEND_COMMIT_SHA` | 否 | 构建期：覆盖用于匹配 `frontend-<sha>` 的 commit SHA |
 | `SITE_URL` | 否 | 站点对外地址，用于回调/邮件链接 |
 | `TOTP_ISSUER` | 否 | 2FA 发行方名称，默认 `Dujiao-Next` |
 | `BOOTSTRAP_DEFAULT_ADMIN_USERNAME` | 否 | 首次启动创建的管理员用户名，默认 `admin` |
@@ -150,12 +165,15 @@ pnpm exec wrangler d1 migrations apply DB --remote
    - 可选：`SITE_URL`、`ADMIN_PATH`、`RESEND_API_KEY`、`MAIL_FROM`、`RESELLER_*` 等（见上方环境变量表）
    - 数据库：**什么都不填**即自动使用 D1（`DB_DRIVER=auto`）；想用 Neon 就填 `DATABASE_URL=postgres://...`（`auto` 会优先 Neon，并跳过 D1 开通）
 4. 点击 **Save and Deploy**。构建脚本 `scripts/cf-build.mjs` 会依次：
-   1. 构建原版前台 + 后台到 `dist/`，打包 Worker 到 `dist-worker/worker.mjs`；
+   1. 打包 Worker 到 `dist-worker/worker.mjs`；
    2. 用 Workers Builds 注入的 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` 调用 Cloudflare API：按名称查找 D1 数据库 `dujiao-next-edge-db` 与 KV 命名空间 `dujiao-next-edge-cache`，**不存在就创建，已存在就复用**（可用 `CF_D1_DATABASE_NAME` / `CF_KV_NAMESPACE_NAME` 改名）；
    3. 把真实 ID 写回 `wrangler.jsonc`（仅 CI 工作区，不会提交）；
-   4. 自动执行数据库迁移（D1 远程迁移或 Neon/PostgreSQL 迁移）；
-   5. 默认 Deploy command 执行 `npx wrangler deploy` 上线。
+   4. 调用 `scripts/fetch-frontend.mjs` 从 GitHub Release 下载当前 commit 的预构建前端并解压到 `dist/`（等待 CI 发布最多 300 秒；下载失败时回退本地构建）；
+   5. 自动执行数据库迁移（D1 远程迁移或 Neon/PostgreSQL 迁移）；
+   6. 默认 Deploy command 执行 `npx wrangler deploy` 上线。
 5. 首次访问 `https://<worker>.<subdomain>.workers.dev/admin`，用管理员账号登录。
+
+> 前端由 GitHub Actions 在线构建并发布到 Release，Cloudflare 构建脚本只下载预构建产物，不在平台侧重复构建。本仓库是私有仓库时，需要在 **Build variables and secrets** 里添加只读 `GITHUB_TOKEN`（或 `GH_TOKEN` / `FRONTEND_RELEASE_TOKEN`，权限只需 Contents: Read），或设置 `FRONTEND_BUNDLE_URL`；否则下载失败会回退到平台侧本地构建。详见下文「CI / 自动构建」。
 
 > 如果 Workers Builds 自动生成的构建 Token 没有 D1/KV 权限，构建日志会提示：请到 Cloudflare 控制台创建一个带 **Workers Scripts:Edit、D1:Edit、Workers KV Storage:Edit** 权限的 API Token，并在 **Build variables and secrets** 里设置 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID`。也可以手动创建 D1/KV 并把 ID 填进 `wrangler.jsonc`，再设置 `CF_SKIP_PROVISION=1` 跳过自动开通。
 
@@ -180,7 +198,7 @@ pnpm run deploy:cloudflare
 1. 把本仓库推到 GitHub，在 EdgeOne Makers 控制台选择「导入 Git 仓库」，选择仓库与 `main` 分支。
 2. 构建配置由 `edgeone.json` 自动覆盖（控制台里无需再填）：
    - 安装命令：`pnpm install`
-   - 构建命令：`node scripts/edgeone-build.mjs`（构建前台 + 后台 + Cloud Functions，并在检测到 `DATABASE_URL` 时自动执行 PostgreSQL/Neon 迁移）
+   - 构建命令：`node scripts/edgeone-build.mjs`（构建 Cloud Functions、下载预构建前端并替换 admin 路径，并在检测到 `DATABASE_URL` 时自动执行 PostgreSQL/Neon 迁移）
    - 输出目录：`dist`
    - Node 版本：`22.11.0`
 3. 在项目「环境变量」中配置：
@@ -188,6 +206,7 @@ pnpm run deploy:cloudflare
    - `JWT_SECRET`、`USER_JWT_SECRET`、`APP_SECRET_KEY`
    - 首次部署建议：`BOOTSTRAP_DEFAULT_ADMIN_PASSWORD`
    - 可选：`SITE_URL`、`ADMIN_PATH`、`RESEND_API_KEY`、`MAIL_FROM`、`RESELLER_*` 等
+   - 私有仓库推荐：`GITHUB_TOKEN=<只读 Contents 权限的 GitHub token>`，用于下载 GitHub Release 中的预构建前端；不配置时会回退到 EdgeOne 构建期本地构建前端
    - 缓存无需配置：`KV_DRIVER=auto` 会自动使用 EdgeOne Blob（`getStore("dujiao-cache")` 首次调用时平台自动创建命名空间，后续部署自动复用）
 4. 部署完成后：
    - 前台：`https://<项目域名>/`
@@ -206,13 +225,24 @@ pnpm run deploy:cloudflare
 原版 admin 前端在 fullstack 构建时把 `__DJ_ADMIN_BASE__` 占位符写入 `index.html`，由后端替换为实际挂载路径。本项目在 `pnpm run build:frontend` 时默认保留该占位符，并把 admin 的静态资源合并到根 `/assets/`，这样 SPA 回退不会拦截 admin 资源请求。
 
 - **Cloudflare Workers / Node**：运行时按 `ADMIN_PATH` 校验并替换 `dist/admin/index.html` 里的 `__DJ_ADMIN_BASE__`，因此改后台路径只需设置运行环境变量 `ADMIN_PATH`（Cloudflare 在构建变量或 `wrangler.jsonc` 的 `vars`，Node 在进程环境变量），无需重新构建前端。
-- **EdgeOne Makers**：构建期由 `scripts/edgeone-build.mjs` 读取 `ADMIN_PATH`，用 `--static-admin-base` 把占位符替换为实际路径，并自动改写 `edgeone.json` 的 admin rewrites（`/admin`、`/admin/`、`/admin/*` → `/admin/index.html`）。因此 EdgeOne 改后台路径时，在项目环境变量里设置 `ADMIN_PATH` 后重新部署即可，不需要手工改 `edgeone.json`。
+- **EdgeOne Makers**：构建期由 `scripts/edgeone-build.mjs` 读取 `ADMIN_PATH`，调用 `scripts/fetch-frontend.mjs --static-admin-base` 把下载到的预构建前端里的占位符替换为实际路径，并自动改写 `edgeone.json` 的 admin rewrites（`/admin`、`/admin/`、`/admin/*` → `/admin/index.html`）。因此 EdgeOne 改后台路径时，在项目环境变量里设置 `ADMIN_PATH` 后重新部署即可，不需要手工改 `edgeone.json`。
 
 `ADMIN_PATH` 必须满足与原版 `web.admin_path` 相同的约束：以 `/` 开头、不能是 `/`、不能以 `/` 结尾、每段只允许 `[A-Za-z0-9._~@-]`、不能包含 `.`/`..`，且不能与 `/api`、`/uploads`、`/health` 冲突；非法值会在启动或构建时直接报错。
 
 ## CI / 自动构建（GitHub Actions）
 
-仓库自带 `.github/workflows/ci.yml`：每次 push / PR 在 GitHub 托管 runner 上执行 `pnpm install`、`pnpm run typecheck`、`node scripts/build.mjs`（Cloudflare / EdgeOne / Node 三个目标）与 `node scripts/build-frontend.mjs`（原版 user + admin 前端），并把 `dist/`、`dist-worker/`、`cloud-functions/` 作为构建产物上传，本地无需等待完整构建。
+仓库自带 `.github/workflows/ci.yml`，分为两个并行 job：
+
+- `backend`：`pnpm install`、`pnpm run typecheck`、`node scripts/build.mjs`（Cloudflare / EdgeOne / Node 三个目标），上传 `dist-worker/`、`cloud-functions/`；
+- `frontend`：`node scripts/build-frontend.mjs` 构建原版 user + admin 前端，上传 `dist/`；在 push `main` 或手动触发时，把 `dist/` 打包为 `dujiao-frontend-dist.tar.gz` 并附带 `frontend-manifest.json`，发布到 GitHub Release：
+  - `frontend-<完整 commit sha>`：精确对应某次提交的前端产物；
+  - `frontend-latest`：滚动更新的最新前端产物（`frontend-manifest.json` 记录实际 commit）。
+
+PR 只构建和校验，不发布 Release。Cloudflare / EdgeOne 的构建脚本 `scripts/cf-build.mjs`、`scripts/edgeone-build.mjs` 会先构建后端，再调用 `scripts/fetch-frontend.mjs` 下载当前 commit 对应的 `frontend-<sha>` Release（必要时等待 CI 发布，默认最多 300 秒），解压到 `dist/`；EdgeOne 额外用 `--static-admin-base` 替换 admin 路径。下载失败时回退到本地 `scripts/build-frontend.mjs`，保证部署不中断；设置 `FRONTEND_REQUIRE_PREBUILT=1` 可禁止回退。
+
+私有仓库的 Release 资产需要认证：在 Cloudflare Workers Builds 的 **Build variables and secrets** 或 EdgeOne 项目环境变量里添加只读 `GITHUB_TOKEN`（或 `GH_TOKEN` / `FRONTEND_RELEASE_TOKEN`，只需 Contents: Read），或设置 `FRONTEND_BUNDLE_URL` 指向可直接下载的 `dujiao-frontend-dist.tar.gz`；否则平台构建会回退到本地构建前端。GitHub Actions 的 `deploy-cloudflare.yml` 已自动传入 `GITHUB_TOKEN`。
+
+如果平台构建环境没有注入 commit SHA 且没有 `.git`，可设置 `FRONTEND_COMMIT_SHA` 或 `FRONTEND_RELEASE_TAG`；如果平台没有设置 `CI` 等环境变量导致不等待 Release，可显式设置 `FRONTEND_WAIT_SECONDS=300`。
 
 - 正式部署优先使用 **Cloudflare Workers Builds 连接 Git 仓库** 与 **EdgeOne Makers 导入 Git 仓库**（见上文），两者都在平台侧在线构建，不需要本地构建或推送产物。
 - `.github/workflows/deploy-cloudflare.yml` 仅作为 Cloudflare 的可选备用部署方式，未配置密钥时自动跳过。

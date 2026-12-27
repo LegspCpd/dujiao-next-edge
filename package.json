@@ -11,6 +11,7 @@
     "build:worker": "node scripts/build.mjs --target=cloudflare",
     "build:edgeone": "node scripts/build.mjs --target=edgeone",
     "build:frontend": "node scripts/build-frontend.mjs",
+    "frontend:fetch": "node scripts/fetch-frontend.mjs",
     "dev": "node scripts/dev.mjs",
     "dev:cloudflare": "wrangler dev",
     "cf:provision": "node scripts/cf-provision.mjs",

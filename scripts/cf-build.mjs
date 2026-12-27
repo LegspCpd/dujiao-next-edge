@@ -16,7 +16,6 @@ function run(cmd, args, opts = {}) {
   if (res.status !== 0) process.exit(res.status ?? 1);
 }
 
-run(process.execPath, ['scripts/build-frontend.mjs']);
 run(process.execPath, ['scripts/build.mjs', '--target=cloudflare']);
 
 let provision;
@@ -31,6 +30,8 @@ try {
 }
 const configFile = existsSync(resolve(root, 'wrangler.generated.jsonc')) ? 'wrangler.generated.jsonc' : 'wrangler.jsonc';
 const dbDriver = String(provision.config?.vars?.DB_DRIVER || process.env.DB_DRIVER || 'auto').toLowerCase();
+
+run(process.execPath, ['scripts/fetch-frontend.mjs']);
 
 if (dbDriver === 'd1') {
   if (provision.skipped) {

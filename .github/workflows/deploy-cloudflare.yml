@@ -75,8 +75,10 @@ jobs:
         if: steps.creds.outputs.ready == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: Build frontends, worker bundle, provision D1/KV and apply migrations
+      - name: Build worker bundle, fetch prebuilt frontends, provision D1/KV and apply migrations
         if: steps.creds.outputs.ready == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/cf-build.mjs
 
       - name: Deploy to Cloudflare Workers
