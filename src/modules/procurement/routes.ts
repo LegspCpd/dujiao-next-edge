@@ -1,5 +1,6 @@
 import { requireAdmin, requireAdminRbac } from '../../core/auth';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, type Ctx, type Router } from '../../core/http';
+import { parseRfc3339Strict } from '../../core/reporting';
 import {
   cancelProcurementManual,
   getProcurementOrderDetail,
@@ -12,8 +13,11 @@ import {
 
 function parseFilter(c: Ctx, withStatus: boolean): ProcurementListFilter {
   const filter: ProcurementListFilter = { page: 1, pageSize: 20 };
-  const connId = Number(q(c, 'connection_id')) || 0;
-  if (connId > 0) filter.connectionId = connId;
+  const connIdRaw = q(c, 'connection_id').trim();
+  if (/^\d+$/.test(connIdRaw)) {
+    const connId = Number(connIdRaw);
+    if (Number.isSafeInteger(connId) && connId > 0) filter.connectionId = connId;
+  }
   if (withStatus) {
     const status = q(c, 'status').trim();
     if (status) filter.status = status;
@@ -22,10 +26,18 @@ function parseFilter(c: Ctx, withStatus: boolean): ProcurementListFilter {
   if (orderNo) filter.localOrderNo = orderNo;
   const upstreamOrderNo = q(c, 'upstream_order_no').trim();
   if (upstreamOrderNo) filter.upstreamOrderNo = upstreamOrderNo;
-  const createdFrom = q(c, 'created_from').trim();
-  if (createdFrom) filter.createdFrom = createdFrom;
-  const createdTo = q(c, 'created_to').trim();
-  if (createdTo) filter.createdTo = createdTo;
+  const createdFromRaw = q(c, 'created_from').trim();
+  if (createdFromRaw) {
+    const createdFrom = parseRfc3339Strict(createdFromRaw);
+    if (!createdFrom) throw badRequest('error.bad_request');
+    filter.createdFrom = createdFrom;
+  }
+  const createdToRaw = q(c, 'created_to').trim();
+  if (createdToRaw) {
+    const createdTo = parseRfc3339Strict(createdToRaw);
+    if (!createdTo) throw badRequest('error.bad_request');
+    filter.createdTo = createdTo;
+  }
   return filter;
 }
 

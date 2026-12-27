@@ -133,14 +133,21 @@ export async function handleRequest(request: Request, env: AppEnv, opts: HandleO
     waitUntil: opts.waitUntil,
     ip: opts.ip,
   });
+  const isApiV1 = ctx.url.pathname === '/api/v1' || ctx.url.pathname.startsWith('/api/v1/');
+  const withRobotsTag = (res: Response): Response => {
+    if (!isApiV1) return res;
+    const headers = new Headers(res.headers);
+    if (!headers.has('X-Robots-Tag')) headers.set('X-Robots-Tag', 'noindex');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  };
   try {
     const res = await app.router.handle(ctx);
-    if (res) return res;
+    if (res) return withRobotsTag(res);
     if (isReservedPath(ctx.url.pathname)) {
       return fail(ctx, 404, 'Not Found', 404);
     }
     return null;
   } catch (err) {
-    return errorToResponse(ctx, err);
+    return withRobotsTag(errorToResponse(ctx, err));
   }
 }

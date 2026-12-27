@@ -254,7 +254,7 @@ export async function createAuthzAdmin(c: Ctx): Promise<Response> {
   const existing = await c.db.get('SELECT id FROM admins WHERE username = ?', [username]);
   if (existing) throw new ApiError(400, 'error.admin_username_exists');
   const weak = validatePassword(password);
-  if (weak) throw new ApiError(400, weak);
+  if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(password);
   const now = new Date().toISOString();
   const id = await c.db.nextId('admins');
@@ -307,7 +307,7 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
     const password = str(body.password);
     if (!password) throw new ApiError(400, 'error.password_weak');
     const weak = validatePassword(password);
-    if (weak) throw new ApiError(400, weak);
+    if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
     passwordHash = await hashPassword(password);
     tokenVersion += 1;
     tokenInvalidBefore = new Date().toISOString();
@@ -740,7 +740,7 @@ export async function startUpdate(c: Ctx): Promise<Response> {
 }
 
 export async function rollbackUpdate(c: Ctx): Promise<Response> {
-  throw new ApiError(400, 'error.update_not_supported');
+  throw new ApiError(400, 'error.update_no_backup');
 }
 
 export async function restartService(c: Ctx): Promise<Response> {

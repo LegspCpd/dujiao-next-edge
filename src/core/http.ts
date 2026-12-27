@@ -100,6 +100,7 @@ export class ApiError extends Error {
     public readonly message: string,
     public readonly httpStatus = 200,
     public readonly data: unknown = undefined,
+    public readonly messageArgs?: Array<string | number>,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -500,7 +501,10 @@ export class Router {
 export function errorToResponse(c: Ctx, err: unknown): Response {
   const baseHeaders: Record<string, string> = c.admin?.viaApiToken ? { 'Cache-Control': 'no-store' } : {};
   if (err instanceof ApiError) {
-    let msg = err.message.startsWith('error.') || err.message.includes('.') ? t(c.locale, err.message) : err.message;
+    let msg =
+      err.message.startsWith('error.') || err.message.includes('.')
+        ? t(c.locale, err.message, err.messageArgs)
+        : err.message;
     const headers: Record<string, string> = { ...baseHeaders, ...(err.headers || {}) };
     if (err.retryAfter > 0) {
       msg = `${msg} (${err.retryAfter}s)`;

@@ -39,6 +39,7 @@ import {
   type Router,
 } from '../../core/http';
 import { isValidEmailAddress, sendMail, verifyCodeEmailHtml, type SmtpConfig } from '../../core/mailer';
+import { moneyStr } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import {
   getRegistrationConfig,
@@ -240,7 +241,7 @@ export async function userRegister(c: Ctx): Promise<Response> {
   }
 
   const weak = validatePassword(password);
-  if (weak) throw new ApiError(400, weak);
+  if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
 
   const existing = await findUserByEmail(c.db, email);
   if (existing) throw badRequest('error.email_exists');
@@ -513,7 +514,7 @@ export async function userForgotPassword(c: Ctx): Promise<Response> {
   const newPassword = String(body.new_password ?? '');
   if (!code || !newPassword) throw badRequest('error.bad_request');
   const weak = validatePassword(newPassword);
-  if (weak) throw new ApiError(400, weak);
+  if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const user = await findUserByEmail(c.db, email);
   if (!user) throw notFound('error.user_not_found');
   await verifyEmailCode(c, email, 'reset', code);
@@ -537,7 +538,7 @@ export async function userChangePassword(c: Ctx): Promise<Response> {
     if (!okOld) throw badRequest('error.password_old_invalid');
   }
   const weak = validatePassword(newPassword);
-  if (weak) throw new ApiError(400, weak);
+  if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(newPassword);
   const now = new Date().toISOString();
   await c.db.run(
@@ -560,8 +561,8 @@ export function userProfileResponse(user: Record<string, unknown>) {
     email_verified_at: rowTime(user.email_verified_at),
     locale: rowString(user.locale) || 'zh-CN',
     member_level_id: rowInt(user.member_level_id),
-    total_recharged: rowString(user.total_recharged) || '0.00',
-    total_spent: rowString(user.total_spent) || '0.00',
+    total_recharged: moneyStr(user.total_recharged),
+    total_spent: moneyStr(user.total_spent),
     email_change_mode: isTelegramPlaceholderEmail(rowString(user.email)) ? 'bind_only' : 'change_with_old_and_new',
     password_change_mode: rowBool(user.password_setup_required) ? 'set_without_old' : 'change_with_old',
   };
@@ -915,7 +916,7 @@ export async function adminChangePassword(c: Ctx): Promise<Response> {
   if (!admin) throw notFound('error.user_not_found');
   if (!(await verifyPassword(rowString(admin.password_hash), oldPassword))) throw badRequest('error.password_old_invalid');
   const weak = validatePassword(newPassword);
-  if (weak) throw new ApiError(400, weak);
+  if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(newPassword);
   const now = new Date().toISOString();
   await c.db.run(

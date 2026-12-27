@@ -95,8 +95,9 @@ function guestCredentials(c: Ctx): { email: string; password: string } {
   if (idx < 0) throw badRequest('error.guest_email_required');
   const email = raw.slice(0, idx).trim();
   const password = raw.slice(idx + 1).trim();
-  if (!email) throw badRequest('error.guest_email_required');
-  if (!password) throw badRequest('error.guest_password_required');
+  if (!email || !password || email.length > 320 || password.length > 256) {
+    throw badRequest('error.guest_email_required');
+  }
   return { email, password };
 }
 
@@ -271,6 +272,7 @@ export async function getOrderPaymentChannels(c: Ctx): Promise<Response> {
   const body = await readJson<any>(c);
   const amountRaw = String(body.amount ?? '').trim();
   if (!amountRaw) throw badRequest('error.bad_request');
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(amountRaw)) throw badRequest('error.bad_request');
   const amount = parseMoney(amountRaw);
   if (amount <= 0n) return ok(c, []);
   const userRow = await c.db.get<Record<string, unknown>>('SELECT * FROM users WHERE id = ? AND deleted_at IS NULL', [c.user!.userId]);

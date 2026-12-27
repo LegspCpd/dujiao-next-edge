@@ -13,6 +13,7 @@ import {
   type Ctx,
   type Router,
 } from '../../core/http';
+import { parseRfc3339Strict } from '../../core/reporting';
 import { SETTING_KEYS, setSetting } from '../../core/settings';
 import { loadTelegramBotConfig, loadTelegramBotRuntimeStatus } from '../admin/settings';
 import { decryptBotToken, findChannelClientByID } from '../channelclient/routes';
@@ -45,9 +46,8 @@ function parsePositiveId(raw: unknown): number {
 function parseOptionalTime(raw: string): string | null | 'invalid' {
   const value = raw.trim();
   if (!value) return null;
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return 'invalid';
-  return d.toISOString();
+  const parsed = parseRfc3339Strict(value);
+  return parsed ?? 'invalid';
 }
 
 // ---------- admin handlers ----------

@@ -107,6 +107,7 @@ function parseId(raw: unknown): number {
 function parseOptionalTime(raw: string): string | null {
   const v = raw.trim();
   if (!v) return null;
+  if (!RFC3339_RE.test(v)) return null;
   const d = new Date(v);
   if (Number.isNaN(d.getTime())) return null;
   return d.toISOString();

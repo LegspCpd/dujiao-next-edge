@@ -34,9 +34,19 @@ export const DEFAULT_PASSWORD_POLICY: PasswordPolicy = {
   requireSpecial: false,
 };
 
-export function validatePassword(password: string, policy: PasswordPolicy = DEFAULT_PASSWORD_POLICY): string | null {
+export interface PasswordPolicyViolation {
+  key: string;
+  args?: Array<string | number>;
+}
+
+export function validatePassword(
+  password: string,
+  policy: PasswordPolicy = DEFAULT_PASSWORD_POLICY,
+): PasswordPolicyViolation | null {
   const chars = Array.from(password ?? '');
-  if (policy.minLength > 0 && chars.length < policy.minLength) return 'error.password_min_length';
+  if (policy.minLength > 0 && chars.length < policy.minLength) {
+    return { key: 'error.password_min_length', args: [policy.minLength] };
+  }
   let hasUpper = false;
   let hasLower = false;
   let hasNumber = false;
@@ -47,10 +57,10 @@ export function validatePassword(password: string, policy: PasswordPolicy = DEFA
     else if (/\p{Nd}/u.test(ch)) hasNumber = true;
     else hasSpecial = true;
   }
-  if (policy.requireUpper && !hasUpper) return 'error.password_require_upper';
-  if (policy.requireLower && !hasLower) return 'error.password_require_lower';
-  if (policy.requireNumber && !hasNumber) return 'error.password_require_number';
-  if (policy.requireSpecial && !hasSpecial) return 'error.password_require_special';
+  if (policy.requireUpper && !hasUpper) return { key: 'error.password_require_upper' };
+  if (policy.requireLower && !hasLower) return { key: 'error.password_require_lower' };
+  if (policy.requireNumber && !hasNumber) return { key: 'error.password_require_number' };
+  if (policy.requireSpecial && !hasSpecial) return { key: 'error.password_require_special' };
   return null;
 }
 

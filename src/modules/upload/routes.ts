@@ -232,6 +232,9 @@ export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): P
       if (dims) {
         width = dims.width;
         height = dims.height;
+        if (width > MAX_IMAGE_WIDTH || height > MAX_IMAGE_HEIGHT) {
+          throw new ApiError(400, 'error.image_dimensions_exceeded');
+        }
       }
     }
   }

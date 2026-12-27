@@ -1089,19 +1089,25 @@ export async function adminListNotificationLogs(c: Ctx): Promise<Response> {
     where.push('event_type = ?');
     params.push(eventType);
   }
-  const isTestRaw = q(c, 'is_test').trim().toLowerCase();
-  if (isTestRaw === 'true' || isTestRaw === '1') {
-    where.push('is_test = TRUE');
-  } else if (isTestRaw === 'false' || isTestRaw === '0') {
-    where.push('is_test = FALSE');
+  const isTestRaw = q(c, 'is_test').trim();
+  if (isTestRaw) {
+    let isTest: boolean;
+    if (['1', 't', 'T', 'TRUE', 'true', 'True'].includes(isTestRaw)) isTest = true;
+    else if (['0', 'f', 'F', 'FALSE', 'false', 'False'].includes(isTestRaw)) isTest = false;
+    else throw badRequest('error.bad_request');
+    where.push(isTest ? 'is_test = TRUE' : 'is_test = FALSE');
   }
-  const createdFrom = q(c, 'created_from').trim();
-  if (createdFrom) {
+  const createdFromRaw = q(c, 'created_from').trim();
+  if (createdFromRaw) {
+    const createdFrom = parseRfc3339Strict(createdFromRaw);
+    if (!createdFrom) throw badRequest('error.bad_request');
     where.push('created_at >= ?');
     params.push(createdFrom);
   }
-  const createdTo = q(c, 'created_to').trim();
-  if (createdTo) {
+  const createdToRaw = q(c, 'created_to').trim();
+  if (createdToRaw) {
+    const createdTo = parseRfc3339Strict(createdToRaw);
+    if (!createdTo) throw badRequest('error.bad_request');
     where.push('created_at <= ?');
     params.push(createdTo);
   }
