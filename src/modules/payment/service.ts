@@ -384,11 +384,11 @@ function validatePaymentCurrencyForChannel(currency: string, channel: PaymentCha
 }
 
 function validatePaymentAmountForChannel(amount: bigint, channel: PaymentChannel): void {
-  if (amount >= AMOUNT_OVERFLOW_CENTS) throw new ApiError(400, 'error.payment_create_failed');
+  if (amount >= AMOUNT_OVERFLOW_CENTS) throw new ApiError(500, 'error.payment_create_failed');
   const minAmount = parseMoney(channel.min_amount);
   const maxAmount = parseMoney(channel.max_amount);
-  if (minAmount > 0n && amount < minAmount) throw new ApiError(400, 'error.payment_create_failed');
-  if (maxAmount > 0n && amount > maxAmount) throw new ApiError(400, 'error.payment_create_failed');
+  if (minAmount > 0n && amount < minAmount) throw new ApiError(500, 'error.payment_create_failed');
+  if (maxAmount > 0n && amount > maxAmount) throw new ApiError(500, 'error.payment_create_failed');
 }
 
 function validateOrderChannelEligibility(channel: PaymentChannel, order: OrderEntity): void {

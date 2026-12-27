@@ -1,6 +1,7 @@
 import { rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/mailer';
+import { parseRfc3339Strict } from '../../core/reporting';
 import {
   getSetting,
   invalidatePublicConfigCache,
@@ -252,8 +253,7 @@ export function normalizeHomeAnnouncement(value: SettingMap): SettingMap {
   const normTime = (v: unknown): string => {
     const text = str(v);
     if (!text) return '';
-    const d = new Date(text);
-    return Number.isNaN(d.getTime()) ? '' : text;
+    return parseRfc3339Strict(text) ? text : '';
   };
   return {
     enabled: parseBool(src.enabled, false),
@@ -447,7 +447,7 @@ function normalizeSmtpSetting(raw: SettingMap): SettingMap {
     password: str(src.password),
     from: str(src.from),
     from_name: str(src.from_name),
-    use_tls: parseBool(src.use_tls, false),
+    use_tls: parseBool(src.use_tls, true),
     use_ssl: parseBool(src.use_ssl, false),
     order_notification_enabled: src.order_notification_enabled === undefined ? true : parseBool(src.order_notification_enabled, true),
     verify_code: {
@@ -672,11 +672,17 @@ function defaultTelegramAuth(): SettingMap {
 
 function normalizeTelegramAuth(raw: SettingMap): SettingMap {
   const src = isObj(raw) ? raw : {};
-  const loginExpire = clampInt(src.login_expire_seconds, 30, 86400, 300);
-  const replay = clampInt(src.replay_ttl_seconds, 60, 86400, loginExpire);
+  let loginExpire = intOr(src.login_expire_seconds, 300);
+  if (loginExpire <= 0) loginExpire = 300;
+  if (loginExpire < 30) loginExpire = 30;
+  if (loginExpire > 86400) loginExpire = 86400;
+  let replay = intOr(src.replay_ttl_seconds, loginExpire);
+  if (replay <= 0) replay = loginExpire;
+  if (replay < 60) replay = 60;
+  if (replay > 86400) replay = 86400;
   return {
     enabled: parseBool(src.enabled, false),
-    bot_username: str(src.bot_username).replace(/^@+/, ''),
+    bot_username: str(src.bot_username).replace(/^@/, ''),
     bot_token: str(src.bot_token),
     client_secret: str(src.client_secret),
     oidc_redirect_uri: str(src.oidc_redirect_uri).replace(/\/+$/, ''),
