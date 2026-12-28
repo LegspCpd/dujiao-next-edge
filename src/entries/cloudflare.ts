@@ -1,4 +1,4 @@
-import { createApp, handleRequest, isReservedPath, type App } from '../app';
+import { createApp, handleRequest, isBackendPath, type App } from '../app';
 import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 import { serverConfig } from '../core/runtime';
@@ -47,7 +47,7 @@ export default {
     const app = await getApp(env);
     const url = new URL(request.url);
     const ip = request.headers.get('CF-Connecting-IP') || '';
-    if (isReservedPath(url.pathname)) {
+    if (isBackendPath(url.pathname)) {
       const res = await handleRequest(request, env, { app, waitUntil: (p) => ctx.waitUntil(p), ip });
       return res ?? new Response(JSON.stringify({ status_code: 404, msg: 'Not Found', data: null }), {
         status: 404,

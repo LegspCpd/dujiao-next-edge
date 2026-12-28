@@ -39,6 +39,36 @@ export interface PasswordPolicyViolation {
   args?: Array<string | number>;
 }
 
+function envBoolValue(env: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  const raw = env[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (typeof raw === 'boolean') return raw;
+  const value = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true;
+  if (['0', 'false', 'no', 'off'].includes(value)) return false;
+  return fallback;
+}
+
+function envBoolFirst(env: Record<string, unknown>, keys: string[], fallback: boolean): boolean {
+  for (const key of keys) {
+    const raw = env[key];
+    if (raw !== undefined && raw !== null && raw !== '') return envBoolValue(env, key, fallback);
+  }
+  return fallback;
+}
+
+export function passwordPolicyFromEnv(env: Record<string, unknown>): PasswordPolicy {
+  const rawMin = env.PASSWORD_MIN_LENGTH ?? env.SECURITY_PASSWORD_POLICY_MIN_LENGTH;
+  const parsedMin = rawMin === undefined || rawMin === null || rawMin === '' ? 8 : Number(rawMin);
+  return {
+    minLength: Number.isFinite(parsedMin) ? Math.max(0, Math.trunc(parsedMin)) : 8,
+    requireUpper: envBoolFirst(env, ['PASSWORD_REQUIRE_UPPER', 'SECURITY_PASSWORD_POLICY_REQUIRE_UPPER'], true),
+    requireLower: envBoolFirst(env, ['PASSWORD_REQUIRE_LOWER', 'SECURITY_PASSWORD_POLICY_REQUIRE_LOWER'], true),
+    requireNumber: envBoolFirst(env, ['PASSWORD_REQUIRE_NUMBER', 'SECURITY_PASSWORD_POLICY_REQUIRE_NUMBER'], true),
+    requireSpecial: envBoolFirst(env, ['PASSWORD_REQUIRE_SPECIAL', 'SECURITY_PASSWORD_POLICY_REQUIRE_SPECIAL'], false),
+  };
+}
+
 export function validatePassword(
   password: string,
   policy: PasswordPolicy = DEFAULT_PASSWORD_POLICY,
@@ -72,7 +102,8 @@ export async function issueUserToken(
   opts: { rememberMe?: boolean; resellerId?: number } = {},
 ): Promise<{ token: string; expiresAt: string }> {
   const cfg = serverConfig(c.env);
-  const hours = opts.rememberMe ? cfg.userJwtRememberHours : cfg.userJwtExpireHours;
+  const baseHours = cfg.userJwtExpireHours > 0 ? cfg.userJwtExpireHours : 24;
+  const hours = opts.rememberMe ? (cfg.userJwtRememberHours > 0 ? cfg.userJwtRememberHours : baseHours) : baseHours;
   const now = Math.floor(Date.now() / 1000);
   const exp = now + hours * 3600;
   const claims: JwtClaims = {

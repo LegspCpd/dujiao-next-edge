@@ -6,6 +6,7 @@ import {
   getSetting,
   invalidatePublicConfigCache,
   normalizeAffiliateSetting,
+  normalizeCallbackRoutes,
   parseBool,
   parseNumberArray,
   SETTING_KEYS,
@@ -281,35 +282,6 @@ export function normalizeUpstreamSync(value: SettingMap): SettingMap {
     sync_max_pages: clampFloorCeil(src.sync_max_pages, 10, 500, 200),
     sync_conn_concurrency: clampFloorCeil(src.sync_conn_concurrency, 1, 10, 3),
   };
-}
-
-function normalizeCallbackPath(raw: unknown): string {
-  let path = str(raw);
-  if (!path) return '';
-  const idx = path.search(/[?#]/);
-  if (idx !== -1) path = path.slice(0, idx);
-  path = path.replace(/\/+$/, '');
-  if (!path.startsWith('/api/')) return '';
-  const reserved = ['/api/v1/public/', '/api/v1/admin/', '/api/v1/auth/', '/api/v1/guest/', '/api/v1/channel/', '/api/v1/upstream/api/', '/api/v1/user/'];
-  const withSlash = path + '/';
-  for (const prefix of reserved) {
-    if (withSlash.startsWith(prefix) || prefix.startsWith(withSlash)) return '';
-  }
-  return path;
-}
-
-export function normalizeCallbackRoutes(value: SettingMap): SettingMap {
-  const src = isObj(value) ? value : {};
-  const fields = ['payment_callback', 'dujiaopay_webhook', 'paypal_webhook', 'stripe_webhook', 'upstream_callback'];
-  const seen = new Set<string>();
-  const out: SettingMap = {};
-  for (const field of fields) {
-    let path = normalizeCallbackPath(src[field]);
-    if (path && seen.has(path)) path = '';
-    if (path) seen.add(path);
-    out[field] = path;
-  }
-  return out;
 }
 
 export function normalizePaymentConfig(value: SettingMap): SettingMap {

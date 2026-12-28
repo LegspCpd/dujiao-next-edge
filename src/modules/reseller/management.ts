@@ -1,4 +1,4 @@
-import { nowIso, rowInt, rowString, type Db, type Tx } from '../../core/db';
+import { isTxGuardError, nowIso, rowInt, rowString, type Db, type Tx } from '../../core/db';
 import type { Ctx } from '../../core/http';
 import { parseMoney } from '../../core/money';
 import {
@@ -20,6 +20,7 @@ import {
   type ResellerSiteConfigRow,
   type ResellerUserRef,
 } from './common';
+import { invalidateResellerTenantCache } from './tenant';
 
 // ---------- profile / domain queries ----------
 
@@ -358,20 +359,33 @@ export async function updateUserDefaultMarkup(c: Ctx, userId: number, rawValue: 
   if (!DEFAULT_MARKUP_FORMAT.test(value)) throw new ResellerError('default_markup_invalid');
   const percentCents = parseDecimalString(value);
   if (percentCents === null) throw new ResellerError('default_markup_invalid');
+  const existing = await getProfileByUserID(c.db, userId);
+  if (!existing) throw new ResellerError('not_opened');
+  if (existing.status !== PROFILE_STATUS.active) throw new ResellerError('profile_inactive');
+  const maxMarkup = parseMoney(existing.max_markup_percent);
+  if (maxMarkup > 0n && percentCents > maxMarkup) throw new ResellerError('markup_exceeded');
   const now = nowIso();
-  await c.db.tx(async (tx) => {
-    await tx.run(
-      `UPDATE reseller_profiles SET default_markup_percent = ?, updated_at = ?
-        WHERE user_id = ? AND status = ? AND deleted_at IS NULL
-          AND (max_markup_percent = 0 OR max_markup_percent >= ?)`,
-      [centsStr(percentCents), now, userId, PROFILE_STATUS.active, centsStr(percentCents)],
-    );
-    const row = await tx.get('SELECT * FROM reseller_profiles WHERE user_id = ? AND deleted_at IS NULL LIMIT 1', [userId]);
-    if (!row) throw new ResellerError('not_opened');
-    const profile = toProfile(row);
-    if (profile.status !== PROFILE_STATUS.active) throw new ResellerError('profile_inactive');
-    if (parseMoney(profile.default_markup_percent) !== percentCents) throw new ResellerError('markup_exceeded');
-  });
+  try {
+    await c.db.tx(async (tx) => {
+      await tx.run(
+        `UPDATE reseller_profiles SET default_markup_percent = ?, updated_at = ?
+          WHERE user_id = ? AND status = ? AND deleted_at IS NULL
+            AND (max_markup_percent = 0 OR max_markup_percent >= ?)`,
+        [centsStr(percentCents), now, userId, PROFILE_STATUS.active, centsStr(percentCents)],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM reseller_profiles WHERE user_id = ${userId} AND status = '${PROFILE_STATUS.active}' AND deleted_at IS NULL AND (max_markup_percent = 0 OR max_markup_percent >= ${centsStr(percentCents)})) = 1`,
+      );
+      const row = await tx.get('SELECT * FROM reseller_profiles WHERE user_id = ? AND deleted_at IS NULL LIMIT 1', [userId]);
+      if (!row) throw new ResellerError('not_opened');
+      const profile = toProfile(row);
+      if (profile.status !== PROFILE_STATUS.active) throw new ResellerError('profile_inactive');
+      if (parseMoney(profile.default_markup_percent) !== percentCents) throw new ResellerError('markup_exceeded');
+    });
+  } catch (err) {
+    if (isTxGuardError(err)) throw new ResellerError('markup_exceeded');
+    throw err;
+  }
   const profile = await getProfileByUserID(c.db, userId);
   if (!profile) throw new ResellerError('not_opened');
   return profile;
@@ -436,6 +450,7 @@ export async function submitUserCustomDomain(c: Ctx, userId: number, rawDomain: 
     is_primary: false,
     verified_at: null,
   });
+  await invalidateResellerTenantCache(c, profile.id, [domain]);
   return row;
 }
 
@@ -654,6 +669,7 @@ export async function approveProfile(
       ],
     );
   });
+  await invalidateResellerTenantCache(c, profileId);
   const profile = await getProfileByID(c.db, profileId);
   if (!profile) throw new ResellerError('not_found');
   return profile;
@@ -740,6 +756,7 @@ async function updateProfileReviewStatus(
       [targetStatus, nextReason, adminId, now, now, profileId],
     );
   });
+  await invalidateResellerTenantCache(c, profileId);
   const profile = await getProfileByID(c.db, profileId);
   if (!profile) throw new ResellerError('not_found');
   return profile;
@@ -880,6 +897,7 @@ export async function assignSystemSubdomain(
   const nextDomain = normalizeAndValidateSystemSubdomain(rawSubdomain, base, cfg);
   const now = nowIso();
   let updatedId = 0;
+  let previousDomain = '';
   await c.db.tx(async (tx) => {
     const profileRow = await tx.get('SELECT * FROM reseller_profiles WHERE id = ? AND deleted_at IS NULL LIMIT 1', [profileId]);
     if (!profileRow) throw new ResellerError('not_found');
@@ -920,6 +938,7 @@ export async function assignSystemSubdomain(
       updatedId = id;
       return;
     }
+    previousDomain = systemDomain.domain;
     await tx.run(
       `UPDATE reseller_domains
           SET domain = ?, type = ?, verification_token = '', verification_status = ?, status = ?, is_primary = ?,
@@ -938,6 +957,7 @@ export async function assignSystemSubdomain(
     );
     updatedId = systemDomain.id;
   });
+  await invalidateResellerTenantCache(c, profileId, [nextDomain, previousDomain]);
   const row = await getDomainByID(c.db, updatedId);
   if (!row) throw new ResellerError('not_found');
   return row;
@@ -1004,6 +1024,7 @@ async function updateDomainStatus(c: Ctx, adminId: number, domainId: number, tar
   });
   const row = await getDomainByID(c.db, domainId);
   if (!row) throw new ResellerError('not_found');
+  await invalidateResellerTenantCache(c, row.reseller_id, [row.domain]);
   return row;
 }
 
@@ -1038,6 +1059,7 @@ export async function setPrimaryDomain(c: Ctx, adminId: number, domainId: number
   });
   const row = await getDomainByID(c.db, domainId);
   if (!row) throw new ResellerError('not_found');
+  await invalidateResellerTenantCache(c, row.reseller_id);
   return row;
 }
 

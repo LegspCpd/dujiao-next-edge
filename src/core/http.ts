@@ -442,9 +442,15 @@ function splitPath(path: string): string[] {
 export class Router {
   private readonly routes: Route[] = [];
   private readonly globalMiddlewares: Middleware[] = [];
+  private fallbackHandler: Handler | null = null;
 
   use(mw: Middleware): this {
     this.globalMiddlewares.push(mw);
+    return this;
+  }
+
+  setFallback(handler: Handler): this {
+    this.fallbackHandler = handler;
     return this;
   }
 
@@ -529,17 +535,28 @@ export class Router {
 
   async handle(c: Ctx): Promise<Response | null> {
     const matched = this.match(c.method, c.url.pathname);
-    if (!matched) return null;
-    c.params = matched.params;
-    c.state.routePattern = matched.route.pattern;
-    c.state.routeMethod = matched.route.method;
-    const chain = [...this.globalMiddlewares, ...matched.route.middlewares];
+    const apiFallback =
+      !matched && this.fallbackHandler !== null && (c.url.pathname === '/api' || c.url.pathname.startsWith('/api/'));
+    if (!matched && !apiFallback) return null;
+    if (matched) {
+      c.params = matched.params;
+      c.state.routePattern = matched.route.pattern;
+      c.state.routeMethod = matched.route.method;
+    } else {
+      c.params = {};
+    }
+    const chain = matched ? [...this.globalMiddlewares, ...matched.route.middlewares] : [...this.globalMiddlewares];
     let index = -1;
     const dispatch = async (i: number): Promise<Response> => {
       if (i <= index) throw new Error('next() called multiple times');
       index = i;
       if (i < chain.length) {
         return chain[i](c, () => dispatch(i + 1));
+      }
+      if (!matched) {
+        const result = await this.fallbackHandler!(c);
+        if (result instanceof Response) return result;
+        return ok(c, result ?? null);
       }
       const result = await matched.route.handler(c);
       if (result instanceof Response) return result;

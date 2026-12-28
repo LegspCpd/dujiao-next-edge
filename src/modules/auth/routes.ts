@@ -4,6 +4,7 @@ import {
   requireAdmin,
   requireAdminRbac,
   requireUser,
+  passwordPolicyFromEnv,
   validatePassword,
 } from '../../core/auth';
 import { generateImageCaptcha, verifyCaptcha } from '../../core/captcha';
@@ -38,7 +39,7 @@ import {
   type Ctx,
   type Router,
 } from '../../core/http';
-import { isValidEmailAddress, sendMail, verifyCodeEmailHtml, type SmtpConfig } from '../../core/mailer';
+import { isValidBareEmailAddress, isValidEmailAddress, sendMail, verifyCodeEmailHtml, type SmtpConfig } from '../../core/mailer';
 import { moneyStr } from '../../core/money';
 import { serverConfig } from '../../core/runtime';
 import {
@@ -67,9 +68,41 @@ export function inviteCodeUsable(row: Record<string, unknown>, now = Date.now())
   return true;
 }
 
+export async function consumeInviteCode(db: Db, inviteCodeId: number, nowIso: string): Promise<void> {
+  if (!inviteCodeId) return;
+  const res = await db.run(
+    `UPDATE invite_codes SET used_count = used_count + 1, updated_at = ?
+     WHERE id = ? AND status = 'active'
+       AND (max_uses = 0 OR used_count < max_uses)
+       AND (expires_at IS NULL OR expires_at > ?)`,
+    [nowIso, inviteCodeId, nowIso],
+  );
+  if (res.changes !== 1) throw badRequest('error.invite_code_invalid');
+}
+
+export async function releaseInviteCode(db: Db, inviteCodeId: number, nowIso: string): Promise<void> {
+  if (!inviteCodeId) return;
+  await db.run(
+    `UPDATE invite_codes SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END, updated_at = ? WHERE id = ?`,
+    [nowIso, inviteCodeId],
+  );
+}
+
 export function normalizeEmail(raw: unknown): string {
   const email = String(raw ?? '').trim().toLowerCase();
   if (!email || !isValidEmailAddress(email)) throw badRequest('error.email_invalid');
+  return email;
+}
+
+export function normalizeUserSuppliedEmail(raw: unknown): string {
+  const email = normalizeEmail(raw);
+  if (isTelegramPlaceholderEmail(email)) throw badRequest('error.email_invalid');
+  return email;
+}
+
+function normalizeRegistrationEmail(raw: unknown): string {
+  const email = normalizeUserSuppliedEmail(raw);
+  if (!isValidBareEmailAddress(email)) throw badRequest('error.email_invalid');
   return email;
 }
 
@@ -224,11 +257,11 @@ export async function userRegister(c: Ctx): Promise<Response> {
   const reg = await getRegistrationConfig(c.db);
   if (!reg.registration_enabled) throw forbidden('error.registration_disabled');
   if (!body.agreement_accepted) throw badRequest('error.agreement_required');
-  const email = normalizeEmail(body.email);
+  const email = normalizeRegistrationEmail(body.email);
   const password = String(body.password ?? '');
   if (!password) throw badRequest('error.bad_request');
 
-  if (reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
+  if (reg.email_domain_allowlist_enabled) {
     const domain = email.split('@')[1] || '';
     if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
   }
@@ -241,7 +274,7 @@ export async function userRegister(c: Ctx): Promise<Response> {
     inviteCodeId = rowInt(invite.id);
   }
 
-  const weak = validatePassword(password);
+  const weak = validatePassword(password, passwordPolicyFromEnv(c.env));
   if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
 
   const existing = await findUserByEmail(c.db, email);
@@ -258,28 +291,31 @@ export async function userRegister(c: Ctx): Promise<Response> {
     'SELECT id FROM member_levels WHERE is_default = ? AND is_active = ? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
     [true, true],
   );
-  await c.db.run(
-    `INSERT INTO users (id, email, password_hash, password_setup_required, display_name, locale, status, member_level_id,
-      total_recharged, total_spent, admin_note, token_version, totp_secret, totp_pending_secret, recovery_codes,
-      email_verified_at, last_login_at, invite_code_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?, ?)`,
-    [
-      userId,
-      email,
-      hash,
-      false,
-      nicknameFromEmail(email),
-      c.locale,
-      rowInt(defaultLevel?.id),
-      now,
-      now,
-      inviteCodeId,
-      now,
-      now,
-    ],
-  );
-  if (inviteCodeId) {
-    await c.db.run('UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ?', [inviteCodeId]);
+  if (inviteCodeId) await consumeInviteCode(c.db, inviteCodeId, now);
+  try {
+    await c.db.run(
+      `INSERT INTO users (id, email, password_hash, password_setup_required, display_name, locale, status, member_level_id,
+        total_recharged, total_spent, admin_note, token_version, totp_secret, totp_pending_secret, recovery_codes,
+        email_verified_at, last_login_at, invite_code_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?, ?)`,
+      [
+        userId,
+        email,
+        hash,
+        false,
+        nicknameFromEmail(email),
+        c.locale,
+        rowInt(defaultLevel?.id),
+        now,
+        now,
+        inviteCodeId,
+        now,
+        now,
+      ],
+    );
+  } catch (err) {
+    if (inviteCodeId) await releaseInviteCode(c.db, inviteCodeId, now).catch(() => undefined);
+    throw err;
   }
   const user = await findUserById(c.db, userId);
   const { token, expiresAt } = await issueUserToken(c, { id: userId, email, token_version: 0 }, { resellerId: c.reseller?.resellerId ?? 0 });
@@ -481,7 +517,7 @@ export async function userSendVerifyCode(c: Ctx): Promise<Response> {
   if (purpose === 'register' && !reg.registration_enabled) throw forbidden('error.registration_disabled');
   if (purpose === 'register') await verifyCaptcha(c, 'register_send_code', body.captcha_payload);
   if (purpose === 'reset') await verifyCaptcha(c, 'reset_send_code', body.captcha_payload);
-  const email = normalizeEmail(body.email);
+  const email = purpose === 'register' ? normalizeRegistrationEmail(body.email) : normalizeEmail(body.email);
   let locale: Locale = c.locale;
   if (purpose === 'register') {
     if (reg.invite_only_enabled) {
@@ -490,7 +526,7 @@ export async function userSendVerifyCode(c: Ctx): Promise<Response> {
       const invite = await c.db.get<Record<string, unknown>>('SELECT * FROM invite_codes WHERE code = ?', [inviteCode]);
       if (!invite || !inviteCodeUsable(invite)) throw badRequest('error.invite_code_invalid');
     }
-    if (reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
+    if (reg.email_domain_allowlist_enabled) {
       const domain = email.split('@')[1] || '';
       if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
     }
@@ -521,7 +557,7 @@ export async function userForgotPassword(c: Ctx): Promise<Response> {
   const code = String(body.code ?? '').trim();
   const newPassword = String(body.new_password ?? '');
   if (!code || !newPassword) throw badRequest('error.bad_request');
-  const weak = validatePassword(newPassword);
+  const weak = validatePassword(newPassword, passwordPolicyFromEnv(c.env));
   if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const user = await findUserByEmail(c.db, email);
   if (!user) throw notFound('error.user_not_found');
@@ -545,7 +581,7 @@ export async function userChangePassword(c: Ctx): Promise<Response> {
     const okOld = await verifyPassword(rowString(user.password_hash), String(body.old_password ?? ''));
     if (!okOld) throw badRequest('error.password_old_invalid');
   }
-  const weak = validatePassword(newPassword);
+  const weak = validatePassword(newPassword, passwordPolicyFromEnv(c.env));
   if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(newPassword);
   const now = new Date().toISOString();
@@ -796,7 +832,7 @@ export async function adminLogin(c: Ctx): Promise<Response> {
   }
   const okPass = await verifyPassword(rowString(admin.password_hash), password);
   if (!okPass) {
-    await recordAdminLogin(c, rowInt(admin.id), username, 'login_password', 'failed', 'invalid_credentials');
+    await recordAdminLogin(c, 0, username, 'login_password', 'failed', 'invalid_credentials');
     throw new ApiError(401, 'error.admin_login_invalid');
   }
   if (admin.totp_enabled_at) {
@@ -907,6 +943,7 @@ export async function adminVerify2FA(c: Ctx): Promise<Response> {
 export async function adminRefresh(c: Ctx): Promise<Response> {
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [c.admin!.adminId]);
   if (!admin) throw unauthorized('error.token_invalid');
+  if (rowInt(admin.token_version) !== c.admin!.tokenVersion) throw unauthorized('error.token_revoked');
   const { token, expiresAt } = await issueAdminToken(
     c,
     { id: rowInt(admin.id), username: rowString(admin.username), token_version: rowInt(admin.token_version) },
@@ -923,7 +960,7 @@ export async function adminChangePassword(c: Ctx): Promise<Response> {
   const admin = await c.db.get<Record<string, unknown>>('SELECT * FROM admins WHERE id = ? AND deleted_at IS NULL', [c.admin!.adminId]);
   if (!admin) throw notFound('error.user_not_found');
   if (!(await verifyPassword(rowString(admin.password_hash), oldPassword))) throw badRequest('error.password_old_invalid');
-  const weak = validatePassword(newPassword);
+  const weak = validatePassword(newPassword, passwordPolicyFromEnv(c.env));
   if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(newPassword);
   const now = new Date().toISOString();

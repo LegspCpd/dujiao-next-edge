@@ -1030,7 +1030,7 @@ async function autoFulfillOrder(db: Db, orderId: number, c?: Ctx): Promise<boole
   if (c) {
     await notifyBotOrderFulfilled(c, { id: parentId ?? orderId, user_id: userId });
   }
-  await enqueueDownstreamCallback(db, orderId);
+  await enqueueDownstreamCallback(db, orderId, c);
   return true;
 }
 
@@ -1261,7 +1261,7 @@ async function enqueueOrderPaidAsync(db: Db, order: OrderEntity, payment: Paymen
       console.warn('[procurement] createProcurementForOrder failed', err);
     }
   }
-  await enqueueDownstreamCallback(db, order.id);
+  await enqueueDownstreamCallback(db, order.id, c);
 }
 
 // ---------- Provider payment ----------

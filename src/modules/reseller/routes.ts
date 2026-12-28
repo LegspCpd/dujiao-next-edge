@@ -13,6 +13,7 @@ import {
   type Router,
 } from '../../core/http';
 import { storeUploadedFile } from '../upload/routes';
+import { recordAuthzAudit } from '../admin/authz';
 import { requireMainTenant } from './tenant';
 import {
   adminDomainResp,
@@ -397,6 +398,19 @@ async function adminUpdateProfile(c: Ctx): Promise<Response> {
         settlementStatus,
         reason,
       });
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_update',
+        object: '/admin/resellers/profiles/:id',
+        method: 'PUT',
+        detail: {
+          profile_id: id,
+          reseller_id: id,
+          default_markup_percent: row.default_markup_percent,
+          max_markup_percent: row.max_markup_percent,
+          settlement_status: row.settlement_status,
+          reason: reason.trim(),
+        },
+      });
       return ok(c, adminProfileResp(row));
     },
     ADMIN_MANAGEMENT_RULES,
@@ -414,6 +428,12 @@ async function adminAssignSystemDomain(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       const row = await assignSystemSubdomain(c, adminId, id, rawSubdomain);
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_system_domain_update',
+        object: '/admin/resellers/profiles/:id/system-domain',
+        method: 'POST',
+        detail: { profile_id: id, reseller_id: id, domain_id: row.id, domain: row.domain },
+      });
       return ok(c, domainResp(row));
     },
     ADMIN_MANAGEMENT_RULES,
@@ -434,6 +454,12 @@ async function adminApproveProfile(c: Ctx): Promise<Response> {
         defaultMarkupPercent: defaultMarkup,
         maxMarkupPercent: maxMarkup,
       });
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_approve',
+        object: '/admin/resellers/profiles/:id/approve',
+        method: 'POST',
+        detail: { profile_id: id, reseller_id: id, next_status: profile.status },
+      });
       return ok(c, { profile: adminProfileResp(profile), system_domain: null });
     },
     ADMIN_MANAGEMENT_RULES,
@@ -450,6 +476,12 @@ async function adminRejectProfile(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       const row = await rejectProfile(c, adminId, id, reason);
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_reject',
+        object: '/admin/resellers/profiles/:id/reject',
+        method: 'POST',
+        detail: { profile_id: id, reseller_id: id, next_status: row.status },
+      });
       return ok(c, adminProfileResp(row));
     },
     ADMIN_MANAGEMENT_RULES,
@@ -466,6 +498,12 @@ async function adminDisableProfile(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       const row = await disableProfile(c, adminId, id, reason);
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_disable',
+        object: '/admin/resellers/profiles/:id/disable',
+        method: 'POST',
+        detail: { profile_id: id, reseller_id: id, next_status: row.status },
+      });
       return ok(c, adminProfileResp(row));
     },
     ADMIN_MANAGEMENT_RULES,
@@ -480,6 +518,12 @@ async function adminRestoreProfile(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       const row = await restoreProfile(c, adminId, id);
+      await recordAuthzAudit(c, {
+        action: 'reseller_profile_restore',
+        object: '/admin/resellers/profiles/:id/restore',
+        method: 'POST',
+        detail: { profile_id: id, reseller_id: id, next_status: row.status },
+      });
       return ok(c, adminProfileResp(row));
     },
     ADMIN_MANAGEMENT_RULES,
@@ -526,7 +570,16 @@ async function adminApproveDomain(c: Ctx): Promise<Response> {
   if (!id) throw badRequest('error.bad_request');
   const adminId = c.admin?.adminId ?? 0;
   return runWithErrors(
-    async () => ok(c, domainResp(await approveDomain(c, adminId, id))),
+    async () => {
+      const row = await approveDomain(c, adminId, id);
+      await recordAuthzAudit(c, {
+        action: 'reseller_domain_approve',
+        object: '/admin/resellers/domains/:id/approve',
+        method: 'POST',
+        detail: { domain_id: id, reseller_id: row.reseller_id, domain: row.domain, next_status: row.status },
+      });
+      return ok(c, domainResp(row));
+    },
     ADMIN_MANAGEMENT_RULES,
     'error.save_failed',
   );
@@ -537,7 +590,16 @@ async function adminDisableDomain(c: Ctx): Promise<Response> {
   if (!id) throw badRequest('error.bad_request');
   const adminId = c.admin?.adminId ?? 0;
   return runWithErrors(
-    async () => ok(c, domainResp(await disableDomain(c, adminId, id))),
+    async () => {
+      const row = await disableDomain(c, adminId, id);
+      await recordAuthzAudit(c, {
+        action: 'reseller_domain_disable',
+        object: '/admin/resellers/domains/:id/disable',
+        method: 'POST',
+        detail: { domain_id: id, reseller_id: row.reseller_id, domain: row.domain, next_status: row.status },
+      });
+      return ok(c, domainResp(row));
+    },
     ADMIN_MANAGEMENT_RULES,
     'error.save_failed',
   );
@@ -548,7 +610,16 @@ async function adminSetPrimaryDomain(c: Ctx): Promise<Response> {
   if (!id) throw badRequest('error.bad_request');
   const adminId = c.admin?.adminId ?? 0;
   return runWithErrors(
-    async () => ok(c, domainResp(await setPrimaryDomain(c, adminId, id))),
+    async () => {
+      const row = await setPrimaryDomain(c, adminId, id);
+      await recordAuthzAudit(c, {
+        action: 'reseller_domain_set_primary',
+        object: '/admin/resellers/domains/:id/set-primary',
+        method: 'POST',
+        detail: { domain_id: id, reseller_id: row.reseller_id, domain: row.domain, next_status: row.status },
+      });
+      return ok(c, domainResp(row));
+    },
     ADMIN_MANAGEMENT_RULES,
     'error.save_failed',
   );
@@ -615,7 +686,20 @@ async function adminUpdateSiteConfig(c: Ctx): Promise<Response> {
     async () => {
       const row = await updateAdminSiteConfig(c, resellerId, siteConfigInputFromBody(body));
       const reloaded = await getSiteConfigByResellerID(c.db, resellerId);
-      return ok(c, adminSiteConfigResp(reloaded || row));
+      const saved = reloaded || row;
+      await recordAuthzAudit(c, {
+        action: 'reseller_site_config_update',
+        object: '/admin/resellers/site-configs/:reseller_id',
+        method: 'PUT',
+        detail: {
+          reseller_id: resellerId,
+          config_id: saved.id,
+          site_name: saved.site_name,
+          changed_fields: ['site_name', 'logo', 'favicon', 'announcement', 'support', 'seo', 'footer_links', 'nav_config'],
+          source: 'admin',
+        },
+      });
+      return ok(c, adminSiteConfigResp(saved));
     },
     ADMIN_MANAGEMENT_RULES,
     'error.save_failed',
@@ -628,6 +712,12 @@ async function adminResetSiteConfig(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       await resetAdminSiteConfig(c, resellerId);
+      await recordAuthzAudit(c, {
+        action: 'reseller_site_config_reset',
+        object: '/admin/resellers/site-configs/:reseller_id/reset',
+        method: 'POST',
+        detail: { reseller_id: resellerId, source: 'admin' },
+      });
       return ok(c, { ok: true });
     },
     ADMIN_MANAGEMENT_RULES,
@@ -690,7 +780,21 @@ async function adminUpdateProductSettings(c: Ctx): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(c);
   const input = parseProductSettingsBody(body);
   return runWithErrors(
-    async () => ok(c, await saveAdminProductSettings(c, resellerId, productId, input)),
+    async () => {
+      const result = await saveAdminProductSettings(c, resellerId, productId, input);
+      await recordAuthzAudit(c, {
+        action: 'reseller_product_setting_save',
+        object: '/admin/resellers/product-settings/:reseller_id/:product_id',
+        method: 'PUT',
+        detail: {
+          reseller_id: resellerId,
+          product_id: productId,
+          sku_ids: input.map((item) => item.skuId),
+          settings_count: input.length,
+        },
+      });
+      return ok(c, result);
+    },
     ADMIN_PRODUCT_SETTING_RULES,
     'error.save_failed',
   );
@@ -704,6 +808,12 @@ async function adminResetProductSetting(c: Ctx): Promise<Response> {
   return runWithErrors(
     async () => {
       await resetAdminProductSetting(c, resellerId, productId, skuId);
+      await recordAuthzAudit(c, {
+        action: 'reseller_product_setting_reset',
+        object: '/admin/resellers/product-settings/:reseller_id/:product_id',
+        method: 'DELETE',
+        detail: { reseller_id: resellerId, product_id: productId, sku_ids: [skuId] },
+      });
       return ok(c, { deleted: true });
     },
     ADMIN_PRODUCT_SETTING_RULES,

@@ -35,8 +35,8 @@ function optionInvalid(): ApiError {
 }
 
 function parseLocaleTextMapStrict(raw: unknown): Record<string, string> {
-  if (raw === undefined || raw === null) return {};
-  if (typeof raw !== 'object' || Array.isArray(raw)) throw schemaInvalid();
+  if (raw === undefined) return {};
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw schemaInvalid();
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof v !== 'string') throw schemaInvalid();
@@ -47,39 +47,56 @@ function parseLocaleTextMapStrict(raw: unknown): Record<string, string> {
 }
 
 function parseBoolStrict(raw: unknown): boolean {
-  if (raw === undefined || raw === null) return false;
+  if (raw === undefined) return false;
   if (typeof raw === 'boolean') return raw;
   throw schemaInvalid();
 }
 
 function parseOptionalStringStrict(raw: unknown): string {
-  if (raw === undefined || raw === null) return '';
+  if (raw === undefined) return '';
   if (typeof raw !== 'string') throw schemaInvalid();
   return raw.trim();
 }
 
+function parseSubmissionNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function parseOptionalNumberStrict(raw: unknown): number | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) throw schemaInvalid();
-  return raw;
+  if (raw === undefined) return undefined;
+  const value = parseSubmissionNumber(raw);
+  if (value === null) throw schemaInvalid();
+  return value;
 }
 
 function parseOptionalIntStrict(raw: unknown): number | undefined {
-  if (raw === undefined || raw === null) return undefined;
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) throw schemaInvalid();
-  return raw;
+  if (raw === undefined) return undefined;
+  const value = parseSubmissionNumber(raw);
+  if (value === null || !Number.isInteger(value)) throw schemaInvalid();
+  return value;
 }
 
 function parseStringOptionsStrict(raw: unknown): string[] {
-  if (raw === undefined || raw === null) return [];
+  if (raw === undefined) return [];
   if (!Array.isArray(raw)) throw schemaInvalid();
+  const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') throw schemaInvalid();
     const trimmed = item.trim();
     if (!trimmed) throw schemaInvalid();
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
     out.push(trimmed);
   }
+  out.sort();
   return out;
 }
 
@@ -165,7 +182,7 @@ export function normalizeManualFormSchema(schemaJson: unknown): Record<string, u
 }
 
 function sanitizeText(text: string): string {
-  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  return text;
 }
 
 function normalizeFieldValue(field: ManualFormField, rawValue: unknown): { value?: unknown; hasValue: boolean } {

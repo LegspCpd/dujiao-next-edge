@@ -1,4 +1,5 @@
 import { utf8 } from '../../core/crypto';
+import type { Ctx } from '../../core/http';
 import { validateOutboundUrl } from '../../core/net';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
 import { attachOrderRelations, mapOrderRow, type OrderEntity } from '../order/service';
@@ -156,7 +157,7 @@ export async function sendDownstreamCallback(db: Db, refId: number): Promise<voi
   );
 }
 
-export async function enqueueDownstreamCallback(db: Db, orderId: number): Promise<void> {
+export async function enqueueDownstreamCallback(db: Db, orderId: number, c?: Ctx): Promise<void> {
   if (!orderId) return;
   try {
     let ref = await getRefByOrderId(db, orderId);
@@ -174,7 +175,16 @@ export async function enqueueDownstreamCallback(db: Db, orderId: number): Promis
         [new Date().toISOString(), ref.id],
       );
     }
-    await sendDownstreamCallback(db, ref.id);
+    const refId = ref.id;
+    if (c) {
+      c.waitUntil(
+        sendDownstreamCallback(db, refId).catch((err) => {
+          console.warn('[downstreamcallback] background send failed', refId, err);
+        }),
+      );
+      return;
+    }
+    await sendDownstreamCallback(db, refId);
   } catch (err) {
     console.warn('[downstreamcallback] enqueue failed', orderId, err);
   }

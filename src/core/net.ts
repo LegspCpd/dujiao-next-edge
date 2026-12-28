@@ -88,15 +88,19 @@ function isIpLiteral(host: string): boolean {
   return parseIpv4(host) !== null || parseIpv6(host) !== null;
 }
 
-async function resolveHostIps(hostname: string): Promise<string[]> {
+async function resolveHostIps(hostname: string): Promise<{ ips: string[]; failed: boolean }> {
   const ips: string[] = [];
+  let failed = false;
   for (const type of ['A', 'AAAA']) {
     try {
       const res = await fetch(
         `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(hostname)}&type=${type}`,
         { headers: { Accept: 'application/dns-json' }, signal: AbortSignal.timeout(3000) },
       );
-      if (!res.ok) continue;
+      if (!res.ok) {
+        failed = true;
+        continue;
+      }
       const data = (await res.json()) as { Answer?: Array<{ type?: number; data?: string }> };
       for (const ans of data.Answer ?? []) {
         if (typeof ans.data !== 'string') continue;
@@ -104,10 +108,25 @@ async function resolveHostIps(hostname: string): Promise<string[]> {
         if (type === 'AAAA' && ans.type === 28) ips.push(ans.data);
       }
     } catch {
-      // best effort: DoH unavailable, rely on literal/hostname checks
+      failed = true;
     }
   }
-  return ips;
+  if (!ips.length) {
+    failed = true;
+    if (!(typeof __EDGE_TARGET__ !== 'undefined' && __EDGE_TARGET__ === 'cloudflare')) {
+      try {
+        const dns = await import('node:dns/promises');
+        const results = await dns.lookup(hostname, { all: true, verbatim: true });
+        for (const r of results) {
+          if (r && typeof r.address === 'string') ips.push(r.address);
+        }
+        if (ips.length) failed = false;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return { ips, failed };
 }
 
 function allowPrivateOutbound(): boolean {
@@ -136,8 +155,9 @@ export async function validateOutboundUrl(rawUrl: string): Promise<URL> {
     if (!isPublicIp(host)) throw new Error('forbidden address');
     return url;
   }
-  const ips = await resolveHostIps(host);
-  for (const ip of ips) {
+  const resolved = await resolveHostIps(host);
+  if (resolved.failed && !resolved.ips.length) throw new Error('dns resolution failed');
+  for (const ip of resolved.ips) {
     if (!isPublicIp(ip)) throw new Error('forbidden address');
   }
   return url;

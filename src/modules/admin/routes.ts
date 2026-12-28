@@ -1,6 +1,6 @@
 import { requireAdmin, requireAdminRbac, requireUser } from '../../core/auth';
 import { giftCardRedeemRateLimit } from '../../core/ratelimit';
-import type { Ctx, Router } from '../../core/http';
+import { errorToResponse, type Ctx, type Middleware, type Router } from '../../core/http';
 import {
   adminBatchDeleteProducts,
   adminBatchProductCategory,
@@ -166,8 +166,23 @@ import {
   updateAuthzAdmin,
 } from './authz';
 
+function noStoreMiddleware(): Middleware {
+  return async (c, next) => {
+    let res: Response;
+    try {
+      res = await next();
+    } catch (err) {
+      res = errorToResponse(c, err);
+    }
+    const headers = new Headers(res.headers);
+    headers.set('Cache-Control', 'no-store');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  };
+}
+
 export function registerAdminRoutes(router: Router): void {
   const admin = [requireAdmin(), requireAdminRbac()];
+  const adminToken = [...admin, noStoreMiddleware()];
   const A = '/api/v1/admin';
 
   // Public / user marketing endpoints
@@ -351,10 +366,10 @@ export function registerAdminRoutes(router: Router): void {
   router.delete(`${A}/authz/admins/:id`, deleteAuthzAdmin, admin);
   router.get(`${A}/authz/admins/:id/roles`, getAuthzAdminRoles, admin);
   router.put(`${A}/authz/admins/:id/roles`, setAuthzAdminRoles, admin);
-  router.get(`${A}/authz/admins/:id/api-tokens`, listAdminApiTokens, admin);
-  router.post(`${A}/authz/admins/:id/api-tokens`, createAdminApiToken, admin);
-  router.delete(`${A}/authz/admins/:id/api-tokens/:token_id`, revokeAdminApiToken, admin);
-  router.post(`${A}/authz/admins/:id/api-tokens/:token_id/rotate`, rotateAdminApiToken, admin);
+  router.get(`${A}/authz/admins/:id/api-tokens`, listAdminApiTokens, adminToken);
+  router.post(`${A}/authz/admins/:id/api-tokens`, createAdminApiToken, adminToken);
+  router.delete(`${A}/authz/admins/:id/api-tokens/:token_id`, revokeAdminApiToken, adminToken);
+  router.post(`${A}/authz/admins/:id/api-tokens/:token_id/rotate`, rotateAdminApiToken, adminToken);
   router.post(`${A}/authz/admins/:id/2fa/reset`, adminResetTargetAdmin2FA, admin);
   router.get(`${A}/authz/audit-logs`, listAuthzAuditLogs, admin);
 

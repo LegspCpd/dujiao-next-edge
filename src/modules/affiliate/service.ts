@@ -437,12 +437,12 @@ async function calculateCommission(db: Db, orderId: number, globalRatePercent: n
   const skuIds = Array.from(new Set(items.map((it) => rowInt(it.sku_id)).filter((id) => id > 0)));
   const productMap = new Map<number, Record<string, unknown>>();
   for (const pid of productIds) {
-    const p = await db.get<Record<string, unknown>>('SELECT * FROM products WHERE id = ?', [pid]);
+    const p = await db.get<Record<string, unknown>>('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL', [pid]);
     if (p) productMap.set(pid, p);
   }
   const skuMap = new Map<number, Record<string, unknown>>();
   for (const sid of skuIds) {
-    const s = await db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE id = ?', [sid]);
+    const s = await db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE id = ? AND deleted_at IS NULL', [sid]);
     if (s) skuMap.set(sid, s);
   }
   const globalRate = formatMoney(parseMoney(globalRatePercent));

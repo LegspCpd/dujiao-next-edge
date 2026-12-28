@@ -1,4 +1,4 @@
-import { createApp, handleRequest, isReservedPath, type App } from '../app';
+import { createApp, handleRequest, isBackendPath, type App } from '../app';
 import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 
@@ -55,8 +55,17 @@ export async function handle(context: any): Promise<Response> {
   }
 
   const app = await getApp(env);
-  if (isReservedPath(internalPath)) {
-    const res = await handleRequest(request, env, { app, ip });
+  if (isBackendPath(internalPath)) {
+    const res = await handleRequest(request, env, {
+      app,
+      ip,
+      waitUntil:
+        typeof context.waitUntil === 'function'
+          ? (p: Promise<unknown>) => context.waitUntil(p)
+          : (p: Promise<unknown>) => {
+              void p.catch((err) => console.warn('[edgeone] background task failed', err));
+            },
+    });
     return (
       res ??
       new Response(JSON.stringify({ status_code: 404, msg: 'Not Found', data: null }), {

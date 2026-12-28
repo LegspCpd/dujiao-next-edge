@@ -754,18 +754,25 @@ function resolveManualAvailableStock(product: DashboardProduct): { available: nu
   return { available: total, unlimited: false };
 }
 
-async function loadAutoAvailableMap(db: Db, productIds: number[], activeSkuIds: number[]): Promise<Map<number, Map<number, number>>> {
+async function loadAutoAvailableMap(
+  db: Db,
+  productIds: number[],
+  activeSkuIds: number[],
+  filterByActiveSkus = true,
+): Promise<Map<number, Map<number, number>>> {
   const result = new Map<number, Map<number, number>>();
   if (!productIds.length) return result;
   const productPlaceholders = productIds.map(() => '?').join(',');
   let sql = `SELECT product_id, sku_id, COUNT(*) AS total FROM card_secrets
     WHERE product_id IN (${productPlaceholders}) AND status = 'available' AND deleted_at IS NULL`;
   const params: unknown[] = [...productIds];
-  if (activeSkuIds.length) {
-    sql += ` AND (sku_id = 0 OR sku_id IN (${activeSkuIds.map(() => '?').join(',')}))`;
-    params.push(...activeSkuIds);
-  } else {
-    sql += ' AND sku_id = 0';
+  if (filterByActiveSkus) {
+    if (activeSkuIds.length) {
+      sql += ` AND (sku_id = 0 OR sku_id IN (${activeSkuIds.map(() => '?').join(',')}))`;
+      params.push(...activeSkuIds);
+    } else {
+      sql += ' AND sku_id = 0';
+    }
   }
   sql += ' GROUP BY product_id, sku_id';
   const rows = await db.all<Record<string, unknown>>(sql, params);
@@ -1025,7 +1032,7 @@ export async function getInventoryAlertItems(db: Db, lowStockThreshold: number):
     if (product.fulfillmentType === 'auto') autoProductIds.push(product.id);
     else if (product.fulfillmentType === 'upstream') upstreamProductIds.push(product.id);
   }
-  const autoAvailableMap = await loadAutoAvailableMap(db, autoProductIds, []);
+  const autoAvailableMap = await loadAutoAvailableMap(db, autoProductIds, [], false);
 
   const upstreamMappingsByProduct = new Map<number, Map<number, { upstreamStock: number; upstreamIsActive: boolean }>>();
   if (upstreamProductIds.length) {

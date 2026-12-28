@@ -136,10 +136,9 @@ export async function upsertCartItem(c: Ctx): Promise<Response> {
   if (typeof body.quantity !== 'number' || !Number.isInteger(body.quantity) || !Number.isSafeInteger(body.quantity)) {
     throw badRequest('error.bad_request');
   }
-  if (body.quantity === 0) throw badRequest('error.bad_request');
   const quantity = body.quantity;
 
-  if (quantity < 0) {
+  if (quantity <= 0) {
     await softDeleteCartItem(c.db, userId, productId, skuId);
     return ok(c, { updated: true });
   }

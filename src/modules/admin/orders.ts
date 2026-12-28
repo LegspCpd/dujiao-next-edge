@@ -1,4 +1,4 @@
-import { isTxGuardError, localizedLikeCondition, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db } from '../../core/db';
+import { isTxGuardError, localizedLikeCondition, rowBool, rowInt, rowIntOrNull, rowJson, rowString, rowTime, type Db, type Queryable } from '../../core/db';
 import { ApiError, badRequest, buildPagination, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
 import { parseRfc3339Strict } from '../../core/reporting';
@@ -652,7 +652,7 @@ function paymentFeeRefundRootOrderId(order: Pick<OrderEntity, 'id' | 'parent_id'
   return order.id;
 }
 
-async function loadPaymentFeeRefundSnapshot(db: Db, order: Pick<OrderEntity, 'id' | 'parent_id' | 'currency'>): Promise<FeeSnapshot> {
+async function loadPaymentFeeRefundSnapshot(db: Queryable, order: Pick<OrderEntity, 'id' | 'parent_id' | 'currency'>): Promise<FeeSnapshot> {
   const rootOrderId = paymentFeeRefundRootOrderId(order);
   if (!rootOrderId) return { rootOrderId: 0, paymentAmount: 0n, paymentFee: 0n };
   const payments = await db.all<Record<string, unknown>>(
@@ -678,7 +678,7 @@ async function loadPaymentFeeRefundSnapshot(db: Db, order: Pick<OrderEntity, 'id
 }
 
 async function resolvePaymentFeeRefundAmount(
-  db: Db,
+  db: Queryable,
   snapshot: FeeSnapshot,
   refundAmount: bigint,
   excludeRefundRecordId: number,
@@ -949,24 +949,56 @@ export async function adminUpdateOrderRefundPaymentFee(c: Ctx): Promise<Response
   const id = parseOrderParamId(c, 'error.bad_request');
   const body = await readJson<any>(c);
   if (body.payment_fee_refunded === undefined) throw badRequest('error.bad_request');
-  const row = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ? AND deleted_at IS NULL', [id]);
-  if (!row) throw new ApiError(404, 'error.order_not_found');
-  if (rowString(row.type) !== 'manual') throw new ApiError(400, 'error.order_status_invalid');
-  const orderRow = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [
-    rowInt(row.order_id),
+  if (typeof body.payment_fee_refunded !== 'boolean') throw badRequest('error.bad_request');
+  const initial = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ? AND deleted_at IS NULL', [id]);
+  if (!initial) throw new ApiError(404, 'error.order_not_found');
+  if (rowString(initial.type) !== 'manual') throw new ApiError(400, 'error.order_status_invalid');
+  const initialOrderRow = await c.db.get<Record<string, unknown>>('SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL', [
+    rowInt(initial.order_id),
   ]);
-  if (!orderRow) throw new ApiError(404, 'error.order_not_found');
-  const order = mapOrderRow(orderRow) as OrderEntity;
-  const paymentFeeRefunded = Boolean(body.payment_fee_refunded);
-  let feeAmount = 0n;
+  if (!initialOrderRow) throw new ApiError(404, 'error.order_not_found');
+  const initialOrder = mapOrderRow(initialOrderRow) as OrderEntity;
+  const paymentFeeRefunded = body.payment_fee_refunded as boolean;
+  let feeSnapshot: FeeSnapshot = { rootOrderId: 0, paymentAmount: 0n, paymentFee: 0n };
   if (paymentFeeRefunded) {
-    const snapshot = await loadPaymentFeeRefundSnapshot(c.db, order);
-    feeAmount = await resolvePaymentFeeRefundAmount(c.db, snapshot, parseMoney(row.amount), id);
+    feeSnapshot = await loadPaymentFeeRefundSnapshot(c.db, initialOrder);
   }
-  await c.db.run(
-    'UPDATE order_refund_records SET payment_fee_refunded = ?, payment_fee_refunded_amount = ?, updated_at = ? WHERE id = ?',
-    [paymentFeeRefunded, formatMoney(feeAmount), new Date().toISOString(), id],
-  );
+  const lockClause = c.db.dialect === 'postgres' ? ' FOR UPDATE' : '';
+  try {
+    await c.db.tx(async (tx) => {
+      const orderRow = await tx.get<Record<string, unknown>>(
+        `SELECT * FROM orders WHERE id = ? AND deleted_at IS NULL${lockClause}`,
+        [rowInt(initial.order_id)],
+      );
+      if (!orderRow) throw new ApiError(404, 'error.order_not_found');
+      const order = mapOrderRow(orderRow) as OrderEntity;
+      const record = await tx.get<Record<string, unknown>>(
+        `SELECT * FROM order_refund_records WHERE id = ? AND deleted_at IS NULL${lockClause}`,
+        [id],
+      );
+      if (!record || rowInt(record.order_id) !== order.id) throw new ApiError(404, 'error.order_not_found');
+      if (rowString(record.type) !== 'manual') throw new ApiError(400, 'error.order_status_invalid');
+      let feeAmount = 0n;
+      if (paymentFeeRefunded) {
+        if (paymentFeeRefundRootOrderId(order) !== feeSnapshot.rootOrderId) {
+          throw new ApiError(500, 'error.order_update_failed');
+        }
+        feeAmount = await resolvePaymentFeeRefundAmount(tx, feeSnapshot, parseMoney(record.amount), id);
+      }
+      const now = new Date().toISOString();
+      await tx.run(
+        `UPDATE order_refund_records SET payment_fee_refunded = ?, payment_fee_refunded_amount = ?, updated_at = ?
+         WHERE id = ? AND order_id = ? AND type = 'manual' AND deleted_at IS NULL`,
+        [paymentFeeRefunded, formatMoney(feeAmount), now, id, order.id],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM order_refund_records WHERE id = ${id} AND order_id = ${order.id} AND type = 'manual' AND payment_fee_refunded = ${paymentFeeRefunded ? 'TRUE' : 'FALSE'} AND updated_at = '${now}') = 1`,
+      );
+    });
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(500, 'error.order_update_failed');
+  }
   const updated = await c.db.get<Record<string, unknown>>('SELECT * FROM order_refund_records WHERE id = ?', [id]);
   return ok(c, await buildAdminRefundItem(c, updated!));
 }

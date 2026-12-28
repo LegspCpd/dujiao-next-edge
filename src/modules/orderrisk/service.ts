@@ -1,5 +1,5 @@
-import { cacheGetJson, cacheSetJson, type Cache } from '../../core/cache';
 import { sha256Hex } from '../../core/crypto';
+import { incrementRuntimeCounter } from '../../core/locks';
 import { rowInt, type Db, type Tx } from '../../core/db';
 import { ApiError } from '../../core/http';
 import { getSetting, parseBool, SETTING_KEYS } from '../../core/settings';
@@ -429,7 +429,7 @@ export interface RiskCheckInput {
   skipIpCheck?: boolean;
   consumeRateLimit: boolean;
   items: RiskCheckItem[];
-  cache?: Cache;
+  cache?: unknown;
 }
 
 export interface RiskCheckResult {
@@ -460,56 +460,66 @@ function guestPolicyRequiresIp(policy: OrderRiskGuestPolicy): boolean {
   return policy.max_pending_orders_per_ip > 0 || policy.max_pending_quantity_per_ip_product > 0 || policy.rate_limit.enabled;
 }
 
-interface RateLimitEntry {
-  count: number;
-  exp: number;
-}
-
 function rateLimitedError(retryAfter: number): ApiError {
   const err = new ApiError(429, 'error.risk_order_rate_limited');
   err.retryAfter = retryAfter > 0 ? Math.trunc(retryAfter) : 0;
   return err;
 }
 
-async function checkRateLimit(cache: Cache, key: string, config: OrderRateLimitConfig): Promise<void> {
-  const now = Date.now();
-  let entry = await cacheGetJson<RateLimitEntry>(cache, key);
-  if (!entry || typeof entry.count !== 'number' || typeof entry.exp !== 'number' || entry.exp <= now) {
-    entry = { count: 0, exp: now + config.window_seconds * 1000 };
+async function checkRateLimit(db: Db, key: string, config: OrderRateLimitConfig): Promise<void> {
+  let result: { count: number; expiresAt: string };
+  try {
+    result = await incrementRuntimeCounter(
+      db,
+      key,
+      config.window_seconds,
+      config.max_requests,
+      config.block_seconds,
+    );
+  } catch (err) {
+    console.warn('[orderrisk] rate limit counter failed', key, err);
+    return;
   }
-  entry.count += 1;
-  if (entry.count === 1) entry.exp = now + config.window_seconds * 1000;
-  if (config.max_requests > 0 && config.block_seconds > 0 && entry.count === config.max_requests + 1) {
-    entry.exp = now + config.block_seconds * 1000;
+  if (result.count > config.max_requests) {
+    const expiresMs = new Date(result.expiresAt).getTime();
+    const retryAfter = Number.isFinite(expiresMs) ? Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000)) : 0;
+    throw rateLimitedError(retryAfter);
   }
-  const ttl = Math.max(0, Math.ceil((entry.exp - now) / 1000));
-  await cacheSetJson(cache, key, entry, Math.max(1, ttl));
-  if (entry.count > config.max_requests) throw rateLimitedError(ttl);
 }
 
-async function checkGuestOrder(input: RiskCheckInput, result: RiskCheckResult, policy: OrderRiskGuestPolicy): Promise<void> {
+async function checkGuestOrder(
+  db: Db,
+  input: RiskCheckInput,
+  result: RiskCheckResult,
+  policy: OrderRiskGuestPolicy,
+): Promise<void> {
   if (!policy.enabled) return;
   result.paymentExpireMinutes = policy.payment_expire_minutes;
   if (!input.skipIpCheck && guestPolicyRequiresIp(policy) && !result.riskIp) {
     throw new ApiError(403, 'error.risk_client_ip_unavailable');
   }
   checkProductQuantityLimit(input.items, policy.max_quantity_per_product_per_order);
-  if (input.consumeRateLimit && policy.rate_limit.enabled && input.cache) {
+  if (input.consumeRateLimit && policy.rate_limit.enabled) {
     if (!input.skipIpCheck && result.riskIp) {
-      await checkRateLimit(input.cache, `dj:risk:order_rate:guest_ip:${result.riskIp}`, policy.rate_limit);
+      await checkRateLimit(db, `dj:risk:order_rate:guest_ip:${result.riskIp}`, policy.rate_limit);
     }
   }
 }
 
-async function checkMemberOrder(input: RiskCheckInput, result: RiskCheckResult, policy: OrderRiskMemberPolicy): Promise<void> {
+async function checkMemberOrder(
+  db: Db,
+  input: RiskCheckInput,
+  result: RiskCheckResult,
+  policy: OrderRiskMemberPolicy,
+): Promise<void> {
   if (!policy.enabled) return;
   if (!input.skipIpCheck && policy.max_pending_orders_per_ip > 0 && !result.riskIp) {
     throw new ApiError(403, 'error.risk_client_ip_unavailable');
   }
   checkProductQuantityLimit(input.items, policy.max_quantity_per_product_per_order);
-  if (input.consumeRateLimit && policy.rate_limit.enabled && input.cache) {
+  if (input.consumeRateLimit && policy.rate_limit.enabled) {
     if (input.userId > 0) {
-      await checkRateLimit(input.cache, `dj:risk:order_rate:user:${input.userId}`, policy.rate_limit);
+      await checkRateLimit(db, `dj:risk:order_rate:user:${input.userId}`, policy.rate_limit);
     }
   }
 }
@@ -535,9 +545,9 @@ export async function checkOrderAllowed(db: Db, input: RiskCheckInput): Promise<
     throw new ApiError(403, 'error.risk_ip_blacklisted');
   }
   if (input.isGuest) {
-    await checkGuestOrder(input, result, cfg.guest);
+    await checkGuestOrder(db, input, result, cfg.guest);
   } else {
-    await checkMemberOrder(input, result, cfg.member);
+    await checkMemberOrder(db, input, result, cfg.member);
   }
   return result;
 }

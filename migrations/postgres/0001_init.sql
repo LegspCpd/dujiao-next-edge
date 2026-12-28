@@ -3,6 +3,8 @@ CREATE TABLE IF NOT EXISTS _sequences (name TEXT PRIMARY KEY, value BIGINT NOT N
 CREATE TABLE IF NOT EXISTS _tx_guard (ok INTEGER NOT NULL CHECK (ok = 1));
 CREATE TABLE IF NOT EXISTS casbin_rule (id BIGSERIAL PRIMARY KEY, ptype TEXT, v0 TEXT, v1 TEXT, v2 TEXT, v3 TEXT, v4 TEXT, v5 TEXT);
 CREATE TABLE IF NOT EXISTS jobs (id BIGSERIAL PRIMARY KEY, type TEXT NOT NULL, payload JSONB, status TEXT NOT NULL DEFAULT pending, attempts INTEGER NOT NULL DEFAULT 0, run_at TIMESTAMPTZ, last_error TEXT, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS runtime_locks (key TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS runtime_counters (key TEXT PRIMARY KEY, count BIGINT NOT NULL, expires_at TIMESTAMPTZ NOT NULL);
 CREATE TABLE IF NOT EXISTS admin_api_tokens (
 id BIGSERIAL PRIMARY KEY,
 admin_id BIGINT NOT NULL,
@@ -1011,7 +1013,7 @@ CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_withdraw_request_id ON affi
 CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_created_at ON affiliate_commissions (created_at);
 CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_updated_at ON affiliate_commissions (updated_at);
 CREATE INDEX IF NOT EXISTS idx_affiliate_commissions_deleted_at ON affiliate_commissions (deleted_at);
-CREATE INDEX IF NOT EXISTS idx_affiliate_commission_unique ON affiliate_commissions (affiliate_profile_id, order_id, commission_type);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_commission_unique ON affiliate_commissions (affiliate_profile_id, order_id, commission_type);
 CREATE INDEX IF NOT EXISTS idx_affiliate_profiles_status ON affiliate_profiles (status);
 CREATE INDEX IF NOT EXISTS idx_affiliate_profiles_created_at ON affiliate_profiles (created_at);
 CREATE INDEX IF NOT EXISTS idx_affiliate_profiles_updated_at ON affiliate_profiles (updated_at);

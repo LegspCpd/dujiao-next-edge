@@ -1,6 +1,7 @@
 import { randomHex } from '../../../core/crypto';
 import { localizedLikeCondition, nowIso, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../../core/db';
 import { ApiError, type Ctx } from '../../../core/http';
+import { acquireRuntimeLock, releaseRuntimeLock } from '../../../core/locks';
 import { formatMoney, parseMoney } from '../../../core/money';
 import { getSetting, parseBool, SETTING_KEYS } from '../../../core/settings';
 import { adminProduct, adminSku } from '../../admin/catalog';
@@ -795,6 +796,8 @@ async function importUpstreamProductData(
 
   let finalSlug = String(slug ?? '').trim();
   if (!finalSlug) finalSlug = await pickImportSlug(c.db, upProduct.slug, connectionId, rowInt(upProduct.id));
+  const existingSlug = await c.db.get<Record<string, unknown>>('SELECT id FROM products WHERE slug = ? LIMIT 1', [finalSlug]);
+  if (existingSlug) throw new ApiError(400, 'error.slug_exists');
 
   const now = nowIso();
   const productId = await c.db.nextId('products');
@@ -886,7 +889,8 @@ async function importUpstreamProductData(
     );
   }
 
-  await c.db.tx(async (tx) => {
+  try {
+    await c.db.tx(async (tx) => {
     await tx.run(
       `INSERT INTO products (id, category_id, slug, seo_meta_json, title_json, description_json, content_json, instructions_json,
         price_amount, cost_price_amount, wholesale_prices, images, tags, purchase_type, min_purchase_quantity, max_purchase_quantity,
@@ -935,7 +939,14 @@ async function importUpstreamProductData(
       );
     }
     await tx.guard(`(SELECT COUNT(*) FROM product_mappings WHERE id = ${mappingId}) = 1`);
-  });
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err ?? '');
+    if (/uq_products_slug|products\.slug|UNIQUE constraint failed: products\.slug/i.test(message)) {
+      throw new ApiError(400, 'error.slug_exists');
+    }
+    throw err;
+  }
 
   const created = await getMappingRowByID(c.db, mappingId);
   return created!;
@@ -969,21 +980,35 @@ export async function importUpstreamProduct(
 
 async function acquireBatchImportLock(c: Ctx, connectionId: number): Promise<() => Promise<void>> {
   const key = `mapping:batch_import:${connectionId}`;
+  let acquired = false;
   try {
-    const existing = await c.cache.get(key);
-    if (existing) throw new ApiError(400, 'error.mapping_batch_import_in_progress');
-    await c.cache.set(key, '1', 7200);
+    acquired = await acquireRuntimeLock(c.db, key, 7200);
   } catch (err) {
-    if (err instanceof ApiError) throw err;
+    console.warn('[mapping] acquire batch import lock failed', connectionId, err);
     return async () => {};
   }
+  if (!acquired) throw new ApiError(400, 'error.mapping_batch_import_in_progress');
   return async () => {
     try {
-      await c.cache.delete(key);
+      await releaseRuntimeLock(c.db, key);
     } catch {
       /* ignore */
     }
   };
+}
+
+const UPSTREAM_BATCH_SCAN_MIN_IDS = 50;
+
+async function shouldScanUpstreamProducts(adapter: DujiaoNextAdapter, selected: number): Promise<boolean> {
+  try {
+    const result = await adapter.listProducts({ page: 1, pageSize: 200 });
+    if (!result || result.total <= 0) return true;
+    const pageSize = result.page_size && result.page_size > 0 ? result.page_size : 200;
+    const pagesNeeded = Math.ceil(result.total / pageSize);
+    return pagesNeeded < selected;
+  } catch {
+    return true;
+  }
 }
 
 export async function batchImportUpstreamProducts(
@@ -1008,12 +1033,21 @@ export async function batchImportUpstreamProducts(
         throw new ApiError(500, 'error.mapping_import_failed');
       }
     }
+    const scanned = new Map<number, UpstreamProduct>();
+    if (upstreamProductIds.length >= UPSTREAM_BATCH_SCAN_MIN_IDS && (await shouldScanUpstreamProducts(adapter, upstreamProductIds.length))) {
+      try {
+        const allProducts = await listAllUpstreamProducts(adapter);
+        for (const product of allProducts) scanned.set(rowInt(product.id), product);
+      } catch {
+        /* fallback to per-id fetch */
+      }
+    }
     const results: Array<{ upstream_product_id: number; success: boolean; error?: string }> = [];
     let successCount = 0;
     for (const id of upstreamProductIds) {
       try {
         await ensureNoMapping(c.db, connectionId, id);
-        const upProduct = await adapter.getProduct(id);
+        const upProduct = scanned.get(id) ?? (await adapter.getProduct(id));
         if (!upProduct || !upProduct.is_active) throw new ApiError(404, 'error.upstream_product_not_found');
         await importUpstreamProductData(c, connectionId, conn, adapter, upProduct, categoryId, '', autoCreateCategory, catMap);
         results.push({ upstream_product_id: id, success: true });
@@ -1688,9 +1722,15 @@ async function syncConnectionStock(
 
 export async function syncAllStock(c: Ctx, cfg: UpstreamSyncConfig): Promise<void> {
   const lockKey = 'upstream:sync_stock_running';
-  const existingLock = await c.cache.get(lockKey);
-  if (existingLock) return;
-  await c.cache.set(lockKey, '1', 30 * 60);
+  let acquired = false;
+  let lockUnavailable = false;
+  try {
+    acquired = await acquireRuntimeLock(c.db, lockKey, 30 * 60);
+  } catch (err) {
+    lockUnavailable = true;
+    console.warn('[mapping] acquire sync stock lock failed', err);
+  }
+  if (!lockUnavailable && !acquired) return;
   try {
     const rows = await c.db.all<Record<string, unknown>>(
       'SELECT * FROM product_mappings WHERE deleted_at IS NULL AND is_active = TRUE ORDER BY id ASC',
@@ -1726,7 +1766,7 @@ export async function syncAllStock(c: Ctx, cfg: UpstreamSyncConfig): Promise<voi
     }
     await Promise.all(workers);
   } finally {
-    await c.cache.delete(lockKey).catch(() => undefined);
+    if (acquired) await releaseRuntimeLock(c.db, lockKey).catch(() => undefined);
   }
 }
 

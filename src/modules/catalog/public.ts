@@ -1,5 +1,5 @@
 import { localizedLikeCondition, rowBool, rowInt, rowJson, rowString, rowTime, type Db } from '../../core/db';
-import { buildPagination, notFound, ok, okPage, pageParams, q, qInt, type Ctx, type Router } from '../../core/http';
+import { ApiError, buildPagination, notFound, ok, okPage, pageParams, q, qInt, type Ctx, type Router } from '../../core/http';
 import { cmpMoney, formatMoney, moneyStr, parseMoney, percentOf, subMoney } from '../../core/money';
 import {
   listHiddenProductIds,
@@ -360,7 +360,7 @@ export function applyPromotion(basePrice: string, quantity: number, promotions: 
   }
   if (!matched) return { promotion: null, price: moneyStr(basePrice) };
   const value = parseMoney(matched.value);
-  if (value <= 0n) return { promotion: null, price: moneyStr(basePrice) };
+  if (value <= 0n) throw new ApiError(400, 'error.promotion_invalid');
   const base = parseMoney(basePrice);
   let discounted = base;
   const type = matched.type.toLowerCase();
@@ -374,7 +374,7 @@ export function applyPromotion(basePrice: string, quantity: number, promotions: 
   } else if (type === 'special_price') {
     discounted = value;
   } else {
-    return { promotion: null, price: moneyStr(basePrice) };
+    throw new ApiError(400, 'error.promotion_invalid');
   }
   return { promotion: matched, price: formatMoney(discounted) };
 }
@@ -596,8 +596,13 @@ export async function decorateProduct(db: Db, product: ProductRow, opts: Decorat
     }
     let promotionPriceAmount: string | null = null;
     if (!resellerDisplay && sku.is_active) {
-      const applied = applyPromotion(sku.price_amount, 1, promotions);
-      if (applied.promotion && cmpMoney(applied.price, sku.price_amount) < 0) {
+      let applied: { promotion: PromotionRow | null; price: string } | null = null;
+      try {
+        applied = applyPromotion(sku.price_amount, 1, promotions);
+      } catch (err) {
+        if (!(err instanceof ApiError) || err.message !== 'error.promotion_invalid') throw err;
+      }
+      if (applied && applied.promotion && cmpMoney(applied.price, sku.price_amount) < 0) {
         promotionPriceAmount = applied.price;
         if (displaySku && sku.id === displaySku.id) {
           displayPromotion = applied.promotion;

@@ -147,6 +147,18 @@ pnpm exec wrangler d1 migrations apply DB --remote
 | `RESELLER_SUBDOMAIN_BASE` | 否 | 分销系统子域名后缀（如 `shop.example.com`） |
 | `RESELLER_SELF_APPLY_ENABLED` | 否 | 是否允许用户自助申请分销（默认 `true`） |
 | `RESELLER_SETTLEMENT_CONFIRM_DAYS` | 否 | 分销利润待确认天数（默认 `7`） |
+| `CORS_ALLOWED_ORIGINS` | 否 | 允许跨域的 Origin 列表（逗号分隔，默认 `*`） |
+| `CORS_ALLOWED_METHODS` | 否 | 允许跨域的方法（逗号分隔，默认 `GET,POST,PUT,DELETE,OPTIONS,PATCH`） |
+| `CORS_ALLOWED_HEADERS` | 否 | 允许跨域的请求头（逗号分隔，默认与上游 Go 一致） |
+| `CORS_ALLOW_CREDENTIALS` | 否 | 是否返回 `Access-Control-Allow-Credentials: true`（默认 `true`） |
+| `CORS_MAX_AGE` | 否 | 预检缓存秒数（默认 `600`） |
+| `PASSWORD_MIN_LENGTH` | 否 | 密码最小长度（默认 `8`；`0` 表示不限制长度） |
+| `PASSWORD_REQUIRE_UPPER` / `PASSWORD_REQUIRE_LOWER` / `PASSWORD_REQUIRE_NUMBER` / `PASSWORD_REQUIRE_SPECIAL` | 否 | 密码复杂度要求（默认 `true/true/true/false`；也兼容 `SECURITY_PASSWORD_POLICY_*` 别名） |
+| `UPLOAD_MAX_SIZE` | 否 | 上传文件大小上限（字节，默认 `10485760`） |
+| `UPLOAD_ALLOWED_TYPES` | 否 | 允许的上传 MIME 类型（逗号分隔，默认 `image/jpeg,image/png,image/gif,image/webp`） |
+| `UPLOAD_ALLOWED_EXTENSIONS` | 否 | 允许的上传扩展名（逗号分隔，默认 `.jpg,.jpeg,.png,.gif,.webp`） |
+| `UPLOAD_MAX_WIDTH` / `UPLOAD_MAX_HEIGHT` | 否 | 图片最大宽高（默认 `4096`） |
+| `ALLOW_PRIVATE_OUTBOUND` | 否 | 仅本地开发/测试设为 `1` 放行私网出站；生产环境不要设置 |
 
 > 生产环境务必通过平台密钥管理配置 `JWT_SECRET`、`USER_JWT_SECRET`、`APP_SECRET_KEY`、`DATABASE_URL`、`RESEND_API_KEY` 等敏感值，不要写进仓库。
 

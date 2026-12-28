@@ -169,8 +169,11 @@ export async function debitWalletInTx(tx: Tx, input: WalletCreditInput, nowIso: 
   );
   await tx.guard(`(SELECT COUNT(*) FROM wallet_transactions WHERE id = ${txnId}) = 1`);
   await tx.run(
-    `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
-    [amount, nowIso, input.userId],
+    `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL AND balance >= ?`,
+    [amount, nowIso, input.userId, amount],
+  );
+  await tx.guard(
+    `(SELECT balance FROM wallet_accounts WHERE user_id = ${input.userId} AND deleted_at IS NULL) = (SELECT balance_after FROM wallet_transactions WHERE id = ${txnId})`,
   );
 }
 
@@ -201,15 +204,19 @@ export async function debitWalletDirect(db: Db, input: WalletCreditInput): Promi
   await ensureWalletAccount(db, input.userId);
   const nowIso = new Date().toISOString();
   const txnId = await db.nextId('wallet_transactions');
-  try {
-    await db.tx(async (tx) => {
-      await debitWalletInTx(tx, { ...input, txnId }, nowIso);
-    });
-  } catch (err) {
-    if (isTxGuardError(err)) {
-      const account = await ensureWalletAccount(db, input.userId);
-      if (parseMoney(account.balance) < input.amount) throw new ApiError(400, 'error.insufficient_balance');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await db.tx(async (tx) => {
+        await debitWalletInTx(tx, { ...input, txnId }, nowIso);
+      });
+      return;
+    } catch (err) {
+      if (isTxGuardError(err)) {
+        const account = await ensureWalletAccount(db, input.userId);
+        if (parseMoney(account.balance) < input.amount) throw new ApiError(400, 'error.insufficient_balance');
+        if (attempt < 2) continue;
+      }
+      throw err;
     }
-    throw err;
   }
 }

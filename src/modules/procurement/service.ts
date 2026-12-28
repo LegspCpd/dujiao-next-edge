@@ -517,8 +517,8 @@ export async function handleUpstreamCallback(
     } else if (localOrder) {
       await sendOrderStatusEmailForOrder(c, rowInt(localOrder.id), ORDER_STATUS.delivered);
     }
-    await enqueueDownstreamCallback(c.db, procOrder.local_order_id);
-    if (parentId) await enqueueDownstreamCallback(c.db, parentId);
+    await enqueueDownstreamCallback(c.db, procOrder.local_order_id, c);
+    if (parentId) await enqueueDownstreamCallback(c.db, parentId, c);
     if (localOrder) {
       const notifyOrderId = parentId ?? rowInt(localOrder.id);
       await notifyBotOrderFulfilled(c, { id: notifyOrderId, user_id: rowInt(localOrder.user_id) });

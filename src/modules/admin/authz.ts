@@ -1,4 +1,4 @@
-import { canonicalizeIpOrCidr, invalidateRbacCache, validatePassword } from '../../core/auth';
+import { canonicalizeIpOrCidr, invalidateRbacCache, passwordPolicyFromEnv, validatePassword } from '../../core/auth';
 import { hashPassword, randomBytes, sha256Hex } from '../../core/crypto';
 import { rowBool, rowInt, rowIntOrNull, rowJson, rowJsonOrNull, rowString, rowTime } from '../../core/db';
 import { ApiError, badRequest, buildPagination, forbidden, ok, okPage, pageParams, q, readJson, type Ctx } from '../../core/http';
@@ -60,7 +60,7 @@ function normalizeObject(raw: string): string {
   return normalized;
 }
 
-async function recordAuthzAudit(
+export async function recordAuthzAudit(
   c: Ctx,
   input: {
     action: string;
@@ -268,7 +268,7 @@ export async function createAuthzAdmin(c: Ctx): Promise<Response> {
   if (!password) throw new ApiError(400, 'error.password_weak');
   const existing = await c.db.get('SELECT id FROM admins WHERE username = ?', [username]);
   if (existing) throw new ApiError(400, 'error.admin_username_exists');
-  const weak = validatePassword(password);
+  const weak = validatePassword(password, passwordPolicyFromEnv(c.env));
   if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
   const hash = await hashPassword(password);
   const now = new Date().toISOString();
@@ -325,7 +325,7 @@ export async function updateAuthzAdmin(c: Ctx): Promise<Response> {
   if (body.password !== undefined) {
     const password = str(body.password);
     if (!password) throw new ApiError(400, 'error.password_weak');
-    const weak = validatePassword(password);
+    const weak = validatePassword(password, passwordPolicyFromEnv(c.env));
     if (weak) throw new ApiError(400, weak.key, 200, undefined, weak.args);
     passwordHash = await hashPassword(password);
     tokenVersion += 1;
@@ -906,7 +906,7 @@ export async function adminCreateFulfillment(c: Ctx): Promise<Response> {
   }
   const notifyOrderId = order.parent_id !== null ? order.parent_id : orderId;
   await notifyBotOrderFulfilled(c, { id: notifyOrderId, user_id: order.user_id });
-  await enqueueDownstreamCallback(c.db, orderId);
+  await enqueueDownstreamCallback(c.db, orderId, c);
   const row = await c.db.get<Record<string, unknown>>('SELECT * FROM fulfillments WHERE id = ?', [id]);
   return ok(c, {
     id: rowInt(row!.id),

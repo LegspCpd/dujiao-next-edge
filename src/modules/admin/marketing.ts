@@ -710,7 +710,7 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
   }
   if (skuIds.length) {
     const srs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, code, spec_values_json, price_amount FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
+      `SELECT id, sku_code, spec_values_json, price_amount FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
       skuIds,
     );
     for (const s of srs) skuMap.set(rowInt(s.id), s);
@@ -737,7 +737,7 @@ export async function adminGetUserPrices(c: Ctx): Promise<Response> {
       out.product_slug = rowString(product.slug);
     }
     if (sku && skuId > 0) {
-      out.sku_code = rowString(sku.code);
+      out.sku_code = rowString(sku.sku_code);
       out.sku_spec_values = rowJson(sku.spec_values_json, {});
       out.sku_price_amount = formatMoney(parseMoney(sku.price_amount));
     } else {
@@ -863,7 +863,7 @@ export async function userListMyProductPrices(c: Ctx): Promise<Response> {
   }
   if (skuIds.length) {
     const srs = await c.db.all<Record<string, unknown>>(
-      `SELECT id, code, spec_values_json FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
+      `SELECT id, sku_code, spec_values_json FROM product_skus WHERE deleted_at IS NULL AND id IN (${skuIds.map(() => '?').join(',')})`,
       skuIds,
     );
     for (const s of srs) skuMap.set(rowInt(s.id), s);
@@ -887,7 +887,7 @@ export async function userListMyProductPrices(c: Ctx): Promise<Response> {
     }
     const sku = skuMap.get(skuId);
     if (sku && skuId > 0) {
-      out.sku_code = rowString(sku.code);
+      out.sku_code = rowString(sku.sku_code);
       out.sku_spec_values = rowJson(sku.spec_values_json, {});
     }
     items.push(out);

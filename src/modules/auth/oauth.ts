@@ -23,9 +23,11 @@ import { normalizeHost } from '../reseller/common';
 import { tenantFromCtx } from '../reseller/tenant';
 import { getGoogleAuthConfig, getRegistrationConfig, getTelegramAuthConfig, parseBool } from '../../core/settings';
 import {
+  consumeInviteCode,
   findUserByEmail,
   findUserById,
   inviteCodeUsable,
+  releaseInviteCode,
   isTelegramPlaceholderEmail,
   nicknameFromEmail,
   normalizeEmail,
@@ -560,7 +562,7 @@ async function createExternalUser(
 ): Promise<{ user: Record<string, unknown>; inviteCodeId: number | null }> {
   const reg = await getRegistrationConfig(c.db);
   if (!reg.registration_enabled) throw forbidden('error.registration_disabled');
-  if (!isTelegramPlaceholderEmail(input.email) && reg.email_domain_allowlist_enabled && reg.allowed_email_domains.length) {
+  if (!isTelegramPlaceholderEmail(input.email) && reg.email_domain_allowlist_enabled) {
     const domain = input.email.split('@')[1] || '';
     if (!reg.allowed_email_domains.includes(domain)) throw badRequest('error.email_domain_not_allowed');
   }
@@ -579,27 +581,32 @@ async function createExternalUser(
     'SELECT id FROM member_levels WHERE is_default = ? AND is_active = ? AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
     [true, true],
   );
-  await c.db.run(
-    `INSERT INTO users (id, email, password_hash, password_setup_required, display_name, locale, status, member_level_id,
-      total_recharged, total_spent, admin_note, token_version, totp_secret, totp_pending_secret, recovery_codes,
-      email_verified_at, last_login_at, invite_code_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?, ?)`,
-    [
-      userId,
-      input.email,
-      hash,
-      true,
-      input.displayName || nicknameFromEmail(input.email),
-      c.locale,
-      rowInt(level?.id),
-      input.emailVerifiedAt,
-      now,
-      inviteCodeId,
-      now,
-      now,
-    ],
-  );
-  if (inviteCodeId) await c.db.run('UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ?', [inviteCodeId]);
+  if (inviteCodeId) await consumeInviteCode(c.db, inviteCodeId, now);
+  try {
+    await c.db.run(
+      `INSERT INTO users (id, email, password_hash, password_setup_required, display_name, locale, status, member_level_id,
+        total_recharged, total_spent, admin_note, token_version, totp_secret, totp_pending_secret, recovery_codes,
+        email_verified_at, last_login_at, invite_code_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, '0.00', '0.00', '', 0, '', '', '', ?, ?, ?, ?, ?)`,
+      [
+        userId,
+        input.email,
+        hash,
+        true,
+        input.displayName || nicknameFromEmail(input.email),
+        c.locale,
+        rowInt(level?.id),
+        input.emailVerifiedAt,
+        now,
+        inviteCodeId,
+        now,
+        now,
+      ],
+    );
+  } catch (err) {
+    if (inviteCodeId) await releaseInviteCode(c.db, inviteCodeId, now).catch(() => undefined);
+    throw err;
+  }
   const user = await findUserById(c.db, userId);
   return { user: user!, inviteCodeId };
 }

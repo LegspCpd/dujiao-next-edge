@@ -40,6 +40,7 @@ export async function setSetting(db: Db, key: string, value: unknown): Promise<v
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
     [key, jsonParam(value)],
   );
+  if (key === SETTING_KEYS.callbackRoutesConfig) invalidateCallbackRoutesCache(db);
 }
 
 export async function getAllSettings(db: Db): Promise<Record<string, SettingMap>> {
@@ -169,6 +170,85 @@ export async function getRegistrationConfig(db: Db): Promise<RegistrationConfig>
     allowed_email_domains: parseStringArray(stored?.allowed_email_domains).map((d) => d.toLowerCase()),
     invite_only_enabled: parseBool(stored?.invite_only_enabled, false),
   };
+}
+
+export interface CallbackRoutesSetting {
+  payment_callback: string;
+  dujiaopay_webhook: string;
+  paypal_webhook: string;
+  stripe_webhook: string;
+  upstream_callback: string;
+}
+
+function normalizeCallbackRoutePath(raw: unknown): string {
+  let path = typeof raw === 'string' ? raw.trim() : '';
+  if (!path) return '';
+  const idx = path.search(/[?#]/);
+  if (idx !== -1) path = path.slice(0, idx);
+  path = path.replace(/\/+$/, '');
+  if (!path.startsWith('/api/')) return '';
+  const reserved = [
+    '/api/v1/public/',
+    '/api/v1/admin/',
+    '/api/v1/auth/',
+    '/api/v1/guest/',
+    '/api/v1/channel/',
+    '/api/v1/upstream/api/',
+    '/api/v1/user/',
+  ];
+  const withSlash = path + '/';
+  for (const prefix of reserved) {
+    if (withSlash.startsWith(prefix) || prefix.startsWith(withSlash)) return '';
+  }
+  return path;
+}
+
+export function normalizeCallbackRoutes(value: unknown): CallbackRoutesSetting {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const fields = ['payment_callback', 'dujiaopay_webhook', 'paypal_webhook', 'stripe_webhook', 'upstream_callback'] as const;
+  const seen = new Set<string>();
+  const out = {} as CallbackRoutesSetting;
+  for (const field of fields) {
+    let path = normalizeCallbackRoutePath(src[field]);
+    if (path && seen.has(path)) path = '';
+    if (path) seen.add(path);
+    out[field] = path;
+  }
+  return out;
+}
+
+export function hasCustomCallbackRoutes(routes: CallbackRoutesSetting): boolean {
+  return Boolean(
+    routes.payment_callback ||
+      routes.dujiaopay_webhook ||
+      routes.paypal_webhook ||
+      routes.stripe_webhook ||
+      routes.upstream_callback,
+  );
+}
+
+const callbackRoutesCache = new WeakMap<Db, { value: CallbackRoutesSetting | null; expiresAt: number }>();
+const CALLBACK_ROUTES_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function invalidateCallbackRoutesCache(db: Db): void {
+  callbackRoutesCache.delete(db);
+}
+
+export async function getCallbackRoutes(db: Db): Promise<CallbackRoutesSetting | null> {
+  const now = Date.now();
+  const cached = callbackRoutesCache.get(db);
+  if (cached && cached.expiresAt > now) return cached.value;
+  let stored: SettingMap | null = null;
+  try {
+    stored = await getSetting(db, SETTING_KEYS.callbackRoutesConfig);
+  } catch (err) {
+    console.warn('[settings] load callback routes failed', err);
+    return null;
+  }
+  const routes = stored ? normalizeCallbackRoutes(stored) : null;
+  const value = routes && hasCustomCallbackRoutes(routes) ? routes : null;
+  callbackRoutesCache.set(db, { value, expiresAt: now + CALLBACK_ROUTES_CACHE_TTL_MS });
+  return value;
 }
 
 export async function getWalletConfig(db: Db): Promise<{ wallet_only_payment: boolean; wallet_recharge_channel_ids: number[] }> {

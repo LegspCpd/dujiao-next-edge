@@ -3,19 +3,57 @@ import { randomHex } from '../../core/crypto';
 import { rowInt } from '../../core/db';
 import { ApiError, badRequest, ok, type Ctx, type Router } from '../../core/http';
 
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const MAX_IMAGE_WIDTH = 4096;
-const MAX_IMAGE_HEIGHT = 4096;
+const DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_IMAGE_WIDTH = 4096;
+const DEFAULT_MAX_IMAGE_HEIGHT = 4096;
+const DEFAULT_ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp'];
+const DEFAULT_ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 
-const ALLOWED_EXTENSIONS: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  gif: 'image/gif',
-  webp: 'image/webp',
-};
+interface UploadPolicy {
+  maxSize: number;
+  maxWidth: number;
+  maxHeight: number;
+  allowedExtensions: Set<string>;
+  allowedTypes: Set<string>;
+}
 
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+function envList(env: Record<string, unknown>, key: string, fallback: string[]): string[] {
+  const raw = env[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  if (Array.isArray(raw)) {
+    const list = raw.map((item) => String(item).trim()).filter(Boolean);
+    return list.length ? list : fallback;
+  }
+  const list = String(raw)
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return list.length ? list : fallback;
+}
+
+function envInt(env: Record<string, unknown>, key: string, fallback: number): number {
+  const raw = env[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) ? Math.trunc(value) : fallback;
+}
+
+function uploadPolicy(env: Record<string, unknown>): UploadPolicy {
+  const maxSize = envInt(env, 'UPLOAD_MAX_SIZE', DEFAULT_MAX_UPLOAD_BYTES);
+  const maxWidth = envInt(env, 'UPLOAD_MAX_WIDTH', DEFAULT_MAX_IMAGE_WIDTH);
+  const maxHeight = envInt(env, 'UPLOAD_MAX_HEIGHT', DEFAULT_MAX_IMAGE_HEIGHT);
+  const extensions = envList(env, 'UPLOAD_ALLOWED_EXTENSIONS', DEFAULT_ALLOWED_EXTENSIONS).map((ext) =>
+    ext.toLowerCase().replace(/^\./, ''),
+  );
+  const types = envList(env, 'UPLOAD_ALLOWED_TYPES', DEFAULT_ALLOWED_TYPES).map((type) => type.toLowerCase());
+  return {
+    maxSize: maxSize > 0 ? maxSize : DEFAULT_MAX_UPLOAD_BYTES,
+    maxWidth: maxWidth > 0 ? maxWidth : DEFAULT_MAX_IMAGE_WIDTH,
+    maxHeight: maxHeight > 0 ? maxHeight : DEFAULT_MAX_IMAGE_HEIGHT,
+    allowedExtensions: new Set(extensions),
+    allowedTypes: new Set(types),
+  };
+}
 
 const ALLOWED_SCENES = new Set(['product', 'post', 'banner', 'editor', 'common', 'category', 'telegram', 'reseller']);
 
@@ -186,10 +224,11 @@ export interface StoredUpload {
 
 export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): Promise<StoredUpload> {
   const scene = sanitizeScene(sceneRaw);
+  const policy = uploadPolicy(c.env);
   const originalName = file.name || 'file';
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (bytes.length <= 0) throw badRequest('error.file_missing');
-  if (bytes.length > MAX_UPLOAD_BYTES) {
+  if (bytes.length > policy.maxSize) {
     throw new ApiError(400, 'error.file_too_large');
   }
 
@@ -199,17 +238,17 @@ export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): P
   let height = 0;
 
   if (scene !== 'telegram') {
-    if (!ext || !ALLOWED_EXTENSIONS[ext]) {
+    if (policy.allowedExtensions.size > 0 && (!ext || !policy.allowedExtensions.has(ext))) {
       throw new ApiError(400, 'error.file_type_not_allowed');
     }
-    if (!mime || !ALLOWED_MIME_TYPES.has(mime)) {
+    if (policy.allowedTypes.size > 0 && (!mime || !policy.allowedTypes.has(mime.toLowerCase()))) {
       throw new ApiError(400, 'error.file_type_not_allowed');
     }
     const dims = decodeImageDimensions(bytes, mime);
     if (!dims || dims.width <= 0 || dims.height <= 0) {
       throw new ApiError(400, 'error.file_type_not_allowed');
     }
-    if (dims.width > MAX_IMAGE_WIDTH || dims.height > MAX_IMAGE_HEIGHT) {
+    if (dims.width > policy.maxWidth || dims.height > policy.maxHeight) {
       throw new ApiError(400, 'error.image_dimensions_exceeded');
     }
     width = dims.width;
@@ -232,7 +271,7 @@ export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): P
       if (dims) {
         width = dims.width;
         height = dims.height;
-        if (width > MAX_IMAGE_WIDTH || height > MAX_IMAGE_HEIGHT) {
+        if (width > policy.maxWidth || height > policy.maxHeight) {
           throw new ApiError(400, 'error.image_dimensions_exceeded');
         }
       }
@@ -256,7 +295,7 @@ export async function storeUploadedFile(c: Ctx, file: File, sceneRaw: string): P
       await c.db.run(
         `INSERT INTO media (id, name, filename, path, mime_type, size, scene, width, height, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [mediaId, filenameWithoutExtension(originalName), originalName, url, mime, bytes.length, scene, width, height, nowIso],
+        [mediaId, filenameWithoutExtension(originalName), originalName, url, mime, bytes.length, sceneRaw, width, height, nowIso],
       );
     }
   } catch (err) {

@@ -116,6 +116,29 @@ export async function resolveTenantHost(
   return resellerTenant(host, resellerId, resellerUserId, primaryDomain);
 }
 
+export async function invalidateResellerTenantCache(c: Ctx, resellerId: number, extraHosts: string[] = []): Promise<void> {
+  const hosts = new Set<string>();
+  for (const raw of extraHosts) {
+    const host = normalizeHost(raw);
+    if (host) hosts.add(host);
+  }
+  if (resellerId > 0) {
+    try {
+      const rows = await c.db.all<Record<string, unknown>>('SELECT domain FROM reseller_domains WHERE reseller_id = ?', [resellerId]);
+      for (const row of rows) {
+        const host = normalizeHost(rowString(row.domain));
+        if (host) hosts.add(host);
+      }
+    } catch (err) {
+      console.warn('[reseller] load domains for cache invalidation failed', resellerId, err);
+    }
+  }
+  for (const host of hosts) {
+    await c.cache.delete(`reseller:domain:${host}`).catch(() => undefined);
+    await c.cache.delete(`reseller:domain:missing:${host}`).catch(() => undefined);
+  }
+}
+
 export function tenantFromCtx(c: Ctx): TenantContext {
   const stored = c.state.tenant as TenantContext | undefined;
   if (stored) return stored;

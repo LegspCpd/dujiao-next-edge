@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize, resolve } from 'node:path';
-import { createApp, handleRequest, isReservedPath, type App } from '../app';
+import { createApp, handleRequest, isBackendPath, type App } from '../app';
 import { createBaseCtx, type AppEnv } from '../core/http';
 import { runScheduledJobs } from '../core/jobs';
 import { serverConfig, validateAdminPath } from '../core/runtime';
@@ -134,8 +134,14 @@ export async function createNodeRequestHandler(options: NodeServerOptions): Prom
         return;
       }
 
-      if (isReservedPath(url.pathname)) {
-        const response = await handleRequest(request, env, { app, ip });
+      if (isBackendPath(url.pathname)) {
+        const response = await handleRequest(request, env, {
+          app,
+          ip,
+          waitUntil: (p) => {
+            void p.catch((err) => console.warn('[node] background task failed', err));
+          },
+        });
         if (response) {
           await sendResponse(res, response);
           return;

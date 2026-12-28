@@ -1,3 +1,4 @@
+import { randomHex } from '../../core/crypto';
 import { nowIso, rowInt, rowString, type Db, type Queryable } from '../../core/db';
 import type { Ctx } from '../../core/http';
 import { formatMoney, parseMoney } from '../../core/money';
@@ -81,9 +82,10 @@ async function getOrCreateBalanceAccount(
   currency: string,
   now: string,
   newId: number,
+  lockClause = '',
 ): Promise<ResellerBalanceAccountRow> {
   const row = await tx.get(
-    'SELECT * FROM reseller_balance_accounts WHERE reseller_id = ? AND currency = ? AND deleted_at IS NULL LIMIT 1',
+    `SELECT * FROM reseller_balance_accounts WHERE reseller_id = ? AND currency = ? AND deleted_at IS NULL LIMIT 1${lockClause}`,
     [resellerId, currency],
   );
   if (row) return toBalanceAccount(row);
@@ -104,10 +106,11 @@ export async function refreshBalanceAccount(
   currencyRaw: string,
   now: string,
   newBalanceId: number,
+  lockClause = '',
 ): Promise<void> {
   const currency = (currencyRaw || '').trim();
   if (!resellerId || !currency) return;
-  const account = await getOrCreateBalanceAccount(tx, resellerId, currency, now, newBalanceId);
+  const account = await getOrCreateBalanceAccount(tx, resellerId, currency, now, newBalanceId, lockClause);
   const sums = await sumLedgerAmountGroupedByStatus(tx, resellerId, currency, [LEDGER_STATUS.available, LEDGER_STATUS.locked]);
   const available = sums.get(LEDGER_STATUS.available) ?? 0n;
   const locked = sums.get(LEDGER_STATUS.locked) ?? 0n;
@@ -278,9 +281,10 @@ export async function applyUserWithdraw(c: Ctx, userId: number, input: WithdrawA
   const balanceId = await c.db.nextId('reseller_balance_accounts');
   const refreshBalanceId = await c.db.nextId('reseller_balance_accounts');
   const now = nowIso();
+  const lockClause = c.db.dialect === 'postgres' ? ' FOR UPDATE' : '';
 
   await c.db.tx(async (tx) => {
-    const balance = await getOrCreateBalanceAccount(tx, profile.id, currency, now, balanceId);
+    const balance = await getOrCreateBalanceAccount(tx, profile.id, currency, now, balanceId, lockClause);
     if (
       balance.status === BALANCE_STATUS.negativeBalance ||
       balance.status === BALANCE_STATUS.frozenReview ||
@@ -295,7 +299,7 @@ export async function applyUserWithdraw(c: Ctx, userId: number, input: WithdrawA
     const ledgerRows = await tx.all(
       `SELECT * FROM reseller_ledger_entries
         WHERE reseller_id = ? AND currency = ? AND status = ? AND withdraw_request_id IS NULL AND amount > 0 AND deleted_at IS NULL
-        ORDER BY available_at ASC, id ASC`,
+        ORDER BY available_at ASC, id ASC${lockClause}`,
       [profile.id, currency, LEDGER_STATUS.available],
     );
     let remaining = amount;
@@ -329,7 +333,7 @@ export async function applyUserWithdraw(c: Ctx, userId: number, input: WithdrawA
           row.type,
           formatMoney(remainAmount),
           row.currency,
-          `split:${row.id}:${Date.now() * 1000000}`,
+          `split:${row.id}:${Date.now()}:${randomHex(8)}`,
           row.metadata_json ? JSON.stringify(row.metadata_json) : null,
           LEDGER_STATUS.available,
           row.available_at,
@@ -355,11 +359,15 @@ export async function applyUserWithdraw(c: Ctx, userId: number, input: WithdrawA
       const placeholders = selectedIds.map(() => '?').join(', ');
       await tx.run(
         `UPDATE reseller_ledger_entries SET status = ?, withdraw_request_id = ?, updated_at = ?
-          WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
-        [LEDGER_STATUS.locked, withdrawId, now, ...selectedIds],
+          WHERE id IN (${placeholders}) AND deleted_at IS NULL AND status = ? AND withdraw_request_id IS NULL`,
+        [LEDGER_STATUS.locked, withdrawId, now, ...selectedIds, LEDGER_STATUS.available],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM reseller_ledger_entries WHERE withdraw_request_id = ${withdrawId} AND status = '${LEDGER_STATUS.locked}' AND deleted_at IS NULL) = ${selectedIds.length}`,
       );
     }
-    await refreshBalanceAccount(tx, profile.id, currency, now, refreshBalanceId);
+    await tx.guard(`(SELECT COUNT(*) FROM reseller_withdraw_requests WHERE id = ${withdrawId}) = 1`);
+    await refreshBalanceAccount(tx, profile.id, currency, now, refreshBalanceId, lockClause);
   });
 
   const created = await getWithdrawRequestByID(c.db, withdrawId);
@@ -380,9 +388,13 @@ export async function reviewWithdraw(
   if (act !== 'reject' && act !== 'pay') throw new ResellerError('withdraw_status_invalid');
   const refreshBalanceId = await c.db.nextId('reseller_balance_accounts');
   const now = nowIso();
+  const lockClause = c.db.dialect === 'postgres' ? ' FOR UPDATE' : '';
 
   await c.db.tx(async (tx) => {
-    const raw = await tx.get('SELECT * FROM reseller_withdraw_requests WHERE id = ? AND deleted_at IS NULL LIMIT 1', [withdrawId]);
+    const raw = await tx.get(
+      `SELECT * FROM reseller_withdraw_requests WHERE id = ? AND deleted_at IS NULL LIMIT 1${lockClause}`,
+      [withdrawId],
+    );
     if (!raw) throw new ResellerError('not_found');
     const req = toWithdrawRequest(raw);
     if (req.status !== WITHDRAW_STATUS.pending) throw new ResellerError('withdraw_status_invalid');
@@ -390,31 +402,37 @@ export async function reviewWithdraw(
     if (act === 'reject') {
       await tx.run(
         `UPDATE reseller_ledger_entries SET status = ?, withdraw_request_id = NULL, updated_at = ?
-          WHERE withdraw_request_id = ? AND deleted_at IS NULL`,
-        [LEDGER_STATUS.available, now, withdrawId],
+          WHERE withdraw_request_id = ? AND status = ? AND deleted_at IS NULL`,
+        [LEDGER_STATUS.available, now, withdrawId, LEDGER_STATUS.locked],
       );
       await tx.run(
         `UPDATE reseller_withdraw_requests
             SET status = ?, reject_reason = ?, fee_amount = '0.00', processed_by = ?, processed_at = ?, updated_at = ?
-          WHERE id = ? AND deleted_at IS NULL`,
-        [WITHDRAW_STATUS.rejected, rejectReason.trim(), adminId, now, now, withdrawId],
+          WHERE id = ? AND status = ? AND deleted_at IS NULL`,
+        [WITHDRAW_STATUS.rejected, rejectReason.trim(), adminId, now, now, withdrawId, WITHDRAW_STATUS.pending],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM reseller_withdraw_requests WHERE id = ${withdrawId} AND status = '${WITHDRAW_STATUS.rejected}') = 1`,
       );
     } else {
       const amountCents = parseMoney(req.amount);
       if (feeCents < 0n || feeCents >= amountCents) throw new ResellerError('withdraw_fee_invalid');
       await tx.run(
         `UPDATE reseller_ledger_entries SET status = ?, updated_at = ?
-          WHERE withdraw_request_id = ? AND deleted_at IS NULL`,
-        [LEDGER_STATUS.withdrawn, now, withdrawId],
+          WHERE withdraw_request_id = ? AND status = ? AND deleted_at IS NULL`,
+        [LEDGER_STATUS.withdrawn, now, withdrawId, LEDGER_STATUS.locked],
       );
       await tx.run(
         `UPDATE reseller_withdraw_requests
             SET status = ?, fee_amount = ?, reject_reason = '', processed_by = ?, processed_at = ?, updated_at = ?
-          WHERE id = ? AND deleted_at IS NULL`,
-        [WITHDRAW_STATUS.paid, formatMoney(feeCents), adminId, now, now, withdrawId],
+          WHERE id = ? AND status = ? AND deleted_at IS NULL`,
+        [WITHDRAW_STATUS.paid, formatMoney(feeCents), adminId, now, now, withdrawId, WITHDRAW_STATUS.pending],
+      );
+      await tx.guard(
+        `(SELECT COUNT(*) FROM reseller_withdraw_requests WHERE id = ${withdrawId} AND status = '${WITHDRAW_STATUS.paid}') = 1`,
       );
     }
-    await refreshBalanceAccount(tx, req.reseller_id, req.currency, now, refreshBalanceId);
+    await refreshBalanceAccount(tx, req.reseller_id, req.currency, now, refreshBalanceId, lockClause);
   });
 
   const updated = await getWithdrawRequestByID(c.db, withdrawId);

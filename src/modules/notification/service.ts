@@ -1,7 +1,7 @@
-import { cacheGetJson, cacheSetJson, type Cache } from '../../core/cache';
 import { sha256Hex } from '../../core/crypto';
+import { acquireRuntimeLock } from '../../core/locks';
 import { rowInt, rowJson, rowString, type Db } from '../../core/db';
-import { ApiError, type Ctx } from '../../core/http';
+import { ApiError, badRequest, type Ctx } from '../../core/http';
 import { isPlaceholderEmail, isValidEmailAddress, sendMail, type SmtpConfig } from '../../core/mailer';
 import { getSetting, parseBool, parseNumberArray, parseStringArray, SETTING_KEYS } from '../../core/settings';
 import { getInventoryAlertItems, getPaymentOrderAlertCounts, loadDashboardAlertSetting, type DashboardAlertSetting, type InventoryAlertRow } from '../admin/dashboard';
@@ -246,49 +246,117 @@ export async function loadNotificationCenterSetting(db: Db): Promise<Notificatio
   return normalizeNotificationCenterSetting(stored);
 }
 
+function patchHas(src: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(src, key) && src[key] !== null && src[key] !== undefined;
+}
+
+function patchString(src: Record<string, unknown>, key: string): string | undefined {
+  if (!patchHas(src, key)) return undefined;
+  if (typeof src[key] !== 'string') throw badRequest('error.bad_request');
+  return (src[key] as string).trim();
+}
+
+function patchBool(src: Record<string, unknown>, key: string): boolean | undefined {
+  if (!patchHas(src, key)) return undefined;
+  if (typeof src[key] !== 'boolean') throw badRequest('error.bad_request');
+  return src[key] as boolean;
+}
+
+function patchInt(src: Record<string, unknown>, key: string): number | undefined {
+  if (!patchHas(src, key)) return undefined;
+  const value = src[key];
+  if (typeof value !== 'number' || !Number.isInteger(value)) throw badRequest('error.bad_request');
+  return value;
+}
+
+function patchStringArray(src: Record<string, unknown>, key: string): string[] | undefined {
+  if (!patchHas(src, key)) return undefined;
+  const value = src[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw badRequest('error.bad_request');
+  return value.map((item) => (item as string).trim());
+}
+
+function patchUintArray(src: Record<string, unknown>, key: string): number[] | undefined {
+  if (!patchHas(src, key)) return undefined;
+  const value = src[key];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'number' || !Number.isInteger(item) || item < 0)) {
+    throw badRequest('error.bad_request');
+  }
+  return value as number[];
+}
+
+function patchObject(src: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
+  if (!patchHas(src, key)) return undefined;
+  const value = src[key];
+  if (!isObj(value)) throw badRequest('error.bad_request');
+  return value;
+}
+
 export function applyNotificationCenterPatch(current: NotificationCenterSetting, patch: unknown): NotificationCenterSetting {
+  if (patch !== undefined && patch !== null && !isObj(patch)) throw badRequest('error.bad_request');
   const src = isObj(patch) ? patch : {};
   const next: NotificationCenterSetting = JSON.parse(JSON.stringify(current));
-  if (src.default_locale !== undefined) next.default_locale = str(src.default_locale);
-  if (src.dedupe_ttl_seconds !== undefined) next.dedupe_ttl_seconds = Number(src.dedupe_ttl_seconds);
-  if (src.inventory_alert_interval_seconds !== undefined) next.inventory_alert_interval_seconds = Number(src.inventory_alert_interval_seconds);
-  if (src.payment_order_alert_interval_seconds !== undefined) next.payment_order_alert_interval_seconds = Number(src.payment_order_alert_interval_seconds);
-  if (src.payment_order_alert_check_interval_seconds !== undefined) {
-    next.payment_order_alert_check_interval_seconds = Number(src.payment_order_alert_check_interval_seconds);
+  const defaultLocale = patchString(src, 'default_locale');
+  if (defaultLocale !== undefined) next.default_locale = defaultLocale;
+  const dedupe = patchInt(src, 'dedupe_ttl_seconds');
+  if (dedupe !== undefined) next.dedupe_ttl_seconds = dedupe;
+  const inventory = patchInt(src, 'inventory_alert_interval_seconds');
+  if (inventory !== undefined) next.inventory_alert_interval_seconds = inventory;
+  const paymentOrder = patchInt(src, 'payment_order_alert_interval_seconds');
+  if (paymentOrder !== undefined) next.payment_order_alert_interval_seconds = paymentOrder;
+  const paymentCheck = patchInt(src, 'payment_order_alert_check_interval_seconds');
+  if (paymentCheck !== undefined) next.payment_order_alert_check_interval_seconds = paymentCheck;
+  const ignored = patchUintArray(src, 'ignored_product_ids');
+  if (ignored !== undefined) next.ignored_product_ids = ignored;
+  const channels = patchObject(src, 'channels');
+  if (channels) {
+    const email = patchObject(channels, 'email');
+    if (email) {
+      const enabled = patchBool(email, 'enabled');
+      if (enabled !== undefined) next.channels.email.enabled = enabled;
+      const recipients = patchStringArray(email, 'recipients');
+      if (recipients !== undefined) next.channels.email.recipients = recipients;
+    }
+    const telegram = patchObject(channels, 'telegram');
+    if (telegram) {
+      const enabled = patchBool(telegram, 'enabled');
+      if (enabled !== undefined) next.channels.telegram.enabled = enabled;
+      const recipients = patchStringArray(telegram, 'recipients');
+      if (recipients !== undefined) next.channels.telegram.recipients = recipients;
+    }
+    const feishu = patchObject(channels, 'feishu');
+    if (feishu) {
+      const enabled = patchBool(feishu, 'enabled');
+      if (enabled !== undefined) next.channels.feishu.enabled = enabled;
+      const appId = patchString(feishu, 'app_id');
+      if (appId !== undefined) next.channels.feishu.app_id = appId;
+      const appSecret = patchString(feishu, 'app_secret');
+      if (appSecret !== undefined && appSecret !== '') next.channels.feishu.app_secret = appSecret;
+      const receiveType = patchString(feishu, 'receive_id_type');
+      if (receiveType !== undefined) next.channels.feishu.receive_id_type = receiveType.toLowerCase();
+      const recipients = patchStringArray(feishu, 'recipients');
+      if (recipients !== undefined) next.channels.feishu.recipients = recipients;
+    }
   }
-  if (src.ignored_product_ids !== undefined) next.ignored_product_ids = parseNumberArray(src.ignored_product_ids);
-  if (isObj(src.channels)) {
-    if (isObj(src.channels.email)) {
-      if (src.channels.email.enabled !== undefined) next.channels.email.enabled = Boolean(src.channels.email.enabled);
-      if (src.channels.email.recipients !== undefined) next.channels.email.recipients = parseStringArray(src.channels.email.recipients);
-    }
-    if (isObj(src.channels.telegram)) {
-      if (src.channels.telegram.enabled !== undefined) next.channels.telegram.enabled = Boolean(src.channels.telegram.enabled);
-      if (src.channels.telegram.recipients !== undefined) next.channels.telegram.recipients = parseStringArray(src.channels.telegram.recipients);
-    }
-    if (isObj(src.channels.feishu)) {
-      const feishu = src.channels.feishu;
-      if (feishu.enabled !== undefined) next.channels.feishu.enabled = Boolean(feishu.enabled);
-      if (feishu.app_id !== undefined) next.channels.feishu.app_id = str(feishu.app_id);
-      if (feishu.app_secret !== undefined && str(feishu.app_secret) !== '') next.channels.feishu.app_secret = str(feishu.app_secret);
-      if (feishu.receive_id_type !== undefined) next.channels.feishu.receive_id_type = str(feishu.receive_id_type).toLowerCase();
-      if (feishu.recipients !== undefined) next.channels.feishu.recipients = parseStringArray(feishu.recipients);
-    }
-  }
-  if (isObj(src.scenes)) {
+  const scenes = patchObject(src, 'scenes');
+  if (scenes) {
     for (const key of NOTIFICATION_SCENES) {
-      if (src.scenes[key] !== undefined) (next.scenes as Record<string, boolean>)[key] = Boolean(src.scenes[key]);
+      const enabled = patchBool(scenes, key);
+      if (enabled !== undefined) (next.scenes as Record<string, boolean>)[key] = enabled;
     }
   }
-  if (isObj(src.templates)) {
+  const templates = patchObject(src, 'templates');
+  if (templates) {
     for (const sceneKey of NOTIFICATION_SCENES) {
-      const scenePatch = src.templates[sceneKey];
-      if (!isObj(scenePatch)) continue;
+      const scenePatch = patchObject(templates, sceneKey);
+      if (!scenePatch) continue;
       for (const lang of LOCALES) {
-        const langPatch = scenePatch[lang];
-        if (!isObj(langPatch)) continue;
-        if (langPatch.title !== undefined) next.templates[sceneKey][lang].title = str(langPatch.title);
-        if (langPatch.body !== undefined) next.templates[sceneKey][lang].body = str(langPatch.body);
+        const langPatch = patchObject(scenePatch, lang);
+        if (!langPatch) continue;
+        const title = patchString(langPatch, 'title');
+        if (title !== undefined) next.templates[sceneKey][lang].title = title;
+        const body = patchString(langPatch, 'body');
+        if (body !== undefined) next.templates[sceneKey][lang].body = body;
       }
     }
   }
@@ -592,14 +660,7 @@ function buildTemplateVariables(payload: NotificationDispatchPayload): Record<st
   return data;
 }
 
-async function acquireCacheLock(cache: Cache, key: string, ttlSeconds: number): Promise<boolean> {
-  const existing = await cacheGetJson<unknown>(cache, key);
-  if (existing !== null && existing !== undefined) return false;
-  await cacheSetJson(cache, key, 1, Math.max(1, ttlSeconds));
-  return true;
-}
-
-async function acquireNotificationDedupe(cache: Cache, ttlSeconds: number, payload: NotificationDispatchPayload): Promise<boolean> {
+async function acquireNotificationDedupe(db: Db, ttlSeconds: number, payload: NotificationDispatchPayload): Promise<boolean> {
   const ttl = ttlSeconds <= 0 ? 300 : ttlSeconds;
   const data = payload.data ?? {};
   const keys = Object.keys(data)
@@ -611,13 +672,13 @@ async function acquireNotificationDedupe(cache: Cache, ttlSeconds: number, paylo
     signature += `${key}=${value === undefined || value === null ? '' : String(value).trim()};`;
   }
   const hash = await sha256Hex(signature);
-  return acquireCacheLock(cache, `notification:dedupe:${hash}`, ttl);
+  return acquireRuntimeLock(db, `notification:dedupe:${hash}`, ttl);
 }
 
 async function dispatchSingleEvent(c: Ctx, setting: NotificationCenterSetting, payload: NotificationDispatchPayload): Promise<void> {
   if (!payload.force) {
     try {
-      const allowed = await acquireNotificationDedupe(c.cache, setting.dedupe_ttl_seconds, payload);
+      const allowed = await acquireNotificationDedupe(c.db, setting.dedupe_ttl_seconds, payload);
       if (!allowed) return;
     } catch (err) {
       console.error('[notification] dedupe failed', err);
@@ -972,8 +1033,8 @@ async function dispatchExceptionAlertCheck(c: Ctx, setting: NotificationCenterSe
     const alertType = resolveInventoryAlertTypeKey(itemPayload.data ?? {});
     if (alertType === 'out_of_stock_products' || alertType === 'low_stock_products') {
       try {
-        const allowed = await acquireCacheLock(
-          c.cache,
+        const allowed = await acquireRuntimeLock(
+          c.db,
           `notification:inventory_interval:${alertType}`,
           setting.inventory_alert_interval_seconds,
         );
@@ -996,8 +1057,8 @@ async function dispatchExceptionAlertCheck(c: Ctx, setting: NotificationCenterSe
     const alertType = resolvePaymentOrderAlertTypeKey(itemPayload.data ?? {});
     if (alertType === 'pending_payment_orders' || alertType === 'payments_failed') {
       try {
-        const allowed = await acquireCacheLock(
-          c.cache,
+        const allowed = await acquireRuntimeLock(
+          c.db,
           `notification:payment_order_interval:${alertType}`,
           setting.payment_order_alert_interval_seconds,
         );

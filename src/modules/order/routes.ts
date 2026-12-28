@@ -49,8 +49,18 @@ function parseItems(raw: unknown): OrderCreateItem[] {
 }
 
 function parseManualFormData(raw: unknown): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  return raw as Record<string, unknown>;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw badRequest('error.bad_request');
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === undefined || value === null) {
+      out[key] = {};
+      continue;
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) throw badRequest('error.bad_request');
+    out[key] = value;
+  }
+  return out;
 }
 
 async function enrichDetail(db: Db, order: OrderEntity): Promise<Record<string, unknown>> {

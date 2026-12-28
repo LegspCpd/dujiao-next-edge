@@ -84,8 +84,11 @@ export async function applyOrderWalletBalanceInTx(
   );
   await tx.guard(`(SELECT COUNT(*) FROM wallet_transactions WHERE id = ${txnId}) = 1`);
   await tx.run(
-    `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL`,
-    [amountStr, nowIso, order.user_id],
+    `UPDATE wallet_accounts SET balance = balance - ?, updated_at = ? WHERE user_id = ? AND deleted_at IS NULL AND balance >= ?`,
+    [amountStr, nowIso, order.user_id, amountStr],
+  );
+  await tx.guard(
+    `(SELECT balance FROM wallet_accounts WHERE user_id = ${order.user_id} AND deleted_at IS NULL) = (SELECT balance_after FROM wallet_transactions WHERE id = ${txnId})`,
   );
   await tx.run(
     `UPDATE orders SET wallet_paid_amount = ?, online_paid_amount = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND wallet_paid_amount = 0`,
