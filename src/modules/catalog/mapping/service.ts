@@ -1185,7 +1185,16 @@ async function markUpstreamUnavailable(c: Ctx, mapping: MappingRow, status: stri
   );
 }
 
-async function recalcProductPrice(c: Ctx, productId: number, now: string): Promise<void> {
+function parseUpstreamPrice(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+}
+
+async function recalcProductPrice(c: Ctx, productId: number, now: string, updateSalePrice = true): Promise<void> {
   const skus = await c.db.all<Record<string, unknown>>(
     'SELECT * FROM product_skus WHERE deleted_at IS NULL AND product_id = ? AND is_active = TRUE ORDER BY sort_order ASC, id ASC',
     [productId],
@@ -1199,12 +1208,20 @@ async function recalcProductPrice(c: Ctx, productId: number, now: string): Promi
     if (p < minPrice) minPrice = p;
     if (cp < minCost) minCost = cp;
   }
-  await c.db.run('UPDATE products SET price_amount = ?, cost_price_amount = ?, updated_at = ? WHERE id = ?', [
-    formatMoney(minPrice),
-    formatMoney(minCost),
-    now,
-    productId,
-  ]);
+  if (updateSalePrice) {
+    await c.db.run('UPDATE products SET price_amount = ?, cost_price_amount = ?, updated_at = ? WHERE id = ?', [
+      formatMoney(minPrice),
+      formatMoney(minCost),
+      now,
+      productId,
+    ]);
+  } else {
+    await c.db.run('UPDATE products SET cost_price_amount = ?, updated_at = ? WHERE id = ?', [
+      formatMoney(minCost),
+      now,
+      productId,
+    ]);
+  }
 }
 
 async function syncUpstreamWholesalePrices(
@@ -1256,6 +1273,7 @@ async function syncProductFromData(
   now: string,
   categoryParents: Map<number, number> | null,
   applyPrice: boolean,
+  singleSync = false,
 ): Promise<void> {
   const upstreamCategoryId = rowInt(upProduct.category_id);
   const markupPercent = resolveCategoryMarkup(connMarkupPercent(conn), conn.category_markups, upstreamCategoryId, categoryParents);
@@ -1301,27 +1319,33 @@ async function syncProductFromData(
       }
       continue;
     }
-    const upPrice = Number(upSku.price_amount ?? 0);
-    if (!Number.isFinite(upPrice)) {
+    const parsedPrice = parseUpstreamPrice(upSku.price_amount);
+    const priceValid = parsedPrice !== null;
+    const upPrice = parsedPrice ?? 0;
+    if (priceValid) {
+      await c.db.run(
+        'UPDATE sku_mappings SET upstream_price = ?, upstream_is_active = ?, upstream_stock = ?, stock_synced_at = ?, updated_at = ? WHERE id = ?',
+        [moneyOut(upPrice), upSku.is_active, rowInt(upSku.stock_quantity), now, now, sm.id],
+      );
+    } else {
+      console.warn('[mapping] sync sku price parse error', rowInt(upSku.id), upSku.price_amount);
       await c.db.run(
         'UPDATE sku_mappings SET upstream_is_active = ?, upstream_stock = ?, stock_synced_at = ?, updated_at = ? WHERE id = ?',
         [upSku.is_active, rowInt(upSku.stock_quantity), now, now, sm.id],
       );
-      continue;
+      if (!singleSync) continue;
     }
-    await c.db.run(
-      'UPDATE sku_mappings SET upstream_price = ?, upstream_is_active = ?, upstream_stock = ?, stock_synced_at = ?, updated_at = ? WHERE id = ?',
-      [moneyOut(upPrice), upSku.is_active, rowInt(upSku.stock_quantity), now, now, sm.id],
-    );
     const localSku = await c.db.get<Record<string, unknown>>('SELECT * FROM product_skus WHERE deleted_at IS NULL AND id = ?', [
       sm.local_sku_id,
     ]);
     if (localSku) {
       let priceAmount = formatMoney(parseMoney(localSku.price_amount));
       let costPriceAmount = formatMoney(parseMoney(localSku.cost_price_amount));
-      if (conn.auto_sync_price && applyPrice) {
-        priceAmount = moneyOut(calculateLocalPrice(upPrice, exchangeRate, markupPercent, roundingMode));
+      if (priceValid) {
         costPriceAmount = moneyOut(convertCurrency(upPrice, exchangeRate));
+        if (conn.auto_sync_price && applyPrice) {
+          priceAmount = moneyOut(calculateLocalPrice(upPrice, exchangeRate, markupPercent, roundingMode));
+        }
       }
       await c.db.run(
         'UPDATE product_skus SET spec_values_json = ?, is_active = ?, price_amount = ?, cost_price_amount = ?, updated_at = ? WHERE id = ?',
@@ -1333,8 +1357,8 @@ async function syncProductFromData(
   if (applyPrice) {
     for (const upSku of upSkus) {
       if (existingByUpstreamId.has(rowInt(upSku.id))) continue;
-      const skuPrice = Number(upSku.price_amount ?? 0);
-      if (!Number.isFinite(skuPrice)) continue;
+      const skuPrice = parseUpstreamPrice(upSku.price_amount);
+      if (skuPrice === null) continue;
       const localPrice = calculateLocalPrice(skuPrice, exchangeRate, markupPercent, roundingMode);
       const newSkuId = await c.db.nextId('product_skus');
       await c.db.run(
@@ -1374,10 +1398,8 @@ async function syncProductFromData(
     }
   }
 
-  if (conn.auto_sync_price && applyPrice) {
-    await recalcProductPrice(c, mapping.local_product_id, now);
-  }
-  if (applyPrice && Array.isArray(upProduct.wholesale_prices) && upProduct.wholesale_prices.length) {
+  await recalcProductPrice(c, mapping.local_product_id, now, conn.auto_sync_price && applyPrice);
+  if (conn.auto_sync_price && applyPrice && Array.isArray(upProduct.wholesale_prices) && upProduct.wholesale_prices.length) {
     try {
       await syncUpstreamWholesalePrices(c, mapping, conn, upProduct, markupPercent);
     } catch (err) {
@@ -1424,7 +1446,7 @@ export async function syncProduct(c: Ctx, mappingId: number): Promise<void> {
   const existingUpstream = new Set(skuMappings.map((sm) => sm.upstream_sku_id));
   const upSkus = Array.isArray(upProduct.skus) ? upProduct.skus : [];
   const hasNewSku = upSkus.some((s) => !existingUpstream.has(rowInt(s.id)));
-  const needsPricing = conn.auto_sync_price || hasNewSku || (Array.isArray(upProduct.wholesale_prices) && upProduct.wholesale_prices.length > 0);
+  const needsPricing = conn.auto_sync_price || hasNewSku;
   let categoryParents: Map<number, number> | null = null;
   let markupReady = true;
   if (needsPricing && categoryMarkupsNeedParents(conn.category_markups, rowInt(upProduct.category_id))) {
@@ -1432,7 +1454,7 @@ export async function syncProduct(c: Ctx, mappingId: number): Promise<void> {
     if (!res.ok) markupReady = false;
     else categoryParents = res.parents;
   }
-  await syncProductFromData(c, mapping, conn, upProduct, now, categoryParents, markupReady);
+  await syncProductFromData(c, mapping, conn, upProduct, now, categoryParents, markupReady, true);
 }
 
 // ---------- markup reapply ----------

@@ -179,6 +179,10 @@ async function userInfoMap(db: Db, userIds: number[]): Promise<Map<number, { ema
   return out;
 }
 
+function escapeAdminOrderLike(keyword: string): string {
+  return keyword.replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
+}
+
 export async function adminListOrders(c: Ctx): Promise<Response> {
   const { page, pageSize, offset } = pageParams(c, 20, 200);
   const where = ['o.deleted_at IS NULL', 'o.parent_id IS NULL'];
@@ -188,15 +192,16 @@ export async function adminListOrders(c: Ctx): Promise<Response> {
     where.push('o.status = ?');
     params.push(status);
   }
+  const likeOp = c.db.dialect === 'postgres' ? 'ILIKE' : 'LIKE';
   const orderNo = q(c, 'order_no').trim();
   if (orderNo) {
-    where.push('o.order_no = ?');
-    params.push(orderNo);
+    where.push(`o.order_no ${likeOp} ? ESCAPE '!'`);
+    params.push(`%${escapeAdminOrderLike(orderNo)}%`);
   }
   const guestEmail = q(c, 'guest_email').trim();
   if (guestEmail) {
-    where.push('o.guest_email = ?');
-    params.push(guestEmail);
+    where.push(`o.guest_email ${likeOp} ? ESCAPE '!'`);
+    params.push(`%${escapeAdminOrderLike(guestEmail)}%`);
   }
   const userIdRaw = q(c, 'user_id').trim();
   const userId = /^\d+$/.test(userIdRaw) ? Number(userIdRaw) : 0;

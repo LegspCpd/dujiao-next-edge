@@ -778,6 +778,7 @@ interface ExistingSku {
   sku_code: string;
   is_active: boolean;
   manual_stock_total: number;
+  cost_price_amount: string;
   affiliate_rate_percent: string | null;
 }
 
@@ -791,6 +792,7 @@ async function loadExistingSkus(q: Queryable, productId: number): Promise<Existi
     sku_code: rowString(r.sku_code),
     is_active: rowBool(r.is_active),
     manual_stock_total: rowInt(r.manual_stock_total),
+    cost_price_amount: formatMoney(parseMoney(r.cost_price_amount)),
     affiliate_rate_percent:
       r.affiliate_rate_percent === null || r.affiliate_rate_percent === undefined ? null : moneyStr(r.affiliate_rate_percent),
   }));
@@ -813,6 +815,7 @@ function normalizeProductSkuInputs(
   inputs: SkuInput[],
   fulfillmentType: string,
   existingById: Map<number, ExistingSku> | null,
+  preserveCostPrice = false,
 ): { skus: NormalizedSku[]; minActivePrice: bigint; manualStockTotal: number } {
   if (!inputs.length) throw badRequest('error.bad_request');
   const seen = new Set<string>();
@@ -834,6 +837,10 @@ function normalizeProductSkuInputs(
       existing = existingById.get(input.id);
       if (!existing) throw badRequest('error.bad_request');
     }
+    let costPriceAmount = input.cost_price_amount;
+    if (preserveCostPrice && existing) {
+      costPriceAmount = parseMoney(existing.cost_price_amount);
+    }
     const keepManualStock = input.manual_stock_total === null && fulfillmentType === 'manual';
     let manualTotal = 0;
     if (input.manual_stock_total !== null) manualTotal = input.manual_stock_total;
@@ -848,7 +855,7 @@ function normalizeProductSkuInputs(
       sku_code: skuCode,
       spec_values: input.spec_values,
       price_amount: formatMoney(input.price_amount),
-      cost_price_amount: formatMoney(input.cost_price_amount),
+      cost_price_amount: formatMoney(costPriceAmount),
       manual_stock_total: manualTotal,
       keep_manual_stock: keepManualStock,
       affiliate_rate_percent: input.affiliate_rate_percent,
@@ -882,6 +889,20 @@ function minActiveCostPrice(skus: NormalizedSku[]): bigint {
     }
   }
   return min;
+}
+
+function minActiveStoredSkuCostPrice(rows: Array<Record<string, unknown>>): bigint | null {
+  let first = true;
+  let min = 0n;
+  for (const row of rows) {
+    if (!rowBool(row.is_active)) continue;
+    const cost = parseMoney(row.cost_price_amount);
+    if (first || cost < min) {
+      min = cost;
+      first = false;
+    }
+  }
+  return first ? null : min;
 }
 
 function wholesaleScopeKey(skuId: number, skuCode: string): string {
@@ -1077,6 +1098,7 @@ async function applyProductSkusWithStockGuard(
   existingRows: ExistingSku[],
   newIds: number[],
   now: string,
+  preserveCostPrice = false,
 ): Promise<void> {
   const existingById = new Map<number, ExistingSku>();
   const existingByCode = new Map<string, ExistingSku>();
@@ -1110,6 +1132,7 @@ async function applyProductSkusWithStockGuard(
       if (!existing) throw badRequest('error.bad_request');
       const affiliate = row.affiliate_rate_percent === undefined ? existing.affiliate_rate_percent : row.affiliate_rate_percent;
       const stock = row.keep_manual_stock ? existing.manual_stock_total : row.manual_stock_total;
+      const costPrice = preserveCostPrice ? existing.cost_price_amount : row.cost_price_amount;
       await tx.run(
         `UPDATE product_skus SET sku_code = ?, spec_values_json = ?, price_amount = ?, cost_price_amount = ?,
            manual_stock_total = ?, affiliate_rate_percent = ?, is_active = ?, sort_order = ?, updated_at = ?, deleted_at = NULL
@@ -1118,7 +1141,7 @@ async function applyProductSkusWithStockGuard(
           row.sku_code,
           JSON.stringify(row.spec_values),
           row.price_amount,
-          row.cost_price_amount,
+          costPrice,
           stock,
           affiliate,
           row.is_active,
@@ -1136,6 +1159,7 @@ async function applyProductSkusWithStockGuard(
     if (existing) {
       const affiliate = row.affiliate_rate_percent === undefined ? existing.affiliate_rate_percent : row.affiliate_rate_percent;
       const stock = row.keep_manual_stock ? existing.manual_stock_total : row.manual_stock_total;
+      const costPrice = preserveCostPrice ? existing.cost_price_amount : row.cost_price_amount;
       await tx.run(
         `UPDATE product_skus SET sku_code = ?, spec_values_json = ?, price_amount = ?, cost_price_amount = ?,
            manual_stock_total = ?, affiliate_rate_percent = ?, is_active = ?, sort_order = ?, updated_at = ?, deleted_at = NULL
@@ -1144,7 +1168,7 @@ async function applyProductSkusWithStockGuard(
           row.sku_code,
           JSON.stringify(row.spec_values),
           row.price_amount,
-          row.cost_price_amount,
+          costPrice,
           stock,
           affiliate,
           row.is_active,
@@ -1196,6 +1220,7 @@ async function syncSingleProductSku(
   existingRows: ExistingSku[],
   newId: number,
   now: string,
+  preserveCostPrice = false,
 ): Promise<void> {
   if (!existingRows.length) {
     await tx.run(
@@ -1214,6 +1239,7 @@ async function syncSingleProductSku(
   }
   const target = existingRows[targetIndex];
   const stock = manualStockTotal === null ? target.manual_stock_total : manualStockTotal;
+  const costPrice = preserveCostPrice ? target.cost_price_amount : costPriceAmount;
   let skuCode = target.sku_code;
   if (skuCode.trim().toUpperCase() !== DEFAULT_SKU_CODE) {
     await tx.run('DELETE FROM product_skus WHERE product_id = ? AND sku_code = ? AND deleted_at IS NOT NULL', [productId, DEFAULT_SKU_CODE]);
@@ -1223,7 +1249,7 @@ async function syncSingleProductSku(
     `UPDATE product_skus SET sku_code = ?, spec_values_json = '{}', price_amount = ?, cost_price_amount = ?,
        manual_stock_total = ?, affiliate_rate_percent = NULL, is_active = TRUE, updated_at = ?, deleted_at = NULL
      WHERE id = ?`,
-    [skuCode, priceAmount, costPriceAmount, stock, now, target.id],
+    [skuCode, priceAmount, costPrice, stock, now, target.id],
   );
   for (let i = 0; i < existingRows.length; i++) {
     if (i === targetIndex) continue;
@@ -1266,7 +1292,7 @@ export async function adminCreateProduct(c: Ctx): Promise<Response> {
   let costPriceAmount = input.cost_price_amount;
   let normalizedSkus: NormalizedSku[] = [];
   if (input.skus.length) {
-    const normalized = normalizeProductSkuInputs(input.skus, fulfillmentType, null);
+    const normalized = normalizeProductSkuInputs(input.skus, fulfillmentType, null, false);
     normalizedSkus = normalized.skus;
     priceAmount = normalized.minActivePrice;
     manualStockTotal = normalized.manualStockTotal;
@@ -1328,7 +1354,7 @@ export async function adminCreateProduct(c: Ctx): Promise<Response> {
       ],
     );
     if (normalizedSkus.length) {
-      await applyProductSkusWithStockGuard(tx, productId, fulfillmentType, normalizedSkus, [], newSkuIds, now);
+      await applyProductSkusWithStockGuard(tx, productId, fulfillmentType, normalizedSkus, [], newSkuIds, now, false);
     } else {
       await syncSingleProductSku(
         tx,
@@ -1340,6 +1366,7 @@ export async function adminCreateProduct(c: Ctx): Promise<Response> {
         [],
         newSkuIds[0],
         now,
+        false,
       );
     }
   });
@@ -1404,11 +1431,11 @@ export async function adminUpdateProduct(c: Ctx): Promise<Response> {
 
   const existingSkus = await loadExistingSkus(c.db, id);
   let priceAmount = input.price_amount;
-  let costPriceAmount = input.cost_price_amount;
+  let costPriceAmount = isMapped ? parseMoney(rowString(existing.cost_price_amount)) : input.cost_price_amount;
   let normalizedSkus: NormalizedSku[] = [];
   if (input.skus.length) {
     const existingById = new Map(existingSkus.map((s) => [s.id, s]));
-    const normalized = normalizeProductSkuInputs(input.skus, fulfillmentType, existingById);
+    const normalized = normalizeProductSkuInputs(input.skus, fulfillmentType, existingById, isMapped);
     normalizedSkus = normalized.skus;
     priceAmount = normalized.minActivePrice;
     manualStockTotal = normalized.manualStockTotal;
@@ -1466,7 +1493,7 @@ export async function adminUpdateProduct(c: Ctx): Promise<Response> {
       ],
     );
     if (normalizedSkus.length) {
-      await applyProductSkusWithStockGuard(tx, id, fulfillmentType, normalizedSkus, existingSkus, newSkuIds, now);
+      await applyProductSkusWithStockGuard(tx, id, fulfillmentType, normalizedSkus, existingSkus, newSkuIds, now, isMapped);
     } else {
       const singleStock = input.manual_stock_total !== null || fulfillmentType !== 'manual' ? manualStockTotal : null;
       await syncSingleProductSku(
@@ -1479,7 +1506,18 @@ export async function adminUpdateProduct(c: Ctx): Promise<Response> {
         existingSkus,
         newSkuIds[0] ?? 0,
         now,
+        isMapped,
       );
+    }
+    if (isMapped) {
+      const storedSkus = await tx.all<Record<string, unknown>>(
+        'SELECT cost_price_amount, is_active FROM product_skus WHERE deleted_at IS NULL AND product_id = ?',
+        [id],
+      );
+      const minCost = minActiveStoredSkuCostPrice(storedSkus);
+      if (minCost !== null) {
+        await tx.run('UPDATE products SET cost_price_amount = ? WHERE id = ? AND deleted_at IS NULL', [formatMoney(minCost), id]);
+      }
     }
   });
   const product = await loadAdminProduct(c.db, id);
